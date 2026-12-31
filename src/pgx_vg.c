@@ -2064,13 +2064,10 @@ static void thin_part(int n)
 /* ---- dashes */
 static PGX_THREAD_LOCAL struct { float phase, first, total; } dash;    /* position in the pattern at the start of the next part */
 
-/* Within a dash the original library joins only curves and round joins, except at the last corner. */
+/* Within a dash the original library joins only the chords of curves, except at the last corner. */
 static void dash_join(const segment_t *a, const segment_t *b, bool smooth, bool last)
 {
-    const bool on = straight(a, b);
-    if (!last && !smooth && (on || pgx_v.join != PGX_VG_JOIN_ROUND)) return;
-
-    join(a, b, smooth || (on && pgx_v.join != PGX_VG_JOIN_ROUND));
+    if (last || smooth) join(a, b, smooth || (pgx_v.join != PGX_VG_JOIN_ROUND && straight(a, b)));
 }
 
 /* The original library measures a line in whole pixels and cuts the rest of a dash to whole pixels at every corner. It walks along the
@@ -2092,22 +2089,25 @@ static void dashed_part(int n, bool closed)
         while (at < length) {
             const float room = at < 0 ? length : length - at, to = at + pgx_i_minf(left, room);
             ends = left <= room;
+            /* A dash that ends just where a closed path does gets no end. */
+            const bool shown = ends && !(closed && i + 2 == n && to >= length);
             if (on && to >= 0) {
                 segment_t part = s;
                 if (at > 0) part.a = (point){ s.a.x + d.x * at, s.a.y + d.y * at };
                 if (to < length) part.b = (point){ s.a.x + d.x * to, s.a.y + d.y * to };
 
                 const bool empty = to == 0 || left == 0;
-                const bool start = begins, corner = goes_on, smooth = at <= 0 && (inside_curve(i) || inside_curve(i + 1));
-                const uint32_t sides = (start ? start_side : 0) | (ends ? end_side : 0);
+                if (!empty && (at > 0 || to < length)) part = segment(part.a, part.b);
+                const bool start = begins, corner = goes_on, smooth = inside_curve(i) || inside_curve(i + 1);
+                const uint32_t sides = (start ? start_side : 0) | (shown ? end_side : 0);
                 if (!any) first = part;
                 if (pen.thin) {
                     if (!empty) thin_dash(&part, sides);
                 } else {
                     if (!empty) body(&part, sides);
-                    if (corner) dash_join(&before, &part, smooth, ends);
+                    if (corner) dash_join(&before, &part, smooth, shown);
                     if (start && any) cap(part.a, &part, false, pgx_v.cap0);
-                    if (ends) cap(part.b, &part, true, pgx_v.cap1);
+                    if (shown) cap(part.b, &part, true, pgx_v.cap1);
                 }
                 goes_on = !ends && !empty;
                 begins = false;
@@ -2115,7 +2115,7 @@ static void dashed_part(int n, bool closed)
                 any = true;
             }
 
-            reaches = on && !ends;                              /* even if less than a pixel is left */
+            const bool was_on = on;
             at = to;
             left = (float)(int)(left - room);
             if (ends || left == 0) {
@@ -2127,6 +2127,7 @@ static void dashed_part(int n, bool closed)
                 goes_on = false;
                 ends = true;
             }
+            reaches = on || was_on;
         }
         at = 0;
     }
@@ -2134,6 +2135,7 @@ static void dashed_part(int n, bool closed)
 
     /* The original library joins the first dash of a closed path even if it starts elsewhere, because the path begins with a gap. */
     if (closed && reaches) {
+        if (begins && !on) cap(first.a, &first, false, pgx_v.cap0);
         join(&before, &first, false);
         return;
     }
