@@ -2475,7 +2475,7 @@ static bool start_direct(const float *box, const float *m, float grow, const pgx
     return true;
 }
 /* Lines not wider than a pixel: one pixel wide, with less alpha. The vector unit draws lines and curves like that itself. */
-static bool thin_quads(void) { return !g.aa && pen.outline; }
+static bool thin_quads(void) { return pen.outline && (g.direct || !g.aa); }
 
 static point thin_place(point p) { return thin_quads() ? moved(p) : p; }
 
@@ -2490,12 +2490,12 @@ static void thin_to(point p)
         return;
     }
 
-    /* Straight lines of shapes that are not smooth are quads as in the original library. */
+    /* Straight lines of shapes are quads as in the original library, unless they are smooth and go through the stencil. */
     const float dx = p.x - from.x, dy = p.y - from.y, l = near_length(dx, dy);
     if (!(l > 0)) return;
     const float nx = -0.5f * dy / l, ny = 0.5f * dx / l;
     float v[24] = { from.x + nx, from.y + ny, p.x + nx, p.y + ny, p.x - nx, p.y - ny, from.x - nx, from.y - ny };
-    place(v, 4, 0);
+    place(v, 4, g.aa);
 }
 
 static void thin_line(point p) { thin_to(thin_place(p)); }
