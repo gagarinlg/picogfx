@@ -1322,7 +1322,9 @@ static void pen_line(point q, bool smooth)                     /* smooth: the st
     if (!pen.any) { pen.d0 = d; if (!pen.closed && pgx_v.cap0 == PGX_VG_CAP_BUTT) begin = OPEN; }
     else {
         float co = 1 + pen.d.x * d.x + pen.d.y * d.y, cr = pen.d.x * d.y - pen.d.y * d.x;
-        if ((smooth ? co > 1.9f : pen.quick && co > 1.98f) && pen.h * fabsf(cr) < co * 0.4f * pgx_i_minf(l, pen.l)) {
+        /* Two chords and the tip between them are the same as two chords that end at the line through the tip. */
+        const bool tip = !smooth && !pen.thin && pgx_v.join == PGX_VG_JOIN_MITER && co > 0.2f && 0.5f * co * pgx_v.miter * pgx_v.miter >= 1;
+        if ((smooth ? co > 1.9f : tip || (pen.quick && co > 1.98f)) && pen.h * fabsf(cr) < co * 0.4f * pgx_i_minf(l, pen.l)) {
             const float k = 1 / co;
             na = pen.nb = (point){ (pen.nb.x + n.x) * k, (pen.nb.y + n.y) * k };         /* both chords end at the same slanted edge */
             if (pen.linked && pen.begin == SHARED && g.near && g.flat) {
