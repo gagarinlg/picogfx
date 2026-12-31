@@ -271,7 +271,19 @@ static void triangle(const corner_t *v, uint32_t aa)
     pgx_i_end(p + 2);
 }
 
-/* Quad i of a strip. v: corners at the start on one side, at the end on this side, at the end and at the start on the other side.
+/* The edges of a quad whose corners are written k places further on. */
+static uint32_t turned(uint32_t aa, int k)
+{
+    const uint32_t e = aa >> 23 & 15u;
+    k &= 3;
+
+    return ((e >> k | e << (4 - k)) & 15u) << 23;
+}
+
+/* The pixels of smooth edges depend on the direction in which the corners are given (STM32H7S7), but not on the first corner, and the uppermost
+   pixel of a shape on the shape before it (both). So smooth pieces have to come in the order and direction of the original library.
+
+   Quad i of a strip. v: corners at the start on one side, at the end on this side, at the end and at the start on the other side.
    aa: E0 and E2 are the sides, E3 is the start, E1 the end. */
 PGX_INLINE void strip(const corner_t *v, int i, uint32_t aa)
 {
@@ -283,11 +295,14 @@ PGX_INLINE void strip(const corner_t *v, int i, uint32_t aa)
         p = put_corner(put_corner(p, 0, v[0]), 3, v[3]);
         i = 0;
     } else {
-        p = pgx_i_room(10);
+        p = pgx_i_room(14);
         if (!p) return;
     }
 
-    if (i & 1) {
+    if (i && aa && !pgx_i_dev.vg) {                             /* one corner stays, the direction too */
+        p = put_corner(put_corner(put_corner(p, (i + 1) & 3, v[1]), (i + 2) & 3, v[2]), (i + 3) & 3, v[3]);
+        aa = turned(aa, i);
+    } else if (i & 1) {
         p = put_corner(put_corner(p, 0, v[1]), 3, v[2]);
         aa = (aa & ~(E1 | E3)) | (aa & E1) >> 2 | (aa & E3) << 2;       /* start and end have changed places */
     } else p = put_corner(put_corner(p, 1, v[1]), 2, v[2]);
@@ -339,6 +354,62 @@ static step_t step_of(int q)                                    /* cosine and si
     return table[q / 4 - 2];
 }
 
+PGX_INLINE uint32_t *put_x(uint32_t *p, int slot, int32_t x)
+{
+    p[0] = PGX_REG_VERTEX_X(slot & 3);
+    p[1] = (uint32_t)x;
+    return p + 2;
+}
+
+PGX_INLINE uint32_t *put_y(uint32_t *p, int slot, int32_t y)
+{
+    p[0] = PGX_REG_VERTEX_Y(slot & 3);
+    p[1] = (uint32_t)y;
+    return p + 2;
+}
+
+PGX_INLINE uint32_t *put_quad(uint32_t *p, uint32_t aa)
+{
+    p[0] = PGX_CMD_HOLD | PGX_REG_DRAW_CMD;
+    p[1] = PGX_DRAW_QUAD | aa | pgx_i.flags;
+    return p + 2;
+}
+
+/* The strips of a filled circle, one below and one above the centre in turn. The corners move on by one place with every strip, so that two
+   of the four x are already there. x: distances from the centre. */
+static void slices(corner_t centre, const corner_t *d, int n, uint32_t sides)
+{
+    if (pgx_i.gradient) {                                       /* its origin is the first corner of every piece */
+        for (int i = 0; i < n; i++) {
+            const int32_t x0 = d[i].x, x1 = d[i + 1].x, y0 = d[i].y, y1 = d[i + 1].y;
+            const corner_t lower[4] = { { centre.x - x0, centre.y + y0 }, { centre.x - x1, centre.y + y1 }, { centre.x + x1, centre.y + y1 }, { centre.x + x0, centre.y + y0 } };
+            const corner_t upper[4] = { { centre.x - x1, centre.y - y1 }, { centre.x - x0, centre.y - y0 }, { centre.x + x0, centre.y - y0 }, { centre.x + x1, centre.y - y1 } };
+            strip(lower, 0, sides);
+            strip(upper, 0, sides);
+        }
+        return;
+    }
+    if (n < 1) return;
+
+    if (pgx_i.lost) pgx_i_restore(~PGX_LOST_GRAD);
+    uint32_t *p = pgx_i_room(4 + 28 * n);
+    if (!p) return;
+    p = put_x(put_x(p, 0, centre.x - d[0].x), 3, centre.x + d[0].x);
+    for (int i = 0; i < n; i++) {
+        const int32_t y0 = d[i].y, y1 = d[i + 1].y;
+        p = put_x(put_x(p, i + 1, centre.x - d[i + 1].x), i + 2, centre.x + d[i + 1].x);
+        p = put_y(put_y(p, i, centre.y + y0), i + 1, centre.y + y1);
+        p = put_y(put_y(p, i + 2, centre.y + y1), i + 3, centre.y + y0);
+        p = put_quad(p, turned(sides, i));
+
+        p = put_x(put_x(p, i + 2, centre.x - d[i].x), i, centre.x + d[i + 1].x);
+        p = put_y(put_y(p, i + 1, centre.y - y1), i + 2, centre.y - y0);
+        p = put_y(put_y(p, i + 3, centre.y - y0), i, centre.y - y1);
+        p = put_quad(p, turned(sides, i + 1));
+    }
+    pgx_i_end(p);
+}
+
 /* Filled circle in horizontal strips. At the top and at the bottom, where the strips would be less than half a pixel high, one triangle takes
    the rest. */
 static void disc(float x, float y, float r, bool smooth)
@@ -358,21 +429,16 @@ static void disc(float x, float y, float r, bool smooth)
     }
 
     const uint32_t sides = smooth ? SIDES : pgx_i.aa, tip = smooth ? E0 | E2 | E3 : triangle_edges();
-    const int32_t cx = fixed(x), cy = fixed(y), radius = fixed(r);
-    int32_t ex = fixed(dx[last]), ey = fixed(dy[last]);
-    const corner_t bottom[3] = { { cx, cy + radius }, { cx - ex, cy + ey }, { cx + ex, cy + ey } };
-    corner_t v[4] = { { cx, cy - radius }, { cx - ex, cy - ey }, { cx + ex, cy - ey } };
-    triangle(v, tip);
+    const corner_t c = { fixed(x), fixed(y) };
+    corner_t d[24];
+    for (int i = 0; i <= last; i++) d[i] = (corner_t){ fixed(dx[i]), fixed(dy[i]) };
+    slices(c, d, last, sides);
 
-    for (int i = 0, k = last; i < 2 * last; i++) {
-        k += i < last ? -1 : 1;
-        v[0] = v[1]; v[3] = v[2];
-        ex = fixed(dx[k]); ey = fixed(dy[k]);
-        v[1].x = cx - ex; v[2].x = cx + ex;
-        v[1].y = v[2].y = i < last ? cy - ey : cy + ey;
-        strip(v, i, sides);
-    }
+    const int32_t ex = d[last].x, ey = d[last].y;
+    const corner_t bottom[3] = { { c.x, fixed(y + r) }, { c.x - ex, c.y + ey }, { c.x + ex, c.y + ey } };
+    const corner_t top[3] = { { c.x, fixed(y - r) }, { c.x - ex, c.y - ey }, { c.x + ex, c.y - ey } };
     triangle(bottom, tip);
+    triangle(top, tip);
 }
 
 void pgx_raster_circle(float x, float y, float r)
@@ -399,6 +465,36 @@ void pgx_raster_rounded_rect(int x0, int y0, int w, int h, int r)
     filled_pixels(x0 + r, y0 + r, x1 - r, y1 - r, r);
 }
 
+/* Points on the unit circle for 8, 12, 16, 20 and 24 steps per quarter. Not quite cosine and sine: the original library adds up steps that are
+   a little too long. */
+static const step_t quarter[80] = {
+    /* 8 */
+    { 0.980785191f, 0.195117891f }, { 0.923868597f, 0.382737488f }, { 0.831437707f, 0.555646539f }, { 0.707045257f, 0.707198262f },
+    { 0.555472493f, 0.831566811f }, { 0.38254565f, 0.923971057f }, { 0.194911838f, 0.980858684f }, { -0.000216439366f, 1.00004244f },
+    /* 12 */
+    { 0.991444826f, 0.130556107f }, { 0.965917945f, 0.25887835f }, { 0.923856199f, 0.382770061f }, { 0.865979493f, 0.500110447f },
+    { 0.793278396f, 0.608890831f }, { 0.706997335f, 0.707249045f }, { 0.608613133f, 0.793501198f }, { 0.499809951f, 0.866170824f },
+    { 0.382450104f, 0.924013853f }, { 0.258542508f, 0.966039896f }, { 0.130208239f, 0.991529524f }, { -0.000355944037f, 1.00004625f },
+    /* 16 */
+    { 0.99518472f, 0.0980451703f }, { 0.980779767f, 0.195146114f }, { 0.956923902f, 0.290367156f }, { 0.92384696f, 0.382790715f },
+    { 0.881867588f, 0.471526206f }, { 0.831390321f, 0.555718541f }, { 0.772901416f, 0.634556413f }, { 0.706964493f, 0.707280099f },
+    { 0.634214818f, 0.773188829f }, { 0.555353463f, 0.831647396f }, { 0.471140295f, 0.882092535f }, { 0.382386714f, 0.924037993f },
+    { 0.289947927f, 0.957079649f }, { 0.19471471f, 0.980899036f }, { 0.0976046845f, 0.995266557f }, { -0.000446394086f, 1.00004375f },
+    /* 20 */
+    { 0.996917307f, 0.0784842968f }, { 0.987684309f, 0.156484708f }, { 0.972357988f, 0.233520031f }, { 0.951032877f, 0.309114993f },
+    { 0.923840463f, 0.382803231f }, { 0.890948534f, 0.454130143f }, { 0.852559924f, 0.522655666f }, { 0.808911443f, 0.587957084f },
+    { 0.760272443f, 0.649631381f }, { 0.706942856f, 0.707298219f }, { 0.649251819f, 0.760601759f }, { 0.587555051f, 0.809213102f },
+    { 0.522233248f, 0.852832377f }, { 0.453689426f, 0.891190469f }, { 0.382346392f, 0.924050748f }, { 0.308644265f, 0.95121038f },
+    { 0.23303771f, 0.972501814f }, { 0.155993193f, 0.987793684f }, { 0.0779860243f, 0.996991634f }, { -0.000502571464f, 1.00003886f },
+    /* 24 */
+    { 0.997858942f, 0.065425694f }, { 0.991441965f, 0.130571231f }, { 0.980776489f, 0.195157439f }, { 0.965908289f, 0.258907586f },
+    { 0.946901023f, 0.321548492f }, { 0.923836112f, 0.382811695f }, { 0.896812439f, 0.442434698f }, { 0.865945756f, 0.500162005f },
+    { 0.831368268f, 0.555746198f }, { 0.793228149f, 0.608949184f }, { 0.751688838f, 0.659542918f }, { 0.706928372f, 0.707310557f },
+    { 0.659138501f, 0.752047479f }, { 0.608524024f, 0.793561935f }, { 0.555301785f, 0.831675947f }, { 0.499699891f, 0.866226256f },
+    { 0.44195658f, 0.897064805f }, { 0.382319242f, 0.92405951f }, { 0.321043432f, 0.94709456f }, { 0.258391738f, 0.966071248f },
+    { 0.194632635f, 0.980908334f }, { 0.130039304f, 0.991542161f }, { 0.0648885444f, 0.997927129f }, { -0.000540465117f, 1.00003588f }
+};
+
 /* Smooth: three rectangles, and four quarters of triangles around the centres of the corners */
 static void smooth_box(float x, float y, float w, float h, float r)
 {
@@ -416,26 +512,42 @@ static void smooth_box(float x, float y, float w, float h, float r)
     quad(xa, yb, xb, yb, xb, y1, xa, y1, pgx_i.aa);
 
     const int q = steps(r);
-    const float cd = pgx_cos(90.0f / (float)q), sd = pgx_sin(90.0f / (float)q);
+    const step_t *points = quarter + (q / 4 - 2) * (q + 4) / 2;                 /* 0, 8, 20, 36, 56 */
+    /* x of the corners on the right, on the left below and on the left above; y above on the right, below, above on the left */
+    int32_t px[3][25], py[3][25];
+    px[0][0] = fixed(xb + r); px[1][0] = fixed(xa - r); px[2][0] = fixed(xa);
+    py[0][0] = fixed(ya); py[1][0] = fixed(yb); py[2][0] = fixed(ya - r);
+    for (int k = 0; k < q; k++) {
+        const float dx = r * points[k].c, dy = r * points[k].s;
+        px[0][k + 1] = fixed(xb + dx); px[1][k + 1] = fixed(xa - dx); px[2][k + 1] = fixed(xa - dy);
+        py[0][k + 1] = fixed(ya - dy); py[1][k + 1] = fixed(yb + dy); py[2][k + 1] = fixed(ya - dx);
+    }
+
+    static const uint8_t corner_x[4] = { 0, 0, 2, 1 }, corner_y[4] = { 0, 1, 2, 1 };
     for (int i = 0; i < 4; i++) {
-        const float cx = i < 2 ? xb : xa, cy = i & 1 ? yb : ya, turn = i == 1 ? sd : -sd;
-        float dx = i == 2 ? 0 : i == 3 ? -r : r, dy = i == 2 ? -r : 0;
-        float v[6] = { cx, cy, cx + dx, cy + dy, 0, 0 };
-        for (int k = 0; k < q; k++) {
-            const float nx = dx * cd - dy * turn, ny = dy * cd + dx * turn;
-            dx = nx; dy = ny;
-            float *to = k & 1 ? v + 2 : v + 4;
-            to[0] = cx + dx; to[1] = cy + dy;
-            if (!k || pgx_i.gradient) pgx_i_tri(v, E1);
-            else {
-                uint32_t *p = pgx_i_room(6);
-                if (!p) break;
-                p = pgx_i_corner(p, k & 1 ? 1 : 2, to[0], to[1]);
-                p[0] = PGX_CMD_HOLD | PGX_REG_DRAW_CMD;
-                p[1] = PGX_DRAW_TRIANGLE | E1 | pgx_i.flags;
-                pgx_i_end(p + 2);
+        const int32_t *to_x = px[corner_x[i]], *to_y = py[corner_y[i]];
+        const corner_t centre = { fixed(i < 2 ? xb : xa), fixed(i & 1 ? yb : ya) };
+        if (pgx_i.gradient) {
+            for (int k = 0; k < q; k++) {
+                const int odd = k & 1;
+                const corner_t v[3] = { centre, { to_x[k + odd], to_y[k + odd] }, { to_x[k + !odd], to_y[k + !odd] } };
+                triangle(v, E1);
             }
+            continue;
         }
+
+        if (pgx_i.lost) pgx_i_restore(~PGX_LOST_GRAD);
+        uint32_t *p = pgx_i_room(8 + 6 * q);
+        if (!p) break;
+        p = put_corner(put_corner(p, 0, centre), 1, (corner_t){ to_x[0], to_y[0] });
+        const uint32_t command = PGX_DRAW_TRIANGLE | E1 | pgx_i.flags;
+        for (int k = 1; k <= q; k++) {
+            p = put_corner(p, 1 + (k & 1), (corner_t){ to_x[k], to_y[k] });
+            p[0] = PGX_CMD_HOLD | PGX_REG_DRAW_CMD;
+            p[1] = command;
+            p += 2;
+        }
+        pgx_i_end(p);
     }
     pgx_i_composed(composed);
 }
@@ -449,22 +561,35 @@ static void bend(float r, float w, float *in, float *out)        /* the radii of
     else { *in = r - 0.5f * w; *out = r + 0.5f * w; }
 }
 
-/* With the edges of pgx_enable_aa() the pieces blend into each other, so their order and direction have to be those of the original. */
-static void ring_pieces(const corner_t *centre, const int32_t (*f)[4], int n)
+/* Smooth pieces: one after the other in all eighths, like in the original. The second one of a pair differs only in y. */
+static void ring_pieces(corner_t c, const int32_t (*f)[4], int n, uint32_t aa)
 {
-    for (int i = 0; i < 8 * n; i++) {
-        const int32_t *a = f[i >> 3], *b = f[(i >> 3) + 1];
-        const int32_t sx = i & 2 ? -1 : 1, sy = i & 1 ? -1 : 1;
-        const int u = i >> 2 & 1, v = !u;
-        const corner_t p[4] = { { centre->x + sx * a[2 + u], centre->y + sy * a[2 + v] }, { centre->x + sx * a[u], centre->y + sy * a[v] },
-                                { centre->x + sx * b[u], centre->y + sy * b[v] }, { centre->x + sx * b[2 + u], centre->y + sy * b[2 + v] } };
-        strip(p, 0, pgx_i.aa);
+    for (int i = 0; i < 4 * n; i++) {
+        const int32_t *a = f[i >> 2], *b = f[(i >> 2) + 1];
+        const int32_t side = i & 1 ? -1 : 1;
+        const int u = i >> 1 & 1, v = !u;
+        const int32_t x[4] = { c.x + side * a[2 + u], c.x + side * a[u], c.x + side * b[u], c.x + side * b[2 + u] };
+        const int32_t y[4] = { a[2 + v], a[v], b[v], b[2 + v] };
+        if (pgx_i.gradient) {
+            for (int m = 1; m >= -1; m -= 2) {
+                const corner_t p[4] = { { x[0], c.y + m * y[0] }, { x[1], c.y + m * y[1] }, { x[2], c.y + m * y[2] }, { x[3], c.y + m * y[3] } };
+                strip(p, 0, aa);
+            }
+            continue;
+        }
+
+        if (pgx_i.lost) pgx_i_restore(~PGX_LOST_GRAD);
+        uint32_t *p = pgx_i_room(28);
+        if (!p) return;
+        for (int k = 0; k < 4; k++) p = put_y(put_x(p, k, x[k]), k, c.y + y[k]);
+        p = put_quad(p, aa);
+        for (int k = 0; k < 4; k++) p = put_y(p, k, c.y - y[k]);
+        pgx_i_end(put_quad(p, aa));
     }
 }
 
 static void ring(float x, float y, float r, float w, bool smooth)
 {
-
     const float half = 0.5f * pgx_i_maxf(w, 1);
     r = pgx_i_maxf(r, 1);
     const bool composed = pgx_i_compose(x - r - half, y - r - half);
@@ -486,11 +611,9 @@ static void ring(float x, float y, float r, float w, bool smooth)
         int32_t f[13][4];
         for (int i = 0; i <= q / 2; i++) for (int e = 0; e < 4; e++) f[i][e] = fixed(p[i][e]);
 
-        const corner_t centre = { cx, cy };
-        const bool pieces = !smooth && same_pieces();
-        if (pieces) ring_pieces(&centre, (const int32_t (*)[4])f, q / 2);
+        const bool pieces = smooth || same_pieces();
+        if (pieces) ring_pieces((corner_t){ cx, cy }, (const int32_t (*)[4])f, q / 2, smooth ? E1 | E3 : pgx_i.aa);
 
-        const uint32_t aa = smooth ? SIDES : 0;
         corner_t v[4] = { { 0, 0 } };
         for (int i = 0, mirrored = 0, part = 0; !pieces && i <= 4 * q; i++) {
             const int turn = i / q & 3, k = i % q;
@@ -502,7 +625,7 @@ static void ring(float x, float y, float r, float w, bool smooth)
             v[0] = v[1]; v[3] = v[2];
             v[1].x = left ? cx - a : cx + a; v[1].y = up ? cy - b : cy + b;
             v[2].x = left ? cx - c : cx + c; v[2].y = up ? cy - d : cy + d;
-            if (i) strip(v, part++, aa);
+            if (i) strip(v, part++, 0);
 
             if (2 * k == q) {
                 mirrored = 1;
@@ -567,8 +690,8 @@ static void frame_parts(float x, float y, float x1, float y1, float r, float w)
     quad(xa, y1 - o, xb, y1 - o, xb, y1 + o, xa, y1 + o, E0 | E2);
     arc(xa, ya, r, w, 180, 270, 90, SIDES, 0, 0);
     arc(xb, ya, r, w, 270, 360, 90, SIDES, 0, 0);
-    arc(xb, yb, r, w, 0, 90, 90, SIDES, 0, 0);
     arc(xa, yb, r, w, 90, 180, 90, SIDES, 0, 0);
+    arc(xb, yb, r, w, 0, 90, 90, SIDES, 0, 0);
 }
 
 static void frame(float x, float y, float w, float h, float r, float border)
@@ -585,7 +708,7 @@ static void frame(float x, float y, float w, float h, float r, float border)
     }
 
     const bool c = pgx_i_compose(x - 0.5f * border, y - 0.5f * border);
-    frame_parts(x, y, x + w, y + h, r, border);
+    frame_parts(x, y, x + w, y + h, r, pgx_i_minf(border, 0.5f * pgx_i_maxf(w, h)));
     pgx_i_composed(c);
     pgx_i.aa = E0 | E2;                                         /* the original leaves it like this */
 }

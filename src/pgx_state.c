@@ -350,21 +350,6 @@ static void general_blend(uint32_t mode, pgx_tex_t dst_tex, pgx_tex_t fg, pgx_te
     pgx_i_restore(PGX_LOST_BLEND);
 }
 
-/* Source over for an image whose texels all have one colour, the texture colour, and only differ in alpha: letters. The colour is already
-   multiplied by the opacity, which is the alpha of C1; so one word is enough. */
-void pgx_i_blend_letters(void)
-{
-    pgx_i.fg = PGX_TEX1;
-    pgx_i.prog[0].lo = LO_OUT;
-    pgx_i.prog[0].hi = HI_END | HI(C_MAD, 0, 0, 1, ZERO, 0, A_MUL, 0, 0, 5, 0);
-    pgx_i.prog_n = 1;
-    pgx_i.prog_ptr = CODE(0) | CODE_PRELOAD(PGX_TEX1, 0, 0);
-    pgx_i.prog_const0 = 1;
-    pgx_i.rop = PGX_BF_ONE | PGX_BF_INVSRCALPHA << 8;
-    pgx_i.lost |= PGX_LOST_BLEND;
-    pgx_i_restore(PGX_LOST_BLEND);
-}
-
 void pgx_debug_overdraws(uint32_t enable) { pgx_i.overdraw = enable != 0; }
 
 void pgx_i_clip(int x0, int y0, int x1, int y1)

@@ -60,18 +60,12 @@ static int advance(int c, int last)
 
 static void begin(uint32_t color)
 {
-    const uint32_t alpha = color >> 24;
-    if (alpha == 255 || pgx_i.overdraw) {
-        pgx_set_blend_blit(PGX_BL_SRC_OVER | PGX_BLOP_SRC_PREMULT);
-        pgx_set_tex_color(color);
-        return;
+    if (color >> 24 == 255) pgx_set_blend_blit(PGX_BL_SRC_OVER | PGX_BLOP_SRC_PREMULT);
+    else {
+        pgx_set_blend_blit(PGX_BL_SIMPLE | PGX_BLOP_MODULATE_A);
+        pgx_set_const_color(color);
     }
-
-    pgx_i_blend_letters();
-    pgx_set_const_color(color);
-    uint32_t scaled = color & 0xff000000u;
-    for (int i = 0; i < 24; i += 8) scaled |= ((color >> i & 255u) * alpha + 127u) / 255u << i;
-    pgx_set_tex_color(scaled);
+    pgx_set_tex_color(color);
 }
 
 static void draw(uint32_t offset, uint32_t end, int width, int x, int y)
