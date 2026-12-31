@@ -365,14 +365,19 @@ static void pixel(int x, int y, int n16, int second)    /* n16: covered samples 
     program(chip == PGX_SIM_U5G9 && second ? reg[0x1e0 / 4] : reg[0x11c / 4], x, y, coord(x, y), cmd >> 27 & 1 ? gradient(x, y) : reg[0x12c / 4], w, cov);
 }
 
-static float cross(pt a, pt b, float x, float y) { return (b.x - a.x) * (y - a.y) - (b.y - a.y) * (x - a.x); }
+/* exact for 16.16 coordinates: the result must not depend on the corner at which a shape begins */
+static double cross(pt a, pt b, double x, double y)
+{
+    return ((double)b.x - a.x) * (y - a.y) - ((double)b.y - a.y) * (x - a.x);
+}
 
 static void polygon(const pt *p, int n, int aa, int second)
 {
-    float a = 0, x0 = 1e9f, y0 = 1e9f, x1 = -1e9f, y1 = -1e9f;
+    double a = 0;
+    float x0 = 1e9f, y0 = 1e9f, x1 = -1e9f, y1 = -1e9f;
     for (int i = 0; i < n; i++) {
         pt q = p[(i + 1) % n];
-        a += p[i].x * q.y - q.x * p[i].y;
+        a += (double)p[i].x * q.y - (double)q.x * p[i].y;
         x0 = fminf(x0, p[i].x); x1 = fmaxf(x1, p[i].x); y0 = fminf(y0, p[i].y); y1 = fmaxf(y1, p[i].y);
     }
     if (a == 0 || x0 != x0) return;
@@ -391,7 +396,7 @@ static void polygon(const pt *p, int n, int aa, int second)
             int in = 1;
             for (int i = 0; i < n && in; i++) {
                 int sm = aa >> (3 - i) & 1 || (n == 3 && i == 2 && aa & 1);   /* edge 0..3 = DRAW_CMD bits 26..23; the last edge of a triangle: 24 or 23 */
-                float e = s * cross(p[i], p[(i + 1) % n], sm ? sx : (float)x + .5f, sm ? sy : (float)y + .5f);
+                double e = s * cross(p[i], p[(i + 1) % n], sm ? sx : (float)x + .5f, sm ? sy : (float)y + .5f);
                 pt d = { p[(i + 1) % n].x - p[i].x, p[(i + 1) % n].y - p[i].y };
                 if (e < 0 || (e == 0 && !(s * d.y < 0 || (d.y == 0 && s * d.x > 0)))) in = 0;
             }
@@ -433,6 +438,7 @@ static void draw(uint32_t cmd)
         q->x = (f32(m[0]) * x + f32(m[1]) * y + f32(m[2])) / w; q->y = (f32(m[3]) * x + f32(m[4]) * y + f32(m[5])) / w;
     }
     st.draws++;
+    if (((k == 4 || k == 5) && cmd >> 28 & 1) || (k == 2 && cmd >> 29 & 1)) return;      /* measured: independent of the direction */
     if (k > 5 && chip != PGX_SIM_U5G9) { fail("draw command %d needs the vector unit", k); return; }
     switch (k) {
     case 1: case 10: line(v[0], v[1], aa); return;

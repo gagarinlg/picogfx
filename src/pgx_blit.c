@@ -3,7 +3,11 @@
 /* Images, interpolation of attributes, transitions. */
 #if defined(__GNUC__) && !defined(__clang__)
 /* whatever the project is built with; and no calls of memcpy() and memset(), which may be slow, in place of loops */
-#pragma GCC optimize ("O3", "no-tree-loop-distribute-patterns", "align-functions=16")
+#pragma GCC optimize ("O3", "no-tree-loop-distribute-patterns", "align-functions=16", "fp-contract=off")
+#endif
+/* Joined operations (fp-contract) round differently from the original library, and the last bits of a corner decide about pixels. */
+#if defined(__clang__)
+#pragma STDC FP_CONTRACT OFF
 #endif
 
 #include "pgx_internal.h"
@@ -68,13 +72,18 @@ void pgx_blit_rotate(int x, int y, uint32_t rotation) { pgx_blit_rotate_partial(
 /* The point px, py of the image comes to cx, cy; the image is turned about it. */
 void pgx_blit_rotate_pivot(float cx, float cy, float px, float py, float degrees_cw)
 {
-    float c = pgx_cos(degrees_cw), s = pgx_sin(degrees_cw), w = (float)source()->w, h = (float)source()->h, v[8];
+    const float c = pgx_cos(degrees_cw), s = pgx_sin(degrees_cw), w = (float)source()->w, h = (float)source()->h;
+    float v[8];
     for (int i = 0; i < 4; i++) {
-        float dx = (i == 1 || i == 2 ? w : 0) - px, dy = (i >= 2 ? h : 0) - py;
-        v[2 * i] = cx + c * dx - s * dy;
-        v[2 * i + 1] = cy + s * dx + c * dy;
+        const float dx = (i == 1 || i == 2 ? w : 0) - px, dy = (i >= 2 ? h : 0) - py;
+        v[2 * i] = cx + (c * dx - s * dy);
+        v[2 * i + 1] = cy + (s * dx + c * dy);
     }
-    affine(c, s, px - c * cx - s * cy, -s, c, py + s * cx - c * cy);
+
+    /* From the corners like the original: the last bit of the matrix decides which pixel of the image is taken. */
+    pgx_matrix3x3_t m;
+    if (pgx_mat3x3_quad_to_rect(source()->w, source()->h, v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], m) != 0) return;
+    pgx_i_matrix((const float *)m);
     pgx_i_quad(v, pgx_i.aa);
 }
 

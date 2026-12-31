@@ -92,9 +92,9 @@ static PGX_RARE void arc(const sink *k, const pgx_v_shape *s, point p, const flo
     float mx = 0.5f * (p.x + e.x), my = 0.5f * (p.y + e.y);
     int n = pgx_i_max(1, pgx_i_ceil(fabsf(da) / 1.58f));
     float st = da / (float)n, t = 4.0f / 3.0f * tanf(st / 4);
-    float c0 = pgx_cos_r(a0), s0 = pgx_sin_r(a0);
+    float c0 = pgx_i_cos_r(a0), s0 = pgx_i_sin_r(a0);
     for (int i = 1; i <= n; i++) {
-        float a = a0 + st * (float)i, c1 = pgx_cos_r(a), s1 = pgx_sin_r(a);
+        float a = a0 + st * (float)i, c1 = pgx_i_cos_r(a), s1 = pgx_i_sin_r(a);
         const float u[6] = { cx + c0 - t * s0, cy + s0 + t * c0, cx + c1 + t * s1, cy + s1 - t * c1, cx + c1, cy + s1 };
         point q[3];
         for (int j = 0; j < 3; j++) q[j] = OUT(mx + co * rx * u[2 * j] - si * ry * u[2 * j + 1], my + si * rx * u[2 * j] + co * ry * u[2 * j + 1]);
@@ -1285,7 +1285,7 @@ static PGX_RARE void round_part(point c, float a, float da)
     }
 
     int n = pgx_i_max(1, pgx_i_ceil(fabsf(da) / pen.round));
-    float st = da / (float)n, cd = pgx_cos_r(st), sd = pgx_sin_r(st), back = pen.over > 1e-6f ? 0.05f * st : 0, x = pen.h * pgx_cos_r(a), y = pen.h * pgx_sin_r(a);
+    float st = da / (float)n, cd = pgx_i_cos_r(st), sd = pgx_i_sin_r(st), back = pen.over > 1e-6f ? 0.05f * st : 0, x = pen.h * pgx_i_cos_r(a), y = pen.h * pgx_i_sin_r(a);
     point v[4];
     v[0] = c;
     v[1] = (point){ c.x + x, c.y + y };
@@ -1850,7 +1850,7 @@ static uint32_t draw_rounded(float x, float y, float w, float h, float rx, float
     /* n steps in a quarter, the angle st each; the outline runs through the middle between corners and chords */
     const float size = pgx_i_maxf(rx, ry) * largest_scale(m);
     const int n = pgx_i_max(1, pgx_i_ceil(0.5553604f * pgx_i_sqrt(size / g.tol) - 0.5f));       /* pi / (4 sqrt(2)) */
-    const float st = 3.14159265f / (float)(2 * n + 1), sh = pgx_sin_r(0.5f * st), ch = pgx_cos_r(0.5f * st), sd = 2 * sh * ch, cd = 1 - 2 * sh * sh, k = 1.5f - 0.5f * ch;
+    const float st = 3.14159265f / (float)(2 * n + 1), sh = pgx_i_sin_r(0.5f * st), ch = pgx_i_cos_r(0.5f * st), sd = 2 * sh * ch, cd = 1 - 2 * sh * sh, k = 1.5f - 0.5f * ch;
     const float cx = x + 0.5f * w, a = 0.5f * w - rx, kx = rx * k, ky = ry * k, top = y + ry, bottom = y + h - ry;
     rounded r = { .mx = m[0] * cx + m[2], .my = m[3] * cx + m[5], .kx = m[1], .ky = m[4], .wx = m[0], .wy = m[3],
                   .cmd = PGX_DRAW_QUAD | (g.aa & (PGX_AA_E0 | PGX_AA_E2)), .first = g.aa & PGX_AA_E3 };
@@ -1977,7 +1977,7 @@ static uint32_t direct_ring(float cx, float cy, float r, float a0, float a1, boo
     if (start_direct(box, t, 0, q, 1)) {
         float span = (a1 - a0) * 0.017453293f, from = a0 * 0.017453293f;
         int n = pgx_i_max(full ? 3 : 1, pgx_i_ceil(span / (2.8f * pgx_i_sqrt(g.tol / pgx_i_maxf(ro * k, 1)))));
-        float st = span / (float)n, cd = pgx_cos_r(st), sd = pgx_sin_r(st), x = pgx_cos_r(from), y = pgx_sin_r(from), xe = pgx_cos(full ? a0 : a1), ye = pgx_sin(full ? a0 : a1);
+        float st = span / (float)n, cd = pgx_i_cos_r(st), sd = pgx_i_sin_r(st), x = pgx_i_cos_r(from), y = pgx_i_sin_r(from), xe = pgx_cos(full ? a0 : a1), ye = pgx_sin(full ? a0 : a1);
         const float xs = x, ys = y;
         pen_start((point){ cx, cy }, false);
         for (int i = 1; i <= n; i++) {

@@ -261,6 +261,7 @@
 #define nema_enable_aa                           pgx_enable_aa
 #define nema_enable_aa_flags                     pgx_enable_aa_flags
 #define nema_tri_cull                            pgx_tri_cull
+#define nema_hide_triangles                      pgx_hide_triangles
 #define nema_set_depth                           pgx_set_depth
 #define nema_set_gradient                        pgx_set_gradient
 #define nema_get_dirty_region                    pgx_get_dirty_region
@@ -292,6 +293,7 @@
 #define nema_fill_triangle_fan_f                 pgx_fill_triangle_fan_f
 #define nema_draw_triangle_aa                    pgx_draw_triangle_aa
 #define nema_draw_rounded_rect_aa                pgx_draw_rounded_rect_aa
+#define nema_stroke_rounded_rect_aa              pgx_stroke_rounded_rect_aa
 #define nema_fill_rounded_rect_aa                pgx_fill_rounded_rect_aa
 #define nema_draw_quad_aa                        pgx_draw_quad_aa
 #define nema_set_raster_color                    pgx_set_raster_color
@@ -448,6 +450,7 @@
 #define nema_mat4x4_rotate_Z                     pgx_mat4x4_rotate_Z
 #define nema_mat4x4_load_perspective             pgx_mat4x4_load_perspective
 #define nema_mat4x4_load_perspective_rh          pgx_mat4x4_load_perspective_rh
+#define nema_mat4x4_perspective_rh               pgx_mat4x4_perspective_rh
 #define nema_mat4x4_load_ortho                   pgx_mat4x4_load_ortho
 #define nema_mat4x4_load_ortho_2d                pgx_mat4x4_load_ortho_2d
 #define nema_mat4x4_look_at_rh                   pgx_mat4x4_look_at_rh

@@ -3,7 +3,11 @@
 /* Trigonometry, matrices, easing. Single precision only; nothing here touches the GPU. */
 #if defined(__GNUC__) && !defined(__clang__)
 /* whatever the project is built with; and no calls of memcpy() and memset(), which may be slow, in place of loops */
-#pragma GCC optimize ("O3", "no-tree-loop-distribute-patterns", "align-functions=16")
+#pragma GCC optimize ("O3", "no-tree-loop-distribute-patterns", "align-functions=16", "fp-contract=off")
+#endif
+/* Joined operations (fp-contract) round differently from the original library, and the last bits of a corner decide about pixels. */
+#if defined(__clang__)
+#pragma STDC FP_CONTRACT OFF
 #endif
 
 #include "pgx_internal.h"
@@ -19,17 +23,87 @@ static float quarter(float q, int shift)
                     : x * (1.0f + y * (-0.16666667f + y * (0.0083333310f + y * (-0.00019840874f + y * 2.7525562e-6f))));
     return n & 2 ? -r : r;
 }
-float pgx_sin(float d)   { return quarter(d * (1.0f / 90.0f), 0); }
-float pgx_cos(float d)   { return quarter(d * (1.0f / 90.0f), 1); }
-float pgx_sin_r(float r) { return quarter(r * PGX_2_PI, 0); }
-float pgx_cos_r(float r) { return quarter(r * PGX_2_PI, 1); }
+float pgx_i_sin_r(float r) { return quarter(r * PGX_2_PI, 0); }
+float pgx_i_cos_r(float r) { return quarter(r * PGX_2_PI, 1); }
+
+/* The functions for applications give the values of the original library: a polynomial of the sixth degree with an error of 3e-5. Pictures
+   of rotated images and of arcs are the same only with these. */
+#define PI     3.14159265f
+#define TWO_PI 6.28318531f
+static float cosine(float r)
+{
+    if (!(r > -1e9f && r < 1e9f)) return 0;
+
+    /* The original goes one turn too far for negative angles, which costs some accuracy. */
+    if (r < 0) r = (float)((int)(-r / TWO_PI) + 1) * TWO_PI - r;
+    if (r >= TWO_PI) r -= (float)(int)(r / TWO_PI) * TWO_PI;
+
+    bool negative = r >= PI;
+    if (negative) r -= PI;
+    if (r > PI / 2) {
+        r = PI - r;
+        negative = !negative;
+    }
+
+    const float q = r * r;
+    const float v = ((0.0415896000f - q * 0.00129810628f) * q - 0.5f) * q + 1;
+
+    return negative ? -v : v;
+}
+
+float pgx_sin_r(float r) { return cosine(r - PI / 2); }
+float pgx_cos_r(float r) { return cosine(r); }
+float pgx_sin(float d)
+{
+    return cosine(d * (PI / 180) - PI / 2);
+}
+float pgx_cos(float d) { return cosine(d * (PI / 180)); }
 float pgx_tan(float d)   { return pgx_sin(d) / pgx_cos(d); }
 float pgx_tan_r(float r) { return pgx_sin_r(r) / pgx_cos_r(r); }
-float pgx_sqrt(float x)  { return x > 0 ? pgx_i_sqrt(x) : 0; }
-float pgx_pow(float x, float y) { return powf(x, y); }
-float pgx_atan2_r(float y, float x) { return atan2f(y, x); }
-float pgx_atan2(float y, float x)   { return pgx_rad_to_deg(atan2f(y, x)); }
-float pgx_atan(float x)  { return pgx_rad_to_deg(atanf(x)); }
+
+/* One step of the well known approximation of 1 / sqrt(x), at most 0.18 % too small. */
+float pgx_sqrt(float x)
+{
+    if (x == 0) return 0;
+
+    union { float f; uint32_t u; } guess = { x };
+    guess.u = 0x5f3759dfu - (guess.u >> 1);
+    const float y = guess.f;
+
+    return x * y * (1.5f - 0.5f * x * y * y);
+}
+
+
+/* Works on the bits, which are roughly the logarithm: up to 7 % off for powers of 2, 20 % for others. powf() is the exact one. */
+float pgx_pow(float x, float y)
+{
+    union { float f; int32_t i; } v = { x };
+    v.i = (int32_t)(y * (float)(v.i - 1065307417) + 1065307417.0f);
+
+    return v.f;
+}
+/* The angle grows evenly along the sides of a diamond: up to 4 degrees off. atan2f() is the exact one. */
+float pgx_atan2_r(float y, float x)
+{
+    const float height = fabsf(y);
+    float angle;
+    if (x == 0 && height == 0) return PI / 2;
+    if (x >= 0) angle = PI / 4 - PI / 4 * ((x - height) / (x + height));
+    else angle = 3 * PI / 4 - PI / 4 * ((x + height) / (height - x));
+
+    return y < 0 ? -angle : angle;
+}
+float pgx_atan2(float y, float x) { return pgx_rad_to_deg(pgx_atan2_r(y, x)); }
+
+/* up to 0.3 degrees off */
+float pgx_atan(float x)
+{
+    const float scaled = x * 57.2958f;
+    if (fabsf(x) <= 1) return scaled / (1 + 0.28f * x * x);
+    if (fabsf(x) > 1e18f) return x > 0 ? 90.0f : -90.0f;
+
+    return (x > 0 ? 90.0f : -90.0f) - scaled / (x * x + 0.28f);
+}
 
 int pgx_f2fx(float f)
 {
@@ -118,44 +192,40 @@ int pgx_mat3x3_invert(pgx_matrix3x3_t m)
 /* The unit square becomes the quad: corner (0,0) -> 0, (1,0) -> 1, (1,1) -> 2, (0,1) -> 3. The last element of m is 1. */
 int pgx_mat3x3_square_to_quad(float x0, float y0, float x1, float y1, float x2, float y2, float x3, float y3, pgx_matrix3x3_t m)
 {
-    float sx = x0 - x1 + x2 - x3, sy = y0 - y1 + y2 - y3, g = 0, h = 0;
-    if (sx != 0 || sy != 0) {
-        float ax = x1 - x2, bx = x3 - x2, ay = y1 - y2, by = y3 - y2, det = ax * by - bx * ay;
-        if (!(fabsf(det) > 1e-9f)) return -1;
-        g = (sx * by - bx * sy) / det;
-        h = (ax * sy - sx * ay) / det;
+    const float sx = x0 - x1 + x2 - x3, sy = y0 - y1 + y2 - y3;
+    m[0][2] = x0;
+    m[1][2] = y0;
+    m[2][2] = 1;
+    if (fabsf(sx) < 1e-5f && fabsf(sy) < 1e-5f) {               /* a parallelogram */
+        m[0][0] = x1 - x0; m[0][1] = x2 - x1;
+        m[1][0] = y1 - y0; m[1][1] = y2 - y1;
+        m[2][0] = m[2][1] = 0;
+        return 0;
     }
-    m[0][0] = x1 - x0 + g * x1; m[0][1] = x3 - x0 + h * x3; m[0][2] = x0;
-    m[1][0] = y1 - y0 + g * y1; m[1][1] = y3 - y0 + h * y3; m[1][2] = y0;
-    m[2][0] = g; m[2][1] = h; m[2][2] = 1;
+
+    const float ax = x1 - x2, bx = x3 - x2, ay = y1 - y2, by = y3 - y2, det = ax * by - bx * ay;
+    if (!(fabsf(det) > 1e-9f)) return -1;
+
+    const float k = 1 / det, g = (sx * by - bx * sy) * k, h = (ax * sy - sx * ay) * k;
+    m[0][0] = x1 - x0 + g * x1; m[0][1] = x3 - x0 + h * x3;
+    m[1][0] = y1 - y0 + g * y1; m[1][1] = y3 - y0 + h * y3;
+    m[2][0] = g;                m[2][1] = h;
+
     return 0;
 }
 
 int pgx_mat3x3_quad_to_rect(int width, int height, float x0, float y0, float x1, float y1, float x2, float y2, float x3, float y3, pgx_matrix3x3_t m)
 {
     if (width <= 0 || height <= 0) return -1;
-    const float sx = x0 - x1 + x2 - x3, sy = y0 - y1 + y2 - y3;
-    float g = 0, h = 0;                                         /* pgx_mat3x3_square_to_quad() */
-    if (sx != 0 || sy != 0) {
-        const float ax = x1 - x2, bx = x3 - x2, ay = y1 - y2, by = y3 - y2, det = ax * by - bx * ay;
-        if (!(fabsf(det) > 1e-9f)) return -1;
-        const float k = 1 / det;
-        g = (sx * by - bx * sy) * k;
-        h = (ax * sy - sx * ay) * k;
+    int error = pgx_mat3x3_square_to_quad(x0, y0, x1, y1, x2, y2, x3, y3, m);
+    if (!error) error = pgx_mat3x3_invert(m);
+    if (error) return error;
+
+    for (int i = 0; i < 3; i++) {
+        m[0][i] *= (float)width;
+        m[1][i] *= (float)height;
     }
-    const float a = x1 - x0 + g * x1, b = x3 - x0 + h * x3, d = y1 - y0 + g * y1, e = y3 - y0 + h * y3;
-    /* its adjugate, which is the inverse except for the scale */
-    const float p0 = e - y0 * h, p1 = x0 * h - b, p2 = b * y0 - x0 * e, q0 = y0 * g - d, q1 = a - x0 * g, q2 = x0 * d - a * y0, r0 = d * h - e * g, r1 = b * g - a * h, r2 = a * e - b * d;
-    const float t0 = a * p0, t1 = b * q0, t2 = x0 * r0;
-    if (!(fabsf(t0 + t1 + t2) > 1e-6f * (fabsf(t0) + fabsf(t1) + fabsf(t2)))) return -1;
-    /* The scale is free: w = 1 in the middle of the quad keeps the numbers small; an affine result gets the row 0, 0, 1. */
-    const float w = r0 * 0.25f * (x0 + x1 + x2 + x3) + r1 * 0.25f * (y0 + y1 + y2 + y3) + r2;
-    if (!(fabsf(w) > 1e-12f)) return -1;
-    const float k = 1 / w, ku = k * (float)width, kv = k * (float)height;
-    m[0][0] = p0 * ku; m[0][1] = p1 * ku; m[0][2] = p2 * ku;
-    m[1][0] = q0 * kv; m[1][1] = q1 * kv; m[1][2] = q2 * kv;
-    if (sx == 0 && sy == 0) { m[2][0] = m[2][1] = 0; m[2][2] = 1; }
-    else { m[2][0] = r0 * k; m[2][1] = r1 * k; m[2][2] = r2 * k; }
+
     return 0;
 }
 
@@ -196,7 +266,7 @@ void pgx_mat4x4_rotate_Z(pgx_matrix4x4_t m, float a) { turn(m, 0, 1, a); }
 
 static void perspective(pgx_matrix4x4_t m, float fovy, float aspect, float dir)
 {
-    float t = 1.0f / pgx_tan(0.5f * fovy);
+    const float half = 0.5f * fovy, t = pgx_cos(half) / pgx_sin(half);
     pgx_i_clear(m, sizeof(pgx_matrix4x4_t));
     m[0][0] = t / aspect; m[1][1] = t; m[3][2] = dir;
 }
@@ -208,86 +278,161 @@ void pgx_mat4x4_load_perspective(pgx_matrix4x4_t m, float fovy, float aspect, fl
     m[2][3] = -2.0f * f * n / (f - n);
 }
 /* z points out of the picture, depth 0..1 */
-void pgx_mat4x4_load_perspective_rh(pgx_matrix4x4_t m, float fovy, float aspect, float n, float f)
+void pgx_mat4x4_perspective_rh(pgx_matrix4x4_t m, float fovy, float aspect, float n, float f)
 {
     perspective(m, fovy, aspect, -1);
     m[2][2] = f / (n - f);
     m[2][3] = n * f / (n - f);
 }
-void pgx_mat4x4_load_ortho(pgx_matrix4x4_t m, float l, float r, float b, float t, float n, float f)
+void pgx_mat4x4_load_perspective_rh(pgx_matrix4x4_t m, float fovy, float aspect, float n, float f)
 {
-    pgx_i_clear(m, sizeof(pgx_matrix4x4_t));
-    m[0][0] = 2.0f / (r - l); m[0][3] = -(r + l) / (r - l);
-    m[1][1] = 2.0f / (t - b); m[1][3] = -(t + b) / (t - b);
-    m[2][2] = -2.0f / (f - n); m[2][3] = -(f + n) / (f - n);
-    m[3][3] = 1;
+    pgx_mat4x4_perspective_rh(m, fovy, aspect, n, f);
+    m[3][3] = 1;                                                /* as the original library has it */
 }
-void pgx_mat4x4_load_ortho_2d(pgx_matrix4x4_t m, float l, float r, float b, float t) { pgx_mat4x4_load_ortho(m, l, r, b, t, -1, 1); }
+
+static bool normalise(float v[3])
+{
+    const float square = v[0] * v[0] + v[1] * v[1] + v[2] * v[2];
+    if (!(square > 0)) return false;
+
+    const float k = 1 / pgx_sqrt(square);
+    for (int i = 0; i < 3; i++) v[i] *= k;
+
+    return true;
+}
 
 void pgx_mat4x4_look_at_rh(pgx_matrix4x4_t m, float ex, float ey, float ez, float cx, float cy, float cz, float ux, float uy, float uz)
 {
-    float f[3] = { cx - ex, cy - ey, cz - ez }, l = pgx_i_sqrt(f[0] * f[0] + f[1] * f[1] + f[2] * f[2]);
-    pgx_mat4x4_load_identity(m);
-    if (!(l > 0)) return;
-    for (int i = 0; i < 3; i++) f[i] /= l;
-    float s[3] = { f[1] * uz - f[2] * uy, f[2] * ux - f[0] * uz, f[0] * uy - f[1] * ux };
-    l = pgx_i_sqrt(s[0] * s[0] + s[1] * s[1] + s[2] * s[2]);
-    if (!(l > 0)) return;
-    for (int i = 0; i < 3; i++) s[i] /= l;
-    const float u[3] = { s[1] * f[2] - s[2] * f[1], s[2] * f[0] - s[0] * f[2], s[0] * f[1] - s[1] * f[0] };
-    for (int i = 0; i < 3; i++) { m[0][i] = s[i]; m[1][i] = u[i]; m[2][i] = -f[i]; }
-    m[0][3] = -(s[0] * ex + s[1] * ey + s[2] * ez);
-    m[1][3] = -(u[0] * ex + u[1] * ey + u[2] * ez);
-    m[2][3] = f[0] * ex + f[1] * ey + f[2] * ez;
-}
+    float z[3] = { ex - cx, ey - cy, ez - cz };                 /* backwards */
+    if (!normalise(z)) return;
 
-/* In: object coordinates x, y, z. Out: pixels, depth between near and far, w. Returns 1 if the point is outside of the visible volume.
-   As in the original, y keeps its direction: a projection for y upwards needs a scale of -1. */
+    float x[3] = { uy * z[2] - uz * z[1], uz * z[0] - ux * z[2], ux * z[1] - uy * z[0] };
+    if (!normalise(x)) return;
+
+    const float y[3] = { z[1] * x[2] - z[2] * x[1], z[2] * x[0] - z[0] * x[2], z[0] * x[1] - z[1] * x[0] };
+    for (int i = 0; i < 3; i++) {
+        m[0][i] = x[i];
+        m[1][i] = y[i];
+        m[2][i] = z[i];
+    }
+    for (int i = 0; i < 3; i++) m[i][3] = -(m[i][0] * ex + m[i][1] * ey + m[i][2] * ez);
+}
 int pgx_mat4x4_obj_to_win_coords(pgx_matrix4x4_t mvp, float x_orig, float y_orig, int width, int height, float n, float f, float *x, float *y, float *z, float *w)
 {
     *w = 1.0f;
     pgx_mat4x4_mul_vec(mvp, x, y, z, w);
-    int outside = !(*w > 0) || fabsf(*x) > *w || fabsf(*y) > *w || fabsf(*z) > *w;
     if (*w == 0) return 1;
-    float k = 1.0f / *w;
-    *x = x_orig + 0.5f * (float)width * (1.0f + *x * k);
-    *y = y_orig + 0.5f * (float)height * (1.0f + *y * k);
-    *z = 0.5f * (f - n) * *z * k + 0.5f * (f + n);
+
+    const float limit = fabsf(*w), across = 0.5f * (float)width, down = 0.5f * (float)height;
+    const int outside = fabsf(*x) > limit || fabsf(*y) > limit || fabsf(*z) > limit;
+    *x = *x / *w * across + x_orig + across;
+    *y = *y / *w * down + y_orig + down;
+    *z = 0.5f * ((f - n) * (*z / *w) + f + n);
+
     return outside;
 }
 
 /* ------------------------------------------------------------------ easing. "in" functions; the others follow by symmetry */
-static float power(float p, int n) { float r = p; while (--n) r *= p; return r; }
-static float back(float p) { return p * p * p - p * pgx_sin(180.0f * p); }
-static float elastic(float p) { return p <= 0 ? 0 : p >= 1 ? 1 : pgx_sin(1170.0f * p) * powf(2.0f, 10.0f * (p - 1.0f)); }
-static float expo(float p) { return p <= 0 ? 0 : p >= 1 ? 1 : powf(2.0f, 10.0f * (p - 1.0f)); }
-static float circ(float p) { return 1.0f - pgx_i_sqrt(pgx_i_maxf(0, 1.0f - p * p)); }
-static float sine(float p) { return 1.0f - pgx_cos(90.0f * p); }
-static float bounce(float p)
-{
-    static const float start[4] = { 0, 1.5f / 2.75f, 2.25f / 2.75f, 2.625f / 2.75f }, height[4] = { 0, 0.75f, 0.9375f, 0.984375f };
-    p = 1.0f - p;
-    int i = p < 1 / 2.75f ? 0 : p < 2 / 2.75f ? 1 : p < 2.5f / 2.75f ? 2 : 3;
-    p -= start[i];
-    return 1.0f - (7.5625f * p * p + height[i]);
-}
+#define SIN_QUARTER(p) pgx_sin_r((p) * (PI / 2))                /* p quarter turns */
+#define SIN_HALF(p)    pgx_sin_r((p) * PI)
+#define COS_HALF(p)    pgx_cos_r((p) * PI)
+#define SIN_13(p)      pgx_sin_r(13 * PI / 2 * (p))             /* 13 quarter turns */
+
 float pgx_ez_linear(float p) { return p; }
-#define EASE(name, f) \
-    float pgx_ez_##name##_in(float p)     { return f(p); } \
-    float pgx_ez_##name##_out(float p)    { return 1.0f - f(1.0f - p); } \
-    float pgx_ez_##name##_in_out(float p) { return p < 0.5f ? 0.5f * f(2.0f * p) : 1.0f - 0.5f * f(2.0f - 2.0f * p); }
-#define P2(p) power(p, 2)
-#define P3(p) power(p, 3)
-#define P4(p) power(p, 4)
-#define P5(p) power(p, 5)
-EASE(quad, P2)
-EASE(cub, P3)
-EASE(quar, P4)
-EASE(quin, P5)
-EASE(sin, sine)
-EASE(circ, circ)
-EASE(exp, expo)
-EASE(elast, elastic)
-EASE(back, back)
-EASE(bounce, bounce)
+
+float pgx_ez_quad_in(float p) { return p * p; }
+float pgx_ez_quad_out(float p) { return 1 - (1 - p) * (1 - p); }
+float pgx_ez_quad_in_out(float p)
+{
+    const float f = 2 - 2 * p;
+    return p < 0.5f ? 2 * p * p : 1 - 0.5f * (f * f);
+}
+
+float pgx_ez_cub_in(float p) { return p * p * p; }
+float pgx_ez_cub_out(float p)
+{
+    const float f = p - 1;
+    return f * f * f + 1;
+}
+float pgx_ez_cub_in_out(float p)
+{
+    const float f = 2 * p - 2;
+    return p < 0.5f ? 4 * p * p * p : 0.5f * f * f * f + 1;
+}
+
+float pgx_ez_quar_in(float p) { return p * p * p * p; }
+float pgx_ez_quar_out(float p)
+{
+    const float f = p - 1;
+    return f * f * f * (1 - p) + 1;
+}
+float pgx_ez_quar_in_out(float p)
+{
+    const float f = p - 1;
+    return p < 0.5f ? 8 * p * p * p * p : -8 * f * f * f * f + 1;
+}
+
+float pgx_ez_quin_in(float p) { return p * p * p * p * p; }
+float pgx_ez_quin_out(float p)
+{
+    const float f = p - 1;
+    return f * f * f * f * f + 1;
+}
+float pgx_ez_quin_in_out(float p)
+{
+    const float f = 2 * p - 2;
+    return p < 0.5f ? 16 * p * p * p * p * p : 0.5f * f * f * f * f * f + 1;
+}
+
+float pgx_ez_sin_in(float p) { return SIN_QUARTER(p - 1) + 1; }
+float pgx_ez_sin_out(float p) { return SIN_QUARTER(p); }
+float pgx_ez_sin_in_out(float p) { return 0.5f * (1 - COS_HALF(p)); }
+
+float pgx_ez_circ_in(float p) { return 1 - pgx_sqrt(1 - p * p); }
+float pgx_ez_circ_out(float p) { return pgx_sqrt((2 - p) * p); }
+float pgx_ez_circ_in_out(float p)
+{
+    if (p < 0.5f) return 0.5f * (1 - pgx_sqrt(1 - 4 * (p * p)));
+    return 0.5f * (pgx_sqrt(-((2 * p - 3) * (2 * p - 1))) + 1);
+}
+
+float pgx_ez_exp_in(float p) { return p == 0 ? 0 : pgx_pow(2, 10 * (p - 1)); }
+float pgx_ez_exp_out(float p) { return p == 1 ? 1 : 1 - pgx_pow(2, -10 * p); }
+float pgx_ez_exp_in_out(float p)
+{
+    if (p == 0 || p == 1) return p;
+    return p < 0.5f ? 0.5f * pgx_pow(2, 20 * p - 10) : -0.5f * pgx_pow(2, -20 * p + 10) + 1;
+}
+
+float pgx_ez_elast_in(float p) { return SIN_13(p) * pgx_pow(2, 10 * (p - 1)); }
+float pgx_ez_elast_out(float p) { return SIN_13(-(p + 1)) * pgx_pow(2, -10 * p) + 1; }
+float pgx_ez_elast_in_out(float p)
+{
+    const float t = 2 * p;
+    if (p < 0.5f) return 0.5f * SIN_13(t) * pgx_pow(2, 10 * (t - 1));
+    return 0.5f * (SIN_13(-(t - 1 + 1)) * pgx_pow(2, -10 * (t - 1)) + 2);
+}
+
+float pgx_ez_back_in(float p) { return p * p * p - p * SIN_HALF(p); }
+float pgx_ez_back_out(float p) { return 1 - pgx_ez_back_in(1 - p); }
+float pgx_ez_back_in_out(float p)
+{
+    if (p < 0.5f) return 0.5f * pgx_ez_back_in(2 * p);
+    return 0.5f * (1 - pgx_ez_back_in(1 - (2 * p - 1))) + 0.5f;
+}
+
+float pgx_ez_bounce_out(float p)
+{
+    if (p < 4 / 11.0f) return 121 * p * p / 16;
+    if (p < 8 / 11.0f) return 363 / 40.0f * p * p - 99 / 10.0f * p + 17 / 5.0f;
+    if (p < 9 / 10.0f) return 4356 / 361.0f * p * p - 35442 / 1805.0f * p + 16061 / 1805.0f;
+    return 54 / 5.0f * p * p - 513 / 25.0f * p + 268 / 25.0f;
+}
+float pgx_ez_bounce_in(float p) { return 1 - pgx_ez_bounce_out(1 - p); }
+float pgx_ez_bounce_in_out(float p)
+{
+    if (p < 0.5f) return 0.5f * pgx_ez_bounce_in(p * 2);
+    return 0.5f * pgx_ez_bounce_out(p * 2 - 1) + 0.5f;
+}
+
 float pgx_ez(float A, float B, float steps, float cur_step, float (*ez_func)(float p)) { return A + (B - A) * ez_func(steps > 0 ? cur_step / steps : 1.0f); }

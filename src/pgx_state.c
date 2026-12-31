@@ -399,7 +399,8 @@ uint32_t pgx_enable_aa(uint8_t e0, uint8_t e1, uint8_t e2, uint8_t e3)
 {
     return pgx_enable_aa_flags((e0 ? PGX_AA_E0 : 0) | (e1 ? PGX_AA_E1 : 0) | (e2 ? PGX_AA_E2 : 0) | (e3 ? PGX_AA_E3 : 0));
 }
-void pgx_tri_cull(pgx_tri_cull_t cull) { pgx_i.cull = (uint32_t)cull; }
+void pgx_tri_cull(pgx_tri_cull_t cull) { pgx_i.cull = (uint32_t)cull & PGX_CULL_ALL; }
+void pgx_hide_triangles(pgx_tri_cull_t direction) { pgx_i.hidden = (uint32_t)direction & PGX_CULL_ALL; }
 void pgx_enable_depth(int enable) { (void)enable; }
 
 void pgx_enable_gradient(int enable) { pgx_i.gradient = enable != 0; }
@@ -490,6 +491,14 @@ void pgx_i_translate(float x, float y)
 
 void pgx_i_matrix(const float m[9])
 {
+    /* Like the original: a perspective as weak as this is none. */
+    if (m[8] != 1 && m[8] != 0 && fabsf(m[6]) < 1e-7f && fabsf(m[7]) < 1e-7f) {
+        float flat[9] = { 0, 0, 0, 0, 0, 0, 0, 0, 1 };
+        for (int i = 0; i < 6; i++) flat[i] = m[i] / m[8];
+        pgx_i_matrix(flat);
+        return;
+    }
+
     const uint32_t *b = (const uint32_t *)(const void *)m;
     uint32_t t[9];
 #if !defined(__GNUC__)                  /* others may assume that floats are not read as integers */
@@ -576,7 +585,7 @@ void pgx_i_rect(int x0, int y0, int x1, int y1)
     if (!p) return;
     pgx_i_put(&p, PGX_REG_STARTXY, pgx_i_yx(cx, cy));
     pgx_i_put(&p, PGX_REG_ENDXY, pgx_i_yx(x1, y1));
-    pgx_i_put(&p, PGX_CMD_HOLD | PGX_REG_DRAW_CMD, PGX_DRAW_RECT | PGX_DRAW_GRADIENT);
+    pgx_i_put(&p, PGX_CMD_HOLD | PGX_REG_DRAW_CMD, PGX_DRAW_RECT | PGX_DRAW_GRADIENT | pgx_i.cull);
     pgx_i_end(p);
 }
 
@@ -623,7 +632,7 @@ static void polygon(const float *v, int n, uint32_t cmd)
         for (int i = 1; i < n; i++) if (v[2 * i + 1] < v[2 * top + 1] || (v[2 * i + 1] == v[2 * top + 1] && v[2 * i] < v[2 * top])) top = i;
         pgx_i_gradient(pgx_i_floor(v[2 * top]), pgx_i_floor(v[2 * top + 1]));
     }
-    pgx_i_poly(v, n, cmd | (pgx_i.gradient ? PGX_DRAW_GRADIENT : 0));
+    pgx_i_poly(v, n, cmd | (pgx_i.gradient ? PGX_DRAW_GRADIENT : 0) | pgx_i.cull);
 }
 
 void pgx_i_quad(const float *v, uint32_t aa) { polygon(v, 4, PGX_DRAW_QUAD | aa); }

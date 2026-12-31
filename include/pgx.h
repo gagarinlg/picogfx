@@ -352,7 +352,10 @@ void     pgx_enable_gradient(int enable);               /* fills use the colour 
 void     pgx_enable_depth(int enable);                  /* no effect: neither variant has a depth unit */
 uint32_t pgx_enable_aa(uint8_t e0, uint8_t e1, uint8_t e2, uint8_t e3);     /* returns the previous flags */
 uint32_t pgx_enable_aa_flags(uint32_t aa);
+/* As in the original library this sets two bits of the draw command that have nothing to do with the direction: with PGX_CULL_CW no triangle
+   and no quad is drawn, with PGX_CULL_CCW no rectangle. pgx_hide_triangles() leaves out the triangles and quads of one direction. */
 void     pgx_tri_cull(pgx_tri_cull_t cull);
+void     pgx_hide_triangles(pgx_tri_cull_t direction);  /* for functions that take three or four corners as float, and for images on quads */
 void     pgx_set_depth(float start, float dx, float dy);
 /* Colour values 0..255 at the first pixel of the next shape and their change per pixel. For triangles and quads the first pixel is that of the top vertex. */
 void     pgx_set_gradient(float r_init, float g_init, float b_init, float a_init, float r_dx, float r_dy, float g_dx, float g_dy, float b_dx, float b_dy, float a_dx, float a_dy);
@@ -390,7 +393,9 @@ void pgx_fill_triangle_f(float x0, float y0, float x1, float y1, float x2, float
 void pgx_fill_triangle_strip_f(float *vertices, int num_vertices, int stride, uint32_t rgba8888);           /* stride in floats */
 void pgx_fill_triangle_fan_f(float *vertices, int num_vertices, int stride, uint32_t rgba8888);
 void pgx_draw_triangle_aa(float x0, float y0, float x1, float y1, float x2, float y2, float border_width, uint32_t color);
+/* Like the original library this one leaves the flags of pgx_enable_aa() changed: edges 0 and 2 are smooth afterwards. */
 void pgx_draw_rounded_rect_aa(float x, float y, float w, float h, float r, float border_width, uint32_t rgba8888);
+void pgx_stroke_rounded_rect_aa(float x, float y, float w, float h, float r, float border_width, uint32_t rgba8888);     /* without this */
 void pgx_fill_rounded_rect_aa(float x, float y, float w, float h, float r, uint32_t rgba8888);
 void pgx_draw_quad_aa(float x0, float y0, float x1, float y1, float x2, float y2, float x3, float y3, float border_width, uint32_t color);
 
@@ -511,7 +516,7 @@ void pgx_ext_hold_deassert_imm(uint32_t hold_id);
 #define pgx_ceil(f)    ((int)(f) + ((int)(f) < (f)))
 #define pgx_truncf(x)  ((x) < 0.0f ? pgx_ceil(x) : pgx_floor(x))
 #define pgx_fmod(x, y) ((x) - pgx_truncf((x) / (y)) * (y))
-float pgx_sin(float angle_degrees);                     /* error below 1e-6 */
+float pgx_sin(float angle_degrees);                     /* error up to 3e-5, the same values as the original library */
 float pgx_cos(float angle_degrees);
 float pgx_tan(float angle_degrees);
 float pgx_sin_r(float angle_radians);
@@ -553,9 +558,11 @@ void pgx_mat4x4_rotate_X(pgx_matrix4x4_t m, float angle_degrees);
 void pgx_mat4x4_rotate_Y(pgx_matrix4x4_t m, float angle_degrees);
 void pgx_mat4x4_rotate_Z(pgx_matrix4x4_t m, float angle_degrees);
 void pgx_mat4x4_load_perspective(pgx_matrix4x4_t m, float fovy_degrees, float aspect, float nearVal, float farVal);
-void pgx_mat4x4_load_perspective_rh(pgx_matrix4x4_t m, float fovy_degrees, float aspect, float nearVal, float farVal);
+void pgx_mat4x4_load_perspective_rh(pgx_matrix4x4_t m, float fovy_degrees, float aspect, float nearVal, float farVal);   /* the original sets the last element to 1, which is wrong */
+void pgx_mat4x4_perspective_rh(pgx_matrix4x4_t m, float fovy_degrees, float aspect, float nearVal, float farVal);        /* the same with 0, correct */
 void pgx_mat4x4_load_ortho(pgx_matrix4x4_t m, float left, float right, float bottom, float top, float nearVal, float farVal);
 void pgx_mat4x4_load_ortho_2d(pgx_matrix4x4_t m, float left, float right, float bottom, float top);
+/* Writes the first three rows only; load the identity before. */
 void pgx_mat4x4_look_at_rh(pgx_matrix4x4_t m, float eye_x, float eye_y, float eye_z, float center_x, float center_y, float center_z, float up_x, float up_y, float up_z);
 int  pgx_mat4x4_obj_to_win_coords(pgx_matrix4x4_t mvp, float x_orig, float y_orig, int width, int height, float nearVal, float farVal, float *x, float *y, float *z, float *w);
 
