@@ -10,19 +10,29 @@ PATH="$HOST_GCC:$PATH" gcc -std=c99 -O2 -Wall -Wextra -shared -o build/pgx_sim.d
 FLAGS="-mthumb -mfloat-abi=hard -mfpu=fpv5-sp-d16 -std=gnu11 -Os -ffunction-sections"
 LINK="-nostartfiles -Wl,-Ttext=0x08000000 -Wl,-Tdata=0x20000000 -Wl,-emain -lm --specs=nosys.specs"
 own() {
-    rm -rf "build/obj_$1"; mkdir -p "build/obj_$1"
+    rm -rf "build/obj_$1" "build/own_$1.elf"; mkdir -p "build/obj_$1"
     for f in src/*.c; do
         "$ARM_GCC/arm-none-eabi-gcc" $2 $FLAGS -Wall -Wextra -Wshadow -Wdouble-promotion -Iinclude -c "$f" -o "build/obj_$1/$(basename "$f" .c).o" || return 1
     done
     "$ARM_GCC/arm-none-eabi-gcc" $2 $FLAGS -Wall $TEST_FLAGS -Icompat -Iinclude -Itest test/*.c "build/obj_$1"/*.o $LINK -o "build/own_$1.elf" 2>&1 | grep -E "error|warning: [^_]|undefined" | grep -v "not implemented"
+    [ -f "build/own_$1.elf" ]
 }
 vendor() {
+    rm -f "build/vendor_$1.elf"
     "$ARM_GCC/arm-none-eabi-gcc" $2 $FLAGS -w $TEST_FLAGS "-I$VENDOR/$3/include" -Itest test/*.c -Wl,--whole-archive "$VENDOR/$3/lib/core/$4/gcc/libnemagfx-float-abi-hard.a" -Wl,--no-whole-archive $LINK -o "build/vendor_$1.elf" 2>&1 | grep -E "error|undefined"
+    [ -f "build/vendor_$1.elf" ]
 }
-own h7s7 -mcpu=cortex-m7 & own u5g9 -mcpu=cortex-m33 &
+jobs=""
+own h7s7 -mcpu=cortex-m7 & jobs="$jobs $!"
+own u5g9 -mcpu=cortex-m33 & jobs="$jobs $!"
 if [ -n "$VENDOR" ]; then
-    vendor h7s7 -mcpu=cortex-m7 NemaGFX_NemaP_m7_r01 cortex_m7 &
-    vendor u5g9 -mcpu=cortex-m33 NemaGFX_NemaPVG_m33_r01 cortex_m33 &
+    vendor h7s7 -mcpu=cortex-m7 NemaGFX_NemaP_m7_r01 cortex_m7 & jobs="$jobs $!"
+    vendor u5g9 -mcpu=cortex-m33 NemaGFX_NemaPVG_m33_r01 cortex_m33 & jobs="$jobs $!"
 fi
-wait
+result=0
+for job in $jobs; do
+    wait "$job" || result=1
+done
 ls build/*.elf
+[ $result = 0 ] || echo "The build failed." >&2
+exit $result
