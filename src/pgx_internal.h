@@ -45,6 +45,7 @@ typedef struct {
     pgx_word  imem[32];
     uint32_t  imem_known;
     int       imem_next;
+    bool      no_plain;                 /* a program of full length has overwritten the resident word */
 
     uint32_t  lost;
     pgx_i_tex tex[4];
@@ -89,6 +90,7 @@ void      pgx_i_set_any(uint32_t reg, uint32_t value);          /* pgx_i_set(): 
 int       pgx_i_done(int32_t id);
 void      pgx_i_close(pgx_cmdlist_t *cl);                       /* finish the lengths of a grown list */
 void      pgx_i_factor(uint32_t f, int s, int d, int *colour, int *alpha);      /* pgx_state.c */
+void      pgx_i_settle(void);                                   /* bring the resident word back */
 int       pgx_i_program(const pgx_word *w, int n);              /* load if necessary, returns the address */
 void      pgx_i_code(uint32_t ptr);                             /* CODEPTR, both of them if there are two */
 void      pgx_i_restore(uint32_t what);                         /* give back state in "lost" */
@@ -118,6 +120,10 @@ void     *pgx_i_alloc(size_t n);                                /* zeroed */
     (uint32_t)(ca) << 9 | (uint32_t)(cc) << 11 | (uint32_t)(cb) << 14 | (uint32_t)(cbm) << 16 | (uint32_t)(aa) << 19 | \
     (uint32_t)(ac) << 21 | (uint32_t)(cd) << 24 | (uint32_t)(ad) << 26)
 #define HI_R0           0x00000009u                             /* r0, for output */
+
+/* The most frequent program, r0 to texture 0, is always in the last word: pgx_init() loads it, and no list ends without it. */
+#define PGX_I_PLAIN     { LO_OUT, HI_END | HI_R0 }
+#define PGX_I_PLAIN_AT  ((uint32_t)pgx_i_dev.words - 1)
 
 #define CODE(start) (0x141f0000u | (uint32_t)(start))
 #define CODE_PRELOAD(t, pixel, d) (0x8000u | (uint32_t)((t) == 1 ? 0 : (t) == 0 ? 1 : (t)) << 10 | ((pixel) ? 0x1000u : 0u) | (uint32_t)(d) << 13)

@@ -1015,6 +1015,7 @@ bool pgx_v_begin(const float *box, const float *m, float grow, const pgx_v_paint
     static const pgx_word without[4] = { { LO_OUT | 1 << 7, HI_END | 0x10280011u }, { 0x000c0182u, 0x90280011u }, { 0x000c0182u, 0x9004c218u }, { 0x000c0182u, 0x900cc218u } };       /* colour in texture 3; r1 + C3, r1 - C3 */
     const uint32_t base = (uint32_t)pgx_v.stencil.base_phys;
     bind_stencil(PGX_L8);
+    pgx_i_set(PGX_REG_MATMULT, PGX_MATMULT_TRANSLATE);          /* nothing here has a texture: 24 cycles less per primitive */
     g.words = pgx_i_dev.vg ? pgx_i_program(with_unit, 3) : pgx_i_program(without, 4);
     /* Smoothed edges that two outlines share would remain visible, so these are counted. */
     g.inverting = !pgx_i_dev.vg && rule == PGX_VG_FILL_EVEN_ODD && only && single(only);

@@ -15,7 +15,7 @@
 extern uint32_t __stack;
 volatile uint32_t mbox[8];              /* request (number + 1), done, error, wait result, cycles of the GPU job */
 pgx_cmdlist_t CL;
-uint32_t bench[200][3];                 /* CPU cycles, GPU cycles, words of the list */
+uint32_t bench[200][4];                 /* CPU cycles, cycles from submitting to the end, words of the list, cycles of submitting */
 #define CYC (*(volatile uint32_t *)0xe0001004)
 static void fault(void) { mbox[2] = 0xdead; for (;;) __asm volatile("bkpt 1"); }
 void start(void)
@@ -45,9 +45,10 @@ void start(void)
                 for (int k = 0; k < 3; k++) {
                     pgx_cl_rewind(&CL); pgx_cl_bind(&CL); test_reset();
                     int o = CL.offset; uint32_t a = CYC; test_cases[i].run(); a = CYC - a; int n = CL.offset - o;
-                    uint32_t b = CYC; pgx_cl_submit(&CL); int e = pgx_cl_wait(&CL); b = CYC - b;
+                    uint32_t b = CYC; pgx_cl_submit(&CL); uint32_t c = CYC - b; int e = pgx_cl_wait(&CL); b = CYC - b;
                     if (!k || a < bench[i][0]) bench[i][0] = a;
                     if (!k || b < bench[i][1]) bench[i][1] = b;
+                    if (!k || c < bench[i][3]) bench[i][3] = c;
                     bench[i][2] = e ? 0xffffffffu : (uint32_t)n;
                 }
             }

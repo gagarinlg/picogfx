@@ -56,6 +56,11 @@ static void start_registers(void)
     for (int i = 0; i < 9; i++) pgx_reg_write(PGX_REG_MATRIX(i), 0);
     for (int i = 0; i < 3; i++) pgx_reg_write(PGX_REG_MATRIX(one[i]), 0x3f800000u);
     pgx_reg_write(PGX_REG_CONST(0), 0);
+
+    static const pgx_word plain = PGX_I_PLAIN;
+    pgx_reg_write(PGX_REG_IMEM_ADDR, PGX_I_PLAIN_AT);
+    pgx_reg_write(PGX_REG_IMEM_LOW, plain.lo);
+    pgx_reg_write(PGX_REG_IMEM_HIGH, plain.hi);
 }
 
 static void init_context(void)
@@ -235,6 +240,23 @@ void pgx_i_forget(void)
     pgx_i.epoch++;
 }
 
+void pgx_i_settle(void)
+{
+    static const pgx_word plain = PGX_I_PLAIN;
+    if (!pgx_i.no_plain) return;
+
+    uint32_t *p = pgx_i_room(6);
+    if (!p) return;
+    pgx_i_put(&p, PGX_REG_IMEM_ADDR, PGX_I_PLAIN_AT);
+    pgx_i_put(&p, PGX_REG_IMEM_LOW, plain.lo);
+    pgx_i_put(&p, PGX_REG_IMEM_HIGH, plain.hi);
+    pgx_i_end(p);
+
+    pgx_i.no_plain = false;
+    pgx_i.imem_known &= ~(1u << PGX_I_PLAIN_AT);
+    pgx_i.lost |= PGX_LOST_BLEND;                               /* the program that used the word may still be the active one */
+}
+
 /* A grown list consists of pieces that end with a jump to the next one. The jump needs the length of its target, which is known later. */
 #define TAIL PGX_CL_TAIL
 
@@ -308,7 +330,12 @@ static void observe(uint32_t reg, uint32_t value)
 {
     uint32_t r = reg & 0xffffffu;
     if (r >= 0x10000u || r == PGX_REG_CMDADDR || r == PGX_REG_CMDSIZE) { if (r != PGX_CL_NOP) pgx_i_forget(); return; }
-    if (r >= PGX_REG_IMEM_ADDR && r <= PGX_REG_IMEM_HIGH) { pgx_i.imem_known = 0; pgx_i.imem_next = 0; return; }
+    if (r >= PGX_REG_IMEM_ADDR && r <= PGX_REG_IMEM_HIGH) {
+        pgx_i.imem_known = 0;
+        pgx_i.imem_next = 0;
+        pgx_i.no_plain = true;
+        return;
+    }
     if (r < PGX_SHADOW && pgx_i_filtered(r)) pgx_i_note(r, value);
 }
 
@@ -350,6 +377,7 @@ int pgx_cl_almost_full(pgx_cmdlist_t *cl)
 /* ------------------------------------------------------------------ binding and submitting */
 static void bind(pgx_cmdlist_t *cl)
 {
+    if (pgx_i.cl) pgx_i_settle();
     pgx_i.root = pgx_i.cl = cl;                                 /* what is "lost" stays lost in the new list */
     pgx_i_forget();
     if (cl) while (pgx_i.cl->next && pgx_i.cl->next->offset > 0) pgx_i.cl = pgx_i.cl->next;     /* continue where it was left */
@@ -392,7 +420,10 @@ void pgx_cl_rewind(pgx_cmdlist_t *cl)
     else {
         for (pgx_cmdlist_t *p = cl; p; p = p->next) { p->offset = 0; p->size = p->bo.size / 8 * 2; p->flags &= ~PGX_CL_FULL; }
     }
-    if (pgx_i.root == cl) bind(cl);
+    if (pgx_i.root == cl) {
+        pgx_i.no_plain = false;                                 /* the command that would have overwritten it is gone */
+        bind(cl);
+    }
 }
 
 /* Set the lengths of the pieces and make the list visible to the GPU. */
@@ -409,6 +440,7 @@ void pgx_i_close(pgx_cmdlist_t *cl)
 static void submit_list(pgx_cmdlist_t *cl, int irq)
 {
     if (!cl || !cl->bo.base_virt) { pgx_i_error(PGX_ERR_INVALID_CL); return; }
+    if (pgx_i.root == cl) pgx_i_settle();
     if (cl->flags & PGX_CL_CIRCULAR) circular_submit(cl, irq);
     else if (cl->offset > 0) {
         pgx_i_close(cl);
@@ -457,14 +489,21 @@ void pgx_cl_return(void) { pgx_i_cmd(PGX_CMD_RETURN, 0); pgx_i_forget(); }
 /* ------------------------------------------------------------------ programs */
 int pgx_i_program(const pgx_word *w, int n)
 {
-    int size = pgx_i_dev.words;
+    static const pgx_word plain = PGX_I_PLAIN;
+    const int size = pgx_i_dev.words;
     if (n > size) return -1;
+
+    if (n == 1 && w->lo == plain.lo && w->hi == plain.hi) {
+        pgx_i_settle();
+        return (int)PGX_I_PLAIN_AT;
+    }
+
     for (int s = 0; s + n <= size && pgx_i.imem_known >> s; s++) {
         int i = 0;
         while (i < n && pgx_i.imem_known >> (s + i) & 1u && pgx_i.imem[s + i].lo == w[i].lo && pgx_i.imem[s + i].hi == w[i].hi) i++;
         if (i == n) return s;
     }
-    int at = pgx_i.imem_next + n <= size ? pgx_i.imem_next : 0;
+    int at = pgx_i.imem_next + n < size ? pgx_i.imem_next : 0;
     uint32_t *p = pgx_i_room(2 + 4 * n);
     if (!p) return at;
     pgx_i_put(&p, PGX_REG_IMEM_ADDR, (uint32_t)at);
@@ -476,6 +515,7 @@ int pgx_i_program(const pgx_word *w, int n)
     }
     pgx_i_end(p);
     pgx_i.imem_next = at + n;
+    if (n == size) pgx_i.no_plain = true;
     return at;
 }
 

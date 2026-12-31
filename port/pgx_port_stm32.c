@@ -97,13 +97,18 @@ int32_t pgx_sys_init(void)
 WEAK int pgx_wait_irq_cl(int id)
 {
     if (id < 0) return 0;
-    for (uint32_t n = 0;; n += LIMIT != 0xffffffffu) {
-        /* The numbers have 24 bits. The job is done if at least as many jobs came after it as are still waiting. */
-        uint32_t now = pgx_reg_read(0x148u), last = (uint32_t)ring.last_submission_id;
-        if (((last - (uint32_t)id) & PGX_SUBMISSION_ID_MASK) >= ((last - now) & PGX_SUBMISSION_ID_MASK)) return 0;
+
+    /* The numbers have 24 bits. A job that is older than the ring can hold was done long ago. */
+    const uint32_t jobs = (uint32_t)ring.bo.size / 48u;
+    if ((((uint32_t)ring.last_submission_id - (uint32_t)id) & PGX_SUBMISSION_ID_MASK) > jobs) return 0;
+
+    /* A short loop that leaves the memory alone, since the GPU needs it */
+    for (uint32_t n = 0; ((pgx_reg_read(0x148u) - (uint32_t)id) & 0x800000u) != 0; n += LIMIT != 0xffffffffu) {
         if (n >= LIMIT) return -1;
         PGX_WAIT();
     }
+
+    return 0;
 }
 WEAK int pgx_wait_irq(void) { return pgx_wait_irq_cl(ring.last_submission_id); }
 WEAK int pgx_wait_irq_brk(int id)

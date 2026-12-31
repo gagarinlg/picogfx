@@ -166,13 +166,15 @@ static void plain_blend(uint32_t rop, uint32_t out, pgx_tex_t fg)
     pgx_i.prog_const0 = 0;
     pgx_i.rop = rop;
     pgx_i.lost &= ~PGX_LOST_BLEND;
-    uint32_t *p = pgx_i_room(12), known = pgx_i.imem_known;
+    uint32_t *p = pgx_i_room(14), known = pgx_i.imem_known;
     if (!p) { pgx_i.lost |= PGX_LOST_BLEND; return; }
+    if (fg == PGX_NOTEX) pgx_i_keep(&p, PGX_REG_MATMULT, PGX_MATMULT_TRANSLATE);        /* saves 24 cycles per primitive */
     pgx_i_keep(&p, PGX_REG_ROP, rop);
     uint32_t at = 0;
     const pgx_word *w = pgx_i.imem;
+    if (out == LO_OUT && !pgx_i.no_plain) { at = PGX_I_PLAIN_AT; goto loaded; }
     for (; known & 1u; known >>= 1, w++, at++) if (w->lo == out && w->hi == hi) goto loaded;
-    if (at < (uint32_t)pgx_i_dev.words && at == (uint32_t)pgx_i.imem_next) {
+    if (at < PGX_I_PLAIN_AT && at == (uint32_t)pgx_i.imem_next) {
         pgx_i_put(&p, PGX_REG_IMEM_ADDR, at);
         pgx_i_put(&p, PGX_REG_IMEM_LOW, out);
         pgx_i_put(&p, PGX_REG_IMEM_HIGH, hi);
@@ -284,6 +286,7 @@ static void general_blend(uint32_t mode, pgx_tex_t dst_tex, pgx_tex_t fg, pgx_te
     b.w[b.n - 1].hi |= HI_END;
     rop |= mode & (PGX_BLOP_DST_CKEY | PGX_BLOP_DST_CKEY_NEG);
 done:
+    if (fg == PGX_NOTEX && !(mode & PGX_BLOP_STENCIL_TXTY)) pgx_i_set(PGX_REG_MATMULT, PGX_MATMULT_TRANSLATE);
     for (int i = 0; i < b.n; i++) pgx_i.prog[i] = b.w[i];
     pgx_i.prog_n = b.n;
     pgx_i.prog_ptr = code;
