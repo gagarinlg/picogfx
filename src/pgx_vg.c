@@ -1440,15 +1440,15 @@ static PGX_RARE void draw_sectors(const pgx_v_paint *q, const float *m)
     g.lost |= PGX_LOST_CLIP;
 }
 
-/* The stencil becomes an image of the coverage, multiplied by the mask if there is one. A8 cannot be written, but grey as L8. */
+/* The stencil becomes an image of the coverage, multiplied by the mask if there is one */
 static PGX_RARE void convert(uint8_t rule, const pgx_img_obj_t *mask)
 {
     program p;
     p.n = 0;
-    pgx_i_tex s = stencil(PGX_L8);
+    pgx_i_tex s = stencil(mask && pgx_i_dev.vg ? PGX_A8 : PGX_L8);
     pgx_i_tex_regs(0, &s);
     if (mask) {
-        pgx_i_tex t = { (uint32_t)mask->bo.base_phys, mask->format, (uint32_t)(mask->sampling_mode & ~0xcu) | PGX_TEX_BORDER, mask->w, mask->h, mask->stride };
+        pgx_i_tex t = { (uint32_t)mask->bo.base_phys, mask->format, PGX_TEX_BORDER, mask->w, mask->h, mask->stride };
         if (t.stride < 0) t.stride = pgx_stride_size(mask->format, mask->sampling_mode, mask->w);
         const float m[9] = { 1, 0, -pgx_v.mask_x, 0, 1, -pgx_v.mask_y, 0, 0, 1 };
         pgx_i_tex_regs(1, &t);
@@ -1458,8 +1458,8 @@ static PGX_RARE void convert(uint8_t rule, const pgx_img_obj_t *mask)
     pgx_i_set(PGX_REG_ROP, 1);
     if (g.inverting) pgx_i_tex_regs(3, &s);                     /* the coverage has to arrive in r, g, b */
     if (pgx_i_dev.vg) {
-        put(&p, LO_READ_XY(3, 1), mask ? HI(C_B, 0, 0, 1, 0, 3, 0, 0, 0, 0, 0) : 0);     /* meanwhile r3 = alpha of the mask */
-        put(&p, LO_IDLE, mask ? HI(C_MAD, 3, 1, 1, ZERO, 0, 0, 0, 0, 0, 0) : HI(C_B, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0));
+        put(&p, LO_READ_XY(3, 1), 0);
+        put(&p, LO_IDLE, mask ? HI(0, 0, 0, 0, 0, 0, A_MAD, 1, 0, ZERO, 0) : HI(C_B, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0));
         run_program(&p, mask ? CODE_PRELOAD(1, 0, 0) : 0, 0);
     } else {
         if (g.inverting || (rule == PGX_VG_FILL_NON_ZERO && coverages())) {
@@ -1587,6 +1587,12 @@ bool pgx_v_begin(const float *box, const float *m, float grow, const pgx_v_paint
 {
     if (enter()) return false;
     if (!visible(box, m, grow) || !ready_paint(q)) { leave(); return false; }
+    if (pgx_v.masking && !pgx_v.mask) {
+        pgx_v_error(PGX_VG_ERR_INVALID_MASKING_OBJ);
+        leave();
+        return false;
+    }
+
     if (q->type == PGX_VG_PAINT_GRAD_CONICAL && q->exact) g.turned = false;  /* its triangles cover the box */
     /* The programs for the stencil in one piece. The first one writes the colour through a texture unit of its own, so that unit 3 does not have
        to change; the others follow in start_adding(). */
@@ -1718,8 +1724,10 @@ void pgx_v_end(uint8_t rule, const pgx_v_paint *q, const float *m, float alpha)
     if (pgx_i_dev.vg && !g.stroking) format = rule == PGX_VG_FILL_EVEN_ODD ? PGX_COV_EVENODD : PGX_COV_NONZERO;
     bind_stencil(format);
     if (pgx_v.masking) {
-        if (!pgx_v.mask) pgx_v_error(PGX_VG_ERR_INVALID_MASKING_OBJ);
-        else { constants(0); convert(rule, pgx_v.mask); how = 1; bind_stencil(PGX_A8); }
+        constants(0);
+        convert(rule, pgx_v.mask);
+        how = 1;
+        bind_stencil(PGX_A8);
     }
     if (paint(q, m, alpha, &p)) {
         constants(p.lerp ? pgx_i.constant[1] : p.color);
@@ -2821,7 +2829,7 @@ static uint32_t draw_shape(const float *box, const float *m, float grow, const p
 
 static bool paints_directly(const float *m, const pgx_v_paint *q, const float *box)
 {
-    if (pgx_v.masking || !affine(m) || !q || (q->type == PGX_VG_PAINT_GRAD_CONICAL && q->exact)) return false;
+    if (pgx_v.masking_shapes || !affine(m) || !q || (q->type == PGX_VG_PAINT_GRAD_CONICAL && q->exact)) return false;
 
     /* no coordinates that would have to be cut */
     const float w = 0.5f * (box[2] - box[0]), h = 0.5f * (box[3] - box[1]), x = box[0] + w, y = box[1] + h;
@@ -3248,10 +3256,17 @@ void pgx_vg_stroke_set_dash_pattern(const float *pattern, size_t n)
 void pgx_vg_stroke_set_dash_phase(float phase) { pgx_v.dash_phase = phase; }
 void pgx_vg_stroke_reset_dash_phase(uint8_t enable) { pgx_v.dash_reset = enable != 0; }
 
-void pgx_vg_masking(uint8_t masking) { pgx_v.masking = masking != 0; }
+void pgx_vg_masking(uint8_t masking)
+{
+    pgx_v.masking = masking != 0;
+    pgx_v.masking_shapes = false;
+}
+void pgx_vg_masking_all(uint8_t masking) { pgx_v.masking = pgx_v.masking_shapes = masking != 0; }
 uint32_t pgx_vg_set_mask(pgx_img_obj_t *mask)
 {
+    pgx_v.mask = 0;                                             /* an unusable one replaces the old one, too */
     if (!mask) return pgx_v_error(PGX_VG_ERR_INVALID_MASKING_OBJ);
+
     switch (mask->format) {
     case PGX_A1: case PGX_A2: case PGX_A4: case PGX_A8: case PGX_A1LE: case PGX_A2LE: case PGX_A4LE: pgx_v.mask = mask; return 0;
     default: return pgx_v_error(PGX_VG_ERR_INVALID_MASKING_FORMAT);

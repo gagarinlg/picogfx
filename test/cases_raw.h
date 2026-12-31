@@ -47,7 +47,6 @@ void nema_blit_3L8_to_RGB(int w, int h);
 void nema_blit_RGB_to_3L8(int w, int h);
 #endif
 
-#define SPARE SRC8                      /* 0x6000 bytes for intermediate images, where SRC8 and SRC5 are not needed */
 
 /* ------------------------------------------------------------------ registers */
 static const float r_corners[] = { 10, 10, 60, 14, 14, 50, 64, 60, 20, 110, 70, 100, 110, 120, 120, 30 };

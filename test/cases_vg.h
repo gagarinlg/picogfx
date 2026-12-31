@@ -114,3 +114,66 @@ static void v_text_justify(void) { text("AB AB AA BBB A", NEMA_VG_ALIGNX_JUSTIFY
 static void v_chars(void) { vstart(); nema_vg_bind_font(&vfont); nema_vg_set_font_size(20); nema_vg_print_char(vq, 'A', 60, 60, vm, 0); nema_vg_print_char(vq, 'B', 60, 60, vm, 1); nema_vg_print_char(vq, 'A', 60, 60, vm, 3); DONE; }
 static void v_raster_font(void) { static nema_font_t *f; vstart(); nema_vg_bind_font(&vfont); f = nema_vg_generate_raster_font(20, 0); nema_bind_font(f); nema_print("ABA\nB", 5, 5, 118, 118, 0xff00ffffu, 0); DONE; }
 static void v_tsvg(void) { vstart(); nema_vg_bind_font(&vfont); nema_vg_draw_tsvg(tsvg_data); DONE; }
+
+/* what a mask does to everything that can be drawn */
+static void mask_on(uint8_t sampling)
+{
+    image(&vmask, SRC8, 64, 64, 64, NEMA_A8, sampling);
+    nema_vg_masking(1);
+    nema_vg_set_mask(&vmask);
+    nema_vg_set_mask_translation(20, 30);
+}
+static void v_mask_stroke(void)
+{
+    stroke(0, 0);
+    mask_on(0);
+    draw();
+    nema_vg_masking(0);
+}
+static void v_mask_smooth(void)
+{
+    quad();
+    mask_on(NEMA_FILTER_BL);
+    nema_vg_set_mask_translation(20.4f, 29.8f);
+    draw();
+    nema_vg_masking(0);
+}
+static void v_mask_shapes(void)
+{
+    vstart();
+    mask_on(0);
+    nema_vg_draw_rect(10, 10, 40, 30, vm, vq);
+    nema_vg_draw_circle(80, 30, 20, vm, vq);
+    nema_vg_draw_line(10, 60, 110, 70, vm, vq);
+    nema_vg_stroke_set_width(9);
+    nema_vg_draw_ring(60, 90, 20, 0, 200, vq);
+    DONE;
+    nema_vg_masking(0);
+}
+static void v_mask_text(void)
+{
+    vstart();
+    mask_on(0);
+    text("ABA\nB", 0);
+    nema_vg_masking(0);
+}
+static void v_mask_tsvg(void)
+{
+    vstart();
+    mask_on(0);
+    nema_vg_bind_font(&vfont);
+    nema_vg_draw_tsvg(tsvg_data);
+    DONE;
+    nema_vg_masking(0);
+}
+/* Without a usable mask nothing is drawn. The library reports that, so the error is taken away here. */
+static void v_mask_none(void)
+{
+    quad();
+    mask_on(0);
+    image(&vmask, SRC8, 64, 64, 64, NEMA_L8, 0);
+    nema_vg_set_mask(&vmask);
+    nema_vg_draw_path(vp, vq);
+    nema_vg_get_error();
+    nema_vg_masking(0);
+}

@@ -66,7 +66,7 @@ typedef struct {
     size_t          dashes;
     float           dash_phase;
     bool            dash_reset;
-    bool            masking;
+    bool            masking, masking_shapes;    /* the second one: also what is drawn without stencil */
     pgx_img_obj_t  *mask;
     float           mask_x, mask_y;
     int             grad_size;

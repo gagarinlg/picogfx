@@ -111,47 +111,52 @@ PGX_INLINE void linear(const plane *p, float f0, float f1, float f2, float *m)
     m[2] = f0 - a * p->x0 - b * p->y0;
 }
 
-/* Matrix for a triangle: attribute / w and 1 / w are linear. t: attribute pairs, w: per vertex. */
-static bool triangle_matrix(const float *v, const float *w, const float *t, float m[9])
+/* One row of the matrix for a triangle, by the cofactors of its corners. Divided by the determinant it would be a function of the position,
+   but as all rows lack that alike, it cancels out. */
+PGX_INLINE void cofactor_row(const float cofactor[3][3], float f0, float f1, float f2, float *row)
 {
-    plane p;
-    if (!plane_of(v, &p)) return false;
+    for (int i = 0; i < 3; i++)
+        row[i] = f0 * cofactor[i][0] + f1 * cofactor[i][1] + f2 * cofactor[i][2];
+}
 
-    if (w[0] == w[1] && w[1] == w[2]) {                         /* no perspective */
-        linear(&p, t[0], t[2], t[4], m);
-        linear(&p, t[1], t[3], t[5], m + 3);
-        m[6] = m[7] = 0;
-        m[8] = 1;
-        return true;
-    }
-
+/* The order of the operations is that of the original library, as the last bits decide about the pixels. */
+static void triangle_matrix(const float *v, const float *w, const float *t, float m[9])
+{
+    const float x0 = v[0], y0 = v[1], x1 = v[2], y1 = v[3], x2 = v[4], y2 = v[5];
+    const float cofactor[3][3] = {
+        { y1 - y2, y2 - y0, y0 - y1 },
+        { x2 - x1, x0 - x2, x1 - x0 },
+        { x1 * y2 - x2 * y1, x2 * y0 - x0 * y2, x0 * y1 - x1 * y0 },
+    };
     const float k0 = 1.0f / w[0], k1 = 1.0f / w[1], k2 = 1.0f / w[2];
-    linear(&p, t[0] * k0, t[2] * k1, t[4] * k2, m);
-    linear(&p, t[1] * k0, t[3] * k1, t[5] * k2, m + 3);
-    linear(&p, k0, k1, k2, m + 6);
 
-    return true;
+    cofactor_row(cofactor, t[0] * k0, t[2] * k1, t[4] * k2, m);
+    cofactor_row(cofactor, t[1] * k0, t[3] * k1, t[5] * k2, m + 3);
+    cofactor_row(cofactor, k0, k1, k2, m + 6);
 }
 
 void pgx_blit_tri_uv(float dx0, float dy0, float dw0, float dx1, float dy1, float dw1, float dx2, float dy2, float dw2, float sx0, float sy0, float sx1, float sy1, float sx2, float sy2)
 {
     const float v[6] = { dx0, dy0, dx1, dy1, dx2, dy2 }, t[6] = { sx0, sy0, sx1, sy1, sx2, sy2 }, w[3] = { dw0, dw1, dw2 };
-    float m[9];
-    if (!(dw0 > 0 && dw1 > 0 && dw2 > 0)) return;
-    if (!triangle_matrix(v, w, t, m)) return;
 
-    pgx_i_matrix(m);
+    if (dw0 != 0 && dw1 != 0 && dw2 != 0) {                     /* else the matrix stays as it is, like in the original library */
+        float m[9];
+        triangle_matrix(v, w, t, m);
+        pgx_i_matrix(m);
+    }
+
     pgx_raster_triangle_f(dx0, dy0, dx1, dy1, dx2, dy2);
 }
 
 void pgx_blit_tri_fit(float dx0, float dy0, int v0, float dx1, float dy1, int v1, float dx2, float dy2, int v2)
 {
-    float w = (float)source()->w, h = (float)source()->h;
-    #define U(v) ((v) == 1 || (v) == 2 ? w : 0)
-    #define V(v) ((v) >= 2 ? h : 0)
-    pgx_blit_tri_uv(dx0, dy0, 1, dx1, dy1, 1, dx2, dy2, 1, U(v0), V(v0), U(v1), V(v1), U(v2), V(v2));
-    #undef U
-    #undef V
+    if ((unsigned)v0 > 3 || (unsigned)v1 > 3 || (unsigned)v2 > 3) return;
+
+    /* the corners of the texture, clockwise from the upper left one */
+    const float w = (float)source()->w, h = (float)source()->h;
+    const float u[4] = { 0, w, w, 0 }, v[4] = { 0, 0, h, h };
+
+    pgx_blit_tri_uv(dx0, dy0, 1, dx1, dy1, 1, dx2, dy2, 1, u[v0], v[v0], u[v1], v[v1], u[v2], v[v2]);
 }
 
 void pgx_blit_quad_m(float dx0, float dy0, float dx1, float dy1, float dx2, float dy2, float dx3, float dy3, pgx_matrix3x3_t m)

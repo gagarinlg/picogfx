@@ -108,8 +108,11 @@ void     pgx_vg_stroke_set_dash_pattern(const float *dash_pattern, size_t dash_p
 void     pgx_vg_stroke_set_dash_phase(float dash_phase);
 void     pgx_vg_stroke_reset_dash_phase(uint8_t enable);        /* 1: every part of a path begins with the phase again */
 
-/* A mask (A1, A2, A4, A8 and their LE forms) multiplies the coverage of everything drawn; outside of it nothing is drawn. */
+/* A mask (A1, A2, A4, A8 and their LE forms) multiplies the coverage of paths and text; outside of it nothing is drawn. Its pixels are never
+   interpolated. Like in the original library pgx_vg_masking() has no effect on shapes that are drawn without stencil: rectangles, circles,
+   ellipses, rings and lines in most cases. With pgx_vg_masking_all() the mask acts on them, too. */
 void     pgx_vg_masking(uint8_t masking);
+void     pgx_vg_masking_all(uint8_t masking);
 uint32_t pgx_vg_set_mask(pgx_img_obj_t *mask_obj);
 void     pgx_vg_set_mask_translation(float x, float y);
 
