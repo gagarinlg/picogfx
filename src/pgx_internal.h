@@ -19,7 +19,8 @@
 #define PGX_CL_EXPANDABLE 2u            /* pgx_cmdlist_t.flags */
 #define PGX_CL_CIRCULAR   4u
 #define PGX_CL_OWNED      8u            /* the structure was allocated by the library */
-#define PGX_CL_FULL      16u            /* something did not fit; closed until the next rewind */
+#define PGX_CL_PREALLOC  16u            /* in memory of the user */
+#define PGX_CL_FULL      32u            /* something did not fit; closed until the next rewind */
 
 typedef struct { uint32_t lo, hi; } pgx_word;           /* program word */
 

@@ -15,6 +15,7 @@ typedef struct {
     pgx_buffer_t    bo;                         /* the one in use: size colours, then 256 colours in the order for lookups by index */
     int             size;                       /* number of colours in the table */
     bool            accurate;                   /* set by pgx_vg_grad_set_accurate() */
+    bool            exact;                      /* set by pgx_vg_grad_set_exact(): any stops */
     bool            lookups;                    /* the second table is there */
     bool            changed;                    /* the colours in bo are out of date */
     uint32_t        epoch;                      /* pgx_i.epoch when they were drawn */

@@ -902,11 +902,15 @@ static void colour_at(const pgx_v_grad *q, int i, int x, float *c)
     for (int k = 0; k < 4; k++) c[k] = a[k] + (b[k] - a[k]) * part;
 }
 
-/* Each stop between two pixels: the pixel before it still belongs to the part before it, and nothing is calculated beyond it. */
+/* Each stop between two pixels: the pixel before it still belongs to the part before it, and nothing is calculated beyond it.
+   Unless the stops go exactly from 0 to 1, the original library makes the pixels at the stops transparent, writes the last colour to
+   the first pixel and leaves out the pixels behind the last stop. */
 static void accurate_parts(const pgx_v_grad *q)
 {
     const int last = q->size - 1;
     int x = 1;
+    const bool holes = !q->exact && (q->pos[0] != 0 || q->pos[q->n - 1] != 1);
+    static const float none[4] = { 0, 0, 0, 0 };
     float c[4], slope[4];
 
     one_colour(0, 1, &q->col[0].r);
@@ -921,13 +925,18 @@ static void accurate_parts(const pgx_v_grad *q)
             if (end == x + 1) one_colour(x, end, c);
             else slope_box(x, end, c, slope, 0, 0);
         }
-        if (end < last) {
+        if (holes) one_colour(end, end + 1, none);
+        else if (end < last) {
             colour_at(q, i, end, c);
             one_colour(end, end + 1, c);
         }
         x = end + 1;
     }
-    one_colour(pgx_i_min(x, last), last + 1, &q->col[q->n - 1].r);
+    if (holes) {
+        if (x <= last) one_colour(x, last + 1, none);
+        one_colour(0, 1, &q->col[q->n - 1].r);
+    }
+    else one_colour(pgx_i_min(x, last), last + 1, &q->col[q->n - 1].r);
 }
 
 static void quick_parts(const pgx_v_grad *q)
@@ -3365,7 +3374,7 @@ void pgx_vg_grad_destroy(PGX_VG_GRAD_HANDLE grad)
     }
     pgx_host_free(q);
 }
-static void set_stops(pgx_v_grad *q, int n, const float *stops, const pgx_color_var_t *colors, bool accurate)
+static void set_stops(pgx_v_grad *q, int n, const float *stops, const pgx_color_var_t *colors, bool accurate, bool exact)
 {
     if (!q) { pgx_v_error(PGX_VG_ERR_BAD_HANDLE); return; }
     if (n < 1 || n > PGX_VG_PAINT_MAX_GRAD_STOPS || !stops || !colors) { pgx_v_error(PGX_VG_ERR_INVALID_GRAD_STOPS); return; }
@@ -3378,7 +3387,9 @@ static void set_stops(pgx_v_grad *q, int n, const float *stops, const pgx_color_
     q->n = n;
     q->size = pgx_v.grad_size ? pgx_v.grad_size : (int)PGX_VG_GRAD_QUALITY_FASTER;
     q->accurate = accurate;
+    q->exact = exact;
     q->changed = true;
 }
-void pgx_vg_grad_set(PGX_VG_GRAD_HANDLE grad, int n, float *stops, pgx_color_var_t *colors) { set_stops(grad, n, stops, colors, pgx_v.grad_accurate); }
-void pgx_vg_grad_set_accurate(PGX_VG_GRAD_HANDLE grad, int n, const float *stops, const pgx_color_var_t *colors) { set_stops(grad, n, stops, colors, true); }
+void pgx_vg_grad_set(PGX_VG_GRAD_HANDLE grad, int n, float *stops, pgx_color_var_t *colors) { set_stops(grad, n, stops, colors, pgx_v.grad_accurate, false); }
+void pgx_vg_grad_set_accurate(PGX_VG_GRAD_HANDLE grad, int n, const float *stops, const pgx_color_var_t *colors) { set_stops(grad, n, stops, colors, true, false); }
+void pgx_vg_grad_set_exact(PGX_VG_GRAD_HANDLE grad, int n, const float *stops, const pgx_color_var_t *colors) { set_stops(grad, n, stops, colors, true, true); }

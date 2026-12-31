@@ -242,6 +242,7 @@ pgx_cmdlist_t pgx_cl_create_prealloc(pgx_buffer_t *bo)
     if (bo->base_phys & PGX_CL_ALIGNMENT_MASK) { pgx_i_error(PGX_ERR_INVALID_CL_ALIGMENT); return cl; }
     cl.bo = *bo;
     cl.size = bo->size / 8 * 2;
+    cl.flags = PGX_CL_PREALLOC;
     return cl;
 }
 
@@ -249,7 +250,9 @@ pgx_cmdlist_t pgx_cl_create_sized(int size_bytes)
 {
     pgx_buffer_t bo = pgx_buffer_create(size_bytes);
     if (!bo.base_virt) pgx_i_error(PGX_ERR_OUT_OF_GFX_MEMORY);
-    return pgx_cl_create_prealloc(&bo);
+    pgx_cmdlist_t cl = pgx_cl_create_prealloc(&bo);
+    cl.flags &= ~PGX_CL_PREALLOC;
+    return cl;
 }
 
 pgx_cmdlist_t pgx_cl_create(void)

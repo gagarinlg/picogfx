@@ -282,13 +282,13 @@ const test_case test_cases[] = {
     T(b_compose, 1), T(b_compose_simple, 1), T(b_compose_mod, 1), T(b_compose_src, 1), T(b_fill_compose, 1), T(b_fill_stencil, 1),
     T(t_lh, 1), T(t_lv, 1), T(t_ch, 24), T(t_cv, 24), T(t_ih, 8), T(t_iv, 8), T(t_sh, 4), T(t_sv, 4), T(t_fade, 4), T(t_zoom, 4),
     T(c_text, 1), T(c_text1, 1), T(c_text4, 1), T(c_text_wrap, 1), T(c_text_align, 1),
-    T(e_blur, -3), T(e_copy, -3), T(e_shadow, -3), T(e_patch, -3), T(e_grad, -3), T(e_mesh, -3), T(e_shader, -3), T(e_palette, -3), T(e_clear565, -3), T(e_persp, -3), T(e_filters, -3), T(e_debayer, -3), T(e_tables, -3),
+    T(e_blur, -3), T(e_copy, -3), T(e_shadow, -3), T(e_patch, -3), T(e_grad, -3), T(e_mesh, -3), T(e_shader, -3), T(e_palette, -3), T(e_clear565, -3), T(e_persp, -3), T(e_filters, -3), T(e_debayer, -3), T(e_tables, -3), T(e_warp, -3),
     T(a_lists, 0), T(a_raw_commands, 0), T(a_own_memory, 0), T(a_circular, 0), T(a_sectored, 0), T(a_sizes, 0), T(a_dirty_region, 0), T(a_fixed_point, 0), T(a_depth, 0), T(a_overdraw, 0),
     T(a_hold, 0), T(a_transitions, 0), T(a_quad_matrix, 0), T(a_glyph_numbers, 0), T(a_text_layout, 0),
     T(r_strip, 0), T(r_matrix, 0), T(r_gradient, 0), T(r_program, 0), T(r_constants, 0), T(r_clip, 0), T(r_values, 0), T(r_ring, 0),
     T(f_yuv, 0), T(f_kernels, 0), T(f_colours, 0), T(f_wrong, 0), T(f_table, 0), T(f_warp, 0), T(f_sensor, 0), T(f_planes, 0),
 #ifdef TEST_VG
 #include "cases_vg.inc"
-    T(a_vg_matrix, 0), T(a_vg_accurate_gradient, 0), T(a_vg_stencils, 0), T(a_vg_again, 0), T(a_vg_paint, -2), T(a_vg_values, 0), T(a_vg_clip_buffer, 0), T(r_vg, 0),
+    T(a_vg_matrix, 0), T(a_vg_accurate_gradient, 0), T(a_vg_stencils, 0), T(a_vg_again, 0), T(a_vg_paint, -2), T(a_vg_values, 0), T(a_vg_clip_buffer, 0), T(r_vg, 0), T(e_exact_stops, -3), T(e_exact_conical, -3), T(e_exact_lines, -3), T(e_isolated, -3),
 #endif
     { 0, 0, 0 } };

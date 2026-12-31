@@ -205,9 +205,11 @@ void pgx_vg_set_grad_quality(uint32_t grad_quality, uint8_t grad_algo);
 PGX_VG_GRAD_HANDLE pgx_vg_grad_create(void);
 void pgx_vg_grad_destroy(PGX_VG_GRAD_HANDLE grad);      /* only after the GPU has finished */
 /* stops: rising from 0 to 1. Both functions copy the values. The accurate one does not mix the colours beyond a stop, which shows where two
-   stops are at the same place; its first stop has to be at 0 and its last one at 1. */
+   stops are at the same place; its first stop has to be at 0 and its last one at 1. Otherwise it leaves
+   holes at the stops, like the original library; pgx_vg_grad_set_exact() is the same function without this error. */
 void pgx_vg_grad_set(PGX_VG_GRAD_HANDLE grad, int stops_count, float *stops, pgx_color_var_t *colors);
 void pgx_vg_grad_set_accurate(PGX_VG_GRAD_HANDLE grad, int stops_count, const float *stops, const pgx_color_var_t *colors);
+void pgx_vg_grad_set_exact(PGX_VG_GRAD_HANDLE grad, int stops_count, const float *stops, const pgx_color_var_t *colors);
 
 /* =============================================================== drawing. All return an error code, 0 = good */
 /* Everything here uses the first two rows of a matrix only, like the original library. pgx_vg_draw_path_perspective() uses the third one too. */

@@ -64,6 +64,8 @@ static void a_own_memory(void)
     note((uint32_t)own.flags);
     note(own.submission_id == -1);
     nema_cl_bind(&own);
+    nema_bind_dst_tex(FB, FBW, FBH, NEMA_RGBA8888, -1);
+    nema_set_clip(0, 0, FBW, FBH);
     nema_set_blend_fill(NEMA_BL_SRC);
     nema_fill_rect(20, 20, 30, 30, RED);
     nema_cl_submit(&own);
@@ -251,7 +253,7 @@ static void a_vg_matrix(void)
 
 static void a_vg_accurate_gradient(void)
 {
-    static float stops[4] = { 0.1f, 0.25f, 0.3f, 0.95f };
+    static float stops[4] = { 0.1f, 0.25f, 0.3f, 1 };
     static color_var_t colors[4] = { { 255, 0, 0, 255 }, { 0, 255, 0, 255 }, { 20, 20, 255, 255 }, { 255, 255, 0, 128 } };
 
     linear(12, 12, 100, 60, NEMA_TEX_CLAMP);

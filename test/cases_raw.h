@@ -332,7 +332,65 @@ static void e_tables(void)
         pgx_image_table(&dst, &src, &table[i]);
     }
 }
+
+static void e_warp(void)
+{
+    const pgx_image_t src = { SRCB, 64, 64, -1, PGX_RGBA8888 }, map = { SPARE, 64, 64, -1, PGX_RGBA8888 }, dst = part(32, 32);
+    uint32_t *to = (uint32_t *)(test_mem + (SPARE - FB));
+
+    for (int y = 0; y < 64; y++)
+        for (int x = 0; x < 64; x++) to[y * 64 + x] = (uint32_t)(x * 8 + (y * y >> 4)) | (uint32_t)(y * 8 + (x * (64 - x) >> 3)) << 16;
+    pgx_image_warp(&dst, &src, &map, PGX_FILTER_BL);
+}
+
+#ifdef TEST_VG
+static void e_exact_stops(void)
+{
+    static const float stops[4] = { 0.1f, 0.25f, 0.3f, 0.95f };
+    static const pgx_color_var_t colors[4] = { { 255, 0, 0, 255 }, { 0, 255, 0, 255 }, { 20, 20, 255, 255 }, { 255, 255, 0, 128 } };
+
+    linear(12, 12, 100, 60, PGX_TEX_CLAMP);
+    pgx_vg_grad_set_exact(vg, 4, stops, colors);
+    draw();
+}
+
+static void e_exact_conical(void)
+{
+    ramp();
+    pgx_vg_paint_set_type(vq, PGX_VG_PAINT_GRAD_CONICAL);
+    pgx_vg_paint_set_grad_conical_exact(vq, vg, 64, 64, PGX_TEX_CLAMP);
+    draw();
+}
+
+static void e_exact_lines(void)
+{
+    static const uint8_t s[] = { 1, 2, 2, 2 };
+    static const float d[] = { 10, 10, 60, 100, 110, 10, 20, 70 };
+
+    vstart();
+    pgx_vg_set_fill_rule(PGX_VG_STROKE);
+    pgx_vg_stroke_set_width(1);
+    pgx_vg_paint_set_paint_color(vq, 0x80ffffffu);
+    SHAPE(s, d);
+    pgx_vg_set_exact_thin_lines(1);
+    draw();
+    pgx_vg_set_exact_thin_lines(0);
+}
+
+static void e_isolated(void)
+{
+    vstart();
+    pgx_vg_bind_font(&vfont);
+    pgx_vg_draw_tsvg_isolated(tsvg_data);
+    DONE;
+}
+#endif
 #else
+#define e_exact_stops e_none
+#define e_exact_conical e_none
+#define e_exact_lines e_none
+#define e_isolated e_none
+#define e_warp e_none
 #define e_filters e_none
 #define e_debayer e_none
 #define e_tables e_none
