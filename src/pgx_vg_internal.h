@@ -74,6 +74,7 @@ typedef struct {
     int             npts, maxpts;
     pgx_vg_font_t  *font;
     float           font_size, font_scale;      /* points, 0 = not set; pixels per font unit */
+    bool            lettering;          /* what is drawn are letters: their lines have their width after the matrix */
     uint32_t        tsvg_off;
     pgx_v_grad     *tsvg_grad;
 } pgx_v_context;
@@ -84,6 +85,7 @@ uint32_t pgx_v_error(uint32_t e);                               /* note and retu
 /* Several shapes with one paint: begin (box in the coordinates of m), add as often as needed, end. m may differ from shape to
    shape. false = nothing visible or an error; then neither add nor end. */
 bool     pgx_v_begin(const float *box, const float *m, float grow, const pgx_v_paint *q, uint8_t rule);
+void     pgx_v_aim(const float *box, const float *m);           /* before each of several shapes with own matrices */
 void     pgx_v_add_fill(const pgx_v_shape *s, const float *m);
 void     pgx_v_add_stroke(const pgx_v_shape *s, const float *m, float width);
 void     pgx_v_end(uint8_t rule, const pgx_v_paint *q, const float *m, float alpha);
@@ -93,7 +95,7 @@ void     pgx_v_mul(const float *a, const float *b, float *r);   /* r = a * b; r 
 void     pgx_v_total(const float *m, float *r);                 /* global matrix * m; m = 0: identity */
 bool     pgx_v_thin(const float *m, float width, float *alpha);
 float    pgx_v_scale(const float *m);                           /* how much m enlarges, in the mean */
-float    pgx_v_stroke_grow(float width);                        /* how far a stroke reaches beyond the path */
+float    pgx_v_stroke_grow(const float *m, float width);                        /* how far a stroke reaches beyond the path */
 void     pgx_v_paint_init(pgx_v_paint *q);
 void     pgx_v_text(const pgx_v_paint *q, const char *str, float x, float y, const float *m);      /* one line; y is the base line */
 #endif

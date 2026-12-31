@@ -70,11 +70,14 @@ static bool inverse(const float *m, float *r)
 static inline bool affine(const float *m) { return !((pgx_i_bits(m[6]) | pgx_i_bits(m[7])) << 1 | (pgx_i_bits(m[8]) ^ 0x3f800000u)); }
 float pgx_v_scale(const float *m) { return pgx_i_sqrt(fabsf(m[0] * m[4] - m[1] * m[3])); }
 
+static float row_x(const float *m) { return pgx_i_sqrt(m[0] * m[0] + m[1] * m[1]); }
+static float row_y(const float *m) { return pgx_i_sqrt(m[3] * m[3] + m[4] * m[4]); }
+
 /* Is a line thin, that is, not wider than a pixel? The original library asks for the larger of both scales, and it lowers the alpha
    only if they are the same. Without vector unit the width before the matrix must not be more than 1 either. */
 static bool thin_line_width(const float *m, float width, float *alpha)
 {
-    const float x = pgx_i_sqrt(m[0] * m[0] + m[1] * m[1]), y = pgx_i_sqrt(m[3] * m[3] + m[4] * m[4]), scale = pgx_i_maxf(x, y);
+    const float x = row_x(m), y = row_y(m), scale = pgx_i_maxf(x, y);
     *alpha = fabsf(x - y) <= 1e-5f * scale ? scale * width : 1;
 
     return scale * width <= 1;
@@ -83,6 +86,11 @@ static bool thin_line_width(const float *m, float width, float *alpha)
 /* Paths wider than one pixel before the matrix are never thin without vector unit, outlines of shapes are. */
 bool pgx_v_thin(const float *m, float width, float *alpha)
 {
+    if (pgx_v.lettering) {
+        *alpha = width;
+        return width <= 1;
+    }
+
     return thin_line_width(m, width, alpha) && (pgx_i_dev.vg || width <= 1);
 }
 
@@ -1407,7 +1415,7 @@ static PGX_RARE void turned(const float *m, float x, float y, float w, float h)
 
 /* The centre of the fan: the middle of the box around the shape, whose sides are at whole numbers. With the vector unit all this is
    in the coordinates of the path. */
-static void aim(const float *box, const float *m)
+void pgx_v_aim(const float *box, const float *m)
 {
     const int x0 = pgx_i_floor(box[0]), y0 = pgx_i_floor(box[1]), x1 = pgx_i_ceil(box[2]), y1 = pgx_i_ceil(box[3]);
     g.quick = pgx_i_dev.vg && !g.cut && affine(m) && x0 > -GUARD && y0 > -GUARD && x1 < GUARD && y1 < GUARD;
@@ -1465,7 +1473,7 @@ static bool visible(const float *box, const float *m, float grow)
     g.near = g.inside || (!g.cut && (r[2] - r[0]) * (r[3] - r[1]) < 2.0f * (float)(g.box[2] - g.box[0]) * (float)(g.box[3] - g.box[1]) + 1000);
     if (g.cut) g.turned = false;
     if (g.cut || !g.inside) for (int i = 0; i < 4; i++) g.guard[i] = (float)g.box[i] + (i < 2 ? -4.0f : 4.0f);
-    aim(box, m);
+    pgx_v_aim(box, m);
     g.aa = pgx_v.quality & PGX_VG_QUALITY_NON_AA ? 0 : PGX_AA_ALL;
     int f = pgx_v.quality & 3;
     g.tol = f == PGX_VG_QUALITY_FASTER ? 0.25f : f == PGX_VG_QUALITY_MAXIMUM ? 0.05f : 0.1f;
@@ -2258,8 +2266,10 @@ static void stroke_cubic(point a, point b, point e)
 
 static void stroke_close(void) { stroke_part(true); }
 
-float pgx_v_stroke_grow(float width)
+float pgx_v_stroke_grow(const float *m, float width)
 {
+    if (pgx_v.lettering) width /= pgx_i_maxf(1e-6f, pgx_i_minf(row_x(m), row_y(m)));
+
     const float k = pgx_v.join == PGX_VG_JOIN_MITER ? pgx_i_maxf(1.5f, pgx_v.miter) : 1.5f;
 
     return 0.5f * width * k;
@@ -2269,7 +2279,7 @@ float pgx_v_stroke_grow(float width)
    long miters are cut off. */
 static void stroke_frame(const float *box, const float *m, float width, float *r)
 {
-    const float kx = 1 / pgx_i_sqrt(m[0] * m[0] + m[1] * m[1]), ky = 1 / pgx_i_sqrt(m[3] * m[3] + m[4] * m[4]), h = 0.5f * width;
+    const float kx = 1 / row_x(m), ky = 1 / row_y(m), h = 0.5f * width;
     const float caps = pgx_v.cap0 != PGX_VG_CAP_BUTT || pgx_v.cap1 != PGX_VG_CAP_BUTT ? width + 1 : 0;
     const float x = pgx_i_dev.vg ? h + caps + kx : (h + caps + 1) * kx, y = pgx_i_dev.vg ? h + caps + ky : (h + caps + 1) * ky;
 
@@ -2282,14 +2292,22 @@ static void stroke_frame(const float *box, const float *m, float width, float *r
 static void stroke(const pgx_v_shape *s, const float *m, float width)
 {
     static const sink k = { stroke_move, stroke_line, stroke_quad, stroke_cubic, stroke_close };
+    const bool was_placed = pen.placed;
     take_matrix(m);
     g.quick = pgx_i_dev.vg && g.flat && !g.cut;
-    if (g.quick && !pen.placed) vertex_matrix(m);
     pen.h = pen.hx = pen.hy = 0.5f * width;
     if (pen.placed) {
-        pen.hx *= pgx_i_sqrt(m[0] * m[0] + m[1] * m[1]);
-        pen.hy *= pgx_i_sqrt(m[3] * m[3] + m[4] * m[4]);
+        pen.hx *= row_x(m);
+        pen.hy *= row_y(m);
+    } else if (pgx_v.lettering && !pen.thin) {
+        if (g.quick) {
+            pen.hx /= row_x(m);
+            pen.hy /= row_y(m);
+        } else {
+            pen.placed = true;
+        }
     }
+    if (g.quick && !pen.placed) vertex_matrix(m);
 
     dash.total = dash.phase = dash.first = 0;
     const size_t entries = pgx_v.dashes & ~(size_t)1;
@@ -2305,6 +2323,7 @@ static void stroke(const pgx_v_shape *s, const float *m, float width)
     if (!walk(s, &k)) pgx_v_error(PGX_VG_ERR_INVALID_VERTEX_DATA);
     stroke_part(false);
     if (g.quick) pgx_i_set(PGX_REG_VERTEX_MODE, 1);
+    pen.placed = was_placed;
 }
 
 void pgx_v_add_stroke(const pgx_v_shape *s, const float *m, float width)
@@ -2435,7 +2454,7 @@ static bool stroke_directly(const pgx_v_shape *s, const float *box, const float 
     if (!thin_line && mode != PGX_BL_SRC && !(opaque && (mode & 0xf0f) == PGX_BL_SRC_OVER)) return false;
     if (enter()) return true;
 
-    if (!(q->opacity > 0) || !visible(box, m, pgx_v_stroke_grow(width))) {
+    if (!(q->opacity > 0) || !visible(box, m, pgx_v_stroke_grow(m, width))) {
         leave();
         return true;
     }
@@ -2486,7 +2505,7 @@ uint32_t pgx_v_draw(const pgx_v_shape *s, const float *box, const float *m, cons
             float frame[4];
             if (cut_off) stroke_frame(box, m, width, frame);
 
-            if (pgx_v_begin(cut_off ? frame : box, m, cut_off ? 0 : pgx_v_stroke_grow(width), q, PGX_VG_STROKE)) {
+            if (pgx_v_begin(cut_off ? frame : box, m, cut_off ? 0 : pgx_v_stroke_grow(m, width), q, PGX_VG_STROKE)) {
                 start_adding();
                 if (thin_line) add_thin(s, m);
                 else stroke(s, m, width);
@@ -2763,7 +2782,7 @@ static uint32_t draw_outline(const pgx_v_shape *s, const float *box, const float
     shape.matrix = m;
     shape.width = pgx_v.width;
 
-    return draw_shape(box, m, pgx_v_stroke_grow(pgx_v.width), q, alpha);
+    return draw_shape(box, m, pgx_v_stroke_grow(m, pgx_v.width), q, alpha);
 }
 
 uint32_t pgx_vg_draw_line(float x1, float y1, float x2, float y2, pgx_matrix3x3_t m, PGX_VG_PAINT_HANDLE q)
