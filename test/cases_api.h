@@ -212,6 +212,27 @@ static void a_glyph_numbers(void)
     note((uint32_t)w); note((uint32_t)h);
 }
 
+/* ------------------------------------------------------------------ text layout */
+static void a_text_layout(void)
+{
+    static const uint32_t aligns[8] = { NEMA_ALIGNX_JUSTIFY | NEMA_TEXT_WRAP, NEMA_ALIGNX_CENTER | NEMA_TEXT_WRAP, NEMA_ALIGNX_RIGHT | NEMA_ALIGNY_CENTER | NEMA_TEXT_WRAP,
+                                        NEMA_ALIGNY_JUSTIFY, NEMA_ALIGNX_CENTER | NEMA_ALIGNY_BOTTOM, NEMA_ALIGNX_JUSTIFY | NEMA_ALIGNY_JUSTIFY | NEMA_TEXT_WRAP,
+                                        NEMA_ALIGNX_RIGHT | NEMA_ALIGNY_BOTTOM, NEMA_ALIGNX_CENTER | NEMA_ALIGNY_CENTER | NEMA_TEXT_WRAP };
+    static const char *const texts[4] = { "you and  me\nABBA you", "  a b c", "longerword a WAVE \n\nB", "one two three  four\n" };
+
+    note_position = 0;
+    nema_bind_font(make_font(8));
+    for (int i = 0; i < 8; i++) {
+        int x = 3 * (i & 1), y = 2 * (i & 3), w, h;
+        nema_print_to_position(texts[i & 3], &x, &y, 2 + 62 * (i & 1), 1 + 32 * (i >> 1), 57, 27, i & 1 ? GREEN : 0xffffffffu, aligns[i]);
+        note((uint32_t)x);
+        note((uint32_t)y);
+        note((uint32_t)nema_string_get_bbox(texts[i & 3], &w, &h, 57, aligns[i] & NEMA_TEXT_WRAP));
+        note((uint32_t)w);
+        note((uint32_t)h);
+    }
+}
+
 /* ------------------------------------------------------------------ vector part */
 #ifdef TEST_VG
 static void a_vg_matrix(void)

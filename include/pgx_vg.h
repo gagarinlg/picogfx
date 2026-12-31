@@ -229,6 +229,9 @@ uint32_t pgx_vg_draw_ring_generic(float cx, float cy, float ring_radius, float a
 #define PGX_VG_TSVG_DISABLE_DASHING 0x00000003U         /* a value of its own, not caps and joins together */
 void pgx_vg_tsvg_disable_feature(uint32_t feature);
 void pgx_vg_draw_tsvg(const void *buffer);              /* the buffer is trusted: offsets in it are not checked against its size */
+/* The same with a style of its own for each shape and the user's one afterwards. pgx_vg_draw_tsvg(), like the original library, lets the
+   stroke style of a file go on into the shapes without one and into whatever is drawn afterwards. */
+void pgx_vg_draw_tsvg_isolated(const void *buffer);
 void pgx_vg_get_tsvg_resolution(const void *buffer, uint32_t *width, uint32_t *height);
 
 /* =============================================================== text from outlines. Strings are UTF-8 */

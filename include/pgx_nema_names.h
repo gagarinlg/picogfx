@@ -513,6 +513,7 @@
 #define nema_print_indexed                       pgx_print_indexed
 #define nema_print_char_indexed                  pgx_print_char_indexed
 #define nema_string_indexed_get_bbox             pgx_string_indexed_get_bbox
+#define nema_string_indexed_size                 pgx_string_indexed_size
 #define nema_font_get_x_advance                  pgx_font_get_x_advance
 #define nema_vg_float_t                          pgx_vg_float_t
 #define NEMA_VG_HANDLE                           PGX_VG_HANDLE
@@ -690,6 +691,7 @@
 #define NEMA_VG_TSVG_DISABLE_DASHING             PGX_VG_TSVG_DISABLE_DASHING
 #define nema_vg_tsvg_disable_feature             pgx_vg_tsvg_disable_feature
 #define nema_vg_draw_tsvg                        pgx_vg_draw_tsvg
+#define nema_vg_draw_tsvg_isolated               pgx_vg_draw_tsvg_isolated
 #define nema_vg_get_tsvg_resolution              pgx_vg_get_tsvg_resolution
 #define NEMA_VG_ALIGNX_LEFT                      PGX_VG_ALIGNX_LEFT
 #define NEMA_VG_ALIGNX_RIGHT                     PGX_VG_ALIGNX_RIGHT

@@ -65,17 +65,21 @@ typedef struct {
 } pgx_font_t;
 
 void pgx_bind_font(pgx_font_t *font);
-/* Size of a text. Returns the number of lines. */
+/* Size of a text, spaces at the end of a line included, no wider than max_w if that is above 0. With wrap, lines are broken between
+   words, never within one. Returns the number of lines. */
 int  pgx_string_get_bbox(const char *str, int *w, int *h, int max_w, uint32_t wrap);
-/* Draw into the rectangle x, y, w, h. A character that begins at the right of it, or a line that begins below it, is left out.
+/* Draw into the rectangle x, y, w, h, which cuts off what does not fit.
    Replaces blend mode, texture 1 and texture colour. An alpha below 255 in fg_col makes the text translucent. */
 void pgx_print(const char *str, int x, int y, int w, int h, uint32_t fg_col, uint32_t align);
-/* The same, beginning at pos_x, pos_y (relative to x, y), which afterwards hold the end of the text. */
+/* The same, beginning at pos_x, pos_y (relative to x, y), which afterwards hold the end of the text. A first line that does
+   not fit behind pos_x begins below it. */
 void pgx_print_to_position(const char *str, int *pos_x, int *pos_y, int x, int y, int w, int h, uint32_t fg_col, uint32_t align);
 /* Single line, given by the numbers of the glyphs in font->indexed_glyphs */
 void pgx_print_indexed(const int *ids, int id_count, int x, int y, uint32_t fg_col);
 void pgx_print_char_indexed(const int id, int x, int y, uint32_t fg_col);
+/* Always gives the width 0, like the original library. pgx_string_indexed_size() gives the real one. */
 void pgx_string_indexed_get_bbox(const int *ids, int id_count, int *w, int *h, int max_w);
+void pgx_string_indexed_size(const int *ids, int id_count, int *w, int *h);
 int  pgx_font_get_x_advance(void);
 
 #ifdef __cplusplus

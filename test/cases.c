@@ -283,7 +283,7 @@ const test_case test_cases[] = {
     T(c_text, 1), T(c_text1, 1), T(c_text4, 1), T(c_text_wrap, 1), T(c_text_align, 1),
     T(e_blur, -3), T(e_copy, -3), T(e_shadow, -3), T(e_patch, -3), T(e_grad, -3), T(e_mesh, -3), T(e_shader, -3), T(e_palette, -3), T(e_clear565, -3), T(e_persp, -3),
     T(a_lists, 0), T(a_raw_commands, 0), T(a_own_memory, 0), T(a_circular, 0), T(a_sectored, 0), T(a_sizes, 0), T(a_dirty_region, 0), T(a_fixed_point, 0), T(a_depth, 0), T(a_overdraw, 0),
-    T(a_hold, 0), T(a_transitions, 0), T(a_quad_matrix, 0), T(a_glyph_numbers, 0),
+    T(a_hold, 0), T(a_transitions, 0), T(a_quad_matrix, 0), T(a_glyph_numbers, 0), T(a_text_layout, 0),
 #ifdef TEST_VG
 #include "cases_vg.inc"
     T(a_vg_matrix, 0), T(a_vg_accurate_gradient, 0), T(a_vg_stencils, 0), T(a_vg_again, 0), T(a_vg_paint, -2), T(a_vg_values, 0), T(a_vg_clip_buffer, 0),
