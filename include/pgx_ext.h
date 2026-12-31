@@ -84,7 +84,7 @@ void pgx_shadow_destroy(pgx_shadow_t *s);                                       
        pgx_set_shader(contrast_code, CONTRAST_WORDS, CONTRAST_CODEPTR, c, PGX_TEX1, PGX_BL_SRC);
        pgx_blit(0, 0);
    fg: texture that blits take their size from. blending_mode: applied to the result, without PGX_BLOP_ flags except the DST_CKEY ones.
-   The program stays active until pgx_set_blend() or the next pgx_set_shader(). -1 = the program is too long for this GPU. */
+   The program stays active until pgx_set_blend() or the next pgx_set_shader(). -1 = it is too long for this GPU, or it has no valid end and would hang the GPU. */
 int pgx_set_shader(const uint32_t (*code)[2], int words, uint32_t codeptr, const uint32_t constants[4], pgx_tex_t fg, uint32_t blending_mode);
 
 /* =============================================================== looking into command lists */
@@ -93,7 +93,7 @@ typedef struct {
     uint32_t draws, texture_binds, program_words, matrix_writes, waits;
 } pgx_cl_stats_t;
 typedef enum {
-    PGX_CHECK_GOOD, PGX_CHECK_LENGTH, PGX_CHECK_ALIGNMENT, PGX_CHECK_REGISTER, PGX_CHECK_FORBIDDEN, PGX_CHECK_UNSUPPORTED, PGX_CHECK_NESTING
+    PGX_CHECK_GOOD, PGX_CHECK_LENGTH, PGX_CHECK_ALIGNMENT, PGX_CHECK_REGISTER, PGX_CHECK_FORBIDDEN, PGX_CHECK_UNSUPPORTED, PGX_CHECK_NESTING, PGX_CHECK_PROGRAM
 } pgx_check_t;
 /* Read a list as the GPU would and look for contents that hang or upset it. Called and continued lists are followed with
    pgx_phys2virt(), which must work for their addresses. stats and position (index of the problematic

@@ -17,6 +17,7 @@
 #define PGX_CL_EXPANDABLE 2u            /* pgx_cmdlist_t.flags */
 #define PGX_CL_CIRCULAR   4u
 #define PGX_CL_OWNED      8u            /* the structure was allocated by the library */
+#define PGX_CL_FULL      16u            /* something did not fit; closed until the next rewind */
 
 typedef struct { uint32_t lo, hi; } pgx_word;           /* program word */
 
@@ -31,7 +32,9 @@ typedef struct {
 #define PGX_LOST_CONST 32u
 #define PGX_LOST_CLIP 64u
 #define PGX_LOST_COLOR 128u
-#define PGX_LOST_GRAD 256u
+#define PGX_LOST_GRAD_START 256u
+#define PGX_LOST_GRAD 768u              /* and the steps */
+#define PGX_LOST_ALL 1023u
 
 typedef struct {
     pgx_cmdlist_t *root, *cl;           /* bound list; the piece of it that is being written */
@@ -56,6 +59,8 @@ typedef struct {
     float     grad[3][4];               /* start, dx, dy */
     float     tri[6];                   /* vertices set one by one */
     int       overdraw;
+    bool      composed;                 /* a shape of several parts is being drawn; its gradient begins at ox, oy */
+    int       ox, oy;
     int       clips[8][4], clip_n;      /* pgx_clip_push(); up to here state of the user, beginning at "lost" */
     uint32_t  epoch;                    /* grows whenever a list begins or is bound */
 } pgx_i_context;
@@ -89,6 +94,9 @@ void      pgx_i_tex_regs(int unit, const pgx_i_tex *t);
 void      pgx_i_draw(uint32_t cmd);                             /* restore, gradient, DRAW_CMD */
 void      pgx_i_matrix(const float m[9]);
 void      pgx_i_translate(float x, float y);
+void      pgx_i_gradient(int x, int y);                         /* x, y: first pixel of what comes next */
+bool      pgx_i_compose(float x, float y);                      /* a shape of several parts begins, x, y: its upper left corner */
+static inline void pgx_i_composed(bool begun) { if (begun) pgx_i.composed = false; }     /* what pgx_i_compose() returned */
 void      pgx_i_rect(int x0, int y0, int x1, int y1);           /* x1, y1 exclusive */
 void      pgx_i_quad(const float *v, uint32_t aa);              /* 8 values */
 void      pgx_i_tri(const float *v, uint32_t aa);               /* 6 values */
@@ -201,6 +209,8 @@ PGX_INLINE uint32_t *pgx_i_vertex(uint32_t *p, int i, const float *v)
 }
 static inline int pgx_i_min(int a, int b) { return a < b ? a : b; }
 static inline int pgx_i_max(int a, int b) { return a > b ? a : b; }
+/* end of a stretch of n > 0 pixels, without overflow */
+static inline int pgx_i_end_of(int x, int n) { return x > 0x7fff - n ? 0x7fff : x + n; }
 static inline float pgx_i_len(float x, float y) { return sqrtf(x * x + y * y); }
 static inline float pgx_i_minf(float a, float b) { return a < b ? a : b; }
 static inline float pgx_i_maxf(float a, float b) { return a > b ? a : b; }

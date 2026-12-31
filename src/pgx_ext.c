@@ -245,6 +245,7 @@ int pgx_shadow_create(pgx_shadow_t *s, int radius, int level)
     int m = (1 << level) - 1, b = 2 * m + radius + 1, n = (2 * b + 2 + 3) & ~3;
     s->bo = pgx_buffer_create(2 * n * n);
     if (!s->bo.base_virt) { pgx_i_error(PGX_ERR_OUT_OF_GFX_MEMORY); return -1; }
+    pgx_buffer_flush(&s->bo);                                   /* nothing in the data cache may be written over the picture later */
     s->size = (int16_t)n;
     s->border = (int16_t)b;
     s->margin = (int16_t)m;
@@ -289,9 +290,15 @@ void pgx_shadow_destroy(pgx_shadow_t *s)
 }
 
 /* ------------------------------------------------------------------ own programs */
+/* HARDWARE.md 5.7: a last word of this kind never ends */
+static bool hangs(uint32_t lo) { return (lo & 0x80000007u) == 3u; }
+
 int pgx_set_shader(const uint32_t (*code)[2], int words, uint32_t codeptr, const uint32_t constants[4], pgx_tex_t fg, uint32_t mode)
 {
+    int last = 0;
     if (!code || words < 1 || words > pgx_i_dev.words) return -1;
+    while (last < words && !(code[last][1] & HI_END)) last++;
+    if (last == words || hangs(code[last][0])) return -1;
     for (int i = 0; i < words; i++) { pgx_i.prog[i].lo = code[i][0]; pgx_i.prog[i].hi = code[i][1]; }
     pgx_i.prog_n = words;
     pgx_i.prog_ptr = codeptr & ~31u;
@@ -307,7 +314,18 @@ int pgx_set_shader(const uint32_t (*code)[2], int words, uint32_t codeptr, const
 /* ------------------------------------------------------------------ looking into command lists, HARDWARE.md 3.1 and 3.5 */
 #define NESTING 8
 
-static pgx_check_t look(const uint32_t *p, uint32_t n, int depth, pgx_cl_stats_t *s, int *position)
+typedef struct { uint32_t lo[32], hi[32], known, at, start; } loaded;      /* program memory; start: 32 = unknown */
+
+static bool ends(const loaded *m)
+{
+    for (uint32_t i = m->start; i < (uint32_t)pgx_i_dev.words; i++) {
+        if (!(m->known >> i & 1u)) return true;                 /* was there before the list */
+        if (m->hi[i] & HI_END) return !hangs(m->lo[i]);
+    }
+    return m->start > 31;
+}
+
+static pgx_check_t look(const uint32_t *p, uint32_t n, int depth, pgx_cl_stats_t *s, int *position, loaded *m)
 {
     uint32_t next = 0;
     for (uint32_t i = 0; i + 1 < n; i += 2) {
@@ -326,7 +344,7 @@ static pgx_check_t look(const uint32_t *p, uint32_t n, int depth, pgx_cl_stats_t
             if (depth >= NESTING) return PGX_CHECK_NESTING;
             const uint32_t *q = (const uint32_t *)pgx_phys2virt(next);
             if (!(c & PGX_CMD_CALL)) { p = q; n = v; i = (uint32_t)-2; next = 0; continue; }     /* the list goes on there */
-            pgx_check_t e = look(q, v, depth + 1, s, position);
+            pgx_check_t e = look(q, v, depth + 1, s, position, m);
             if (e != PGX_CHECK_GOOD) return e;
             next = 0;
             continue;
@@ -336,8 +354,15 @@ static pgx_check_t look(const uint32_t *p, uint32_t n, int depth, pgx_cl_stats_t
         if (r == PGX_REG_DRAW_CMD) {
             s->draws++;
             if ((v & 15u) > PGX_DRAW_QUAD && !pgx_i_dev.vg) return PGX_CHECK_UNSUPPORTED;
+            if (!ends(m)) return PGX_CHECK_PROGRAM;
         }
-        if (r == PGX_REG_IMEM_HIGH) s->program_words++;
+        if (r == PGX_REG_CODEPTR) m->start = v & 31u;
+        if (r == PGX_REG_IMEM_ADDR) m->at = v;
+        if (r == PGX_REG_IMEM_LOW && m->at < 32) m->lo[m->at] = v;
+        if (r == PGX_REG_IMEM_HIGH) {
+            s->program_words++;
+            if (m->at < 32) { m->hi[m->at] = v; m->known |= 1u << m->at++; }
+        }
         if (r < 0x40u && (r & 15u) == 0) s->texture_binds++;
         if (r >= PGX_REG_MATRIX(0) && r <= PGX_REG_MATRIX(8)) s->matrix_writes++;
     }
@@ -347,12 +372,15 @@ static pgx_check_t look(const uint32_t *p, uint32_t n, int depth, pgx_cl_stats_t
 pgx_check_t pgx_cl_check(pgx_cmdlist_t *cl, pgx_cl_stats_t *stats, int *position)
 {
     pgx_cl_stats_t s;
+    loaded m;
     memset(&s, 0, sizeof s);
+    memset(&m, 0, sizeof m);
+    m.at = m.start = 32;
     pgx_check_t e = PGX_CHECK_LENGTH;
     if (cl && cl->bo.base_virt) {
         int from = cl->flags & PGX_CL_CIRCULAR ? cl->internal_submitted_id : 0;
         if (!(cl->flags & PGX_CL_CIRCULAR)) pgx_i_close(cl);
-        e = look((const uint32_t *)cl->bo.base_virt + from, (uint32_t)(cl->offset - from), 0, &s, position);
+        e = look((const uint32_t *)cl->bo.base_virt + from, (uint32_t)(cl->offset - from), 0, &s, position, &m);
     }
     if (stats) *stats = s;
     return e;

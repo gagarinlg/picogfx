@@ -21,6 +21,7 @@ void pgx_raster_line(int x0, int y0, int x1, int y1)
         return;
     }
     if (pgx_i.lost) pgx_i_restore(~PGX_LOST_GRAD);
+    if (pgx_i.gradient) pgx_i_gradient(y0 < y1 ? x0 : x1, pgx_i_min(y0, y1));
     uint32_t *p = pgx_i_room(10);
     if (!p) return;
     pgx_i_put(&p, PGX_REG_VERTEX_X(0), (uint32_t)pgx_clamp(x0, -32768, 32767) << 16);
@@ -31,7 +32,7 @@ void pgx_raster_line(int x0, int y0, int x1, int y1)
     pgx_i_end(p);
 }
 
-void pgx_raster_rect(int x, int y, int w, int h) { if (w > 0 && h > 0) pgx_i_rect(x, y, x + w, y + h); }
+void pgx_raster_rect(int x, int y, int w, int h) { if (w > 0 && h > 0) pgx_i_rect(x, y, pgx_i_end_of(x, w), pgx_i_end_of(y, h)); }
 
 void pgx_raster_quad_f(float x0, float y0, float x1, float y1, float x2, float y2, float x3, float y3)
 {
@@ -96,13 +97,26 @@ static float inset(const side *s, float p)
 }
 
 /* next cut after p, at most end */
-static int next_cut(const side *s, int p, int end)
+static int next_cut(const side *s, int n, int p, int end)
 {
-    int n = s->step, a = s->ca, b = s->fb, q;
+    int a = s->ca, b = s->fb, q;
     if (p < a) q = pgx_i_min(p + n, a);
     else if (p < b) q = b;
     else q = p + n;
     return pgx_i_min(q, end);
+}
+
+/* all cuts between from and to that matter inside the clip rectangle c0..c1; returns the number of pieces */
+static int cuts(const side *s, int from, int to, int c0, int c1, int *at, int max)
+{
+    from = pgx_i_max(from, c0 - 1);
+    to = pgx_i_min(to, c1 + 1);
+    if (from >= to) return 0;
+    const int step = pgx_i_max(s->step, (to - from) / (max - 4) + 1);
+    int n = 0;
+    at[0] = from;
+    for (int p = from; p < to; ) at[++n] = p = next_cut(s, step, p, to);
+    return n;
 }
 
 /* The same with the curves of the vector unit: triangles between the centre and each piece of the outline, which touch but do not overlap */
@@ -146,7 +160,7 @@ static bool rounded_parts(float x0, float y0, float x1, float y1, float r, int s
     return true;
 }
 
-void pgx_i_round_shape(float x0, float y0, float x1, float y1, float r, int smooth)
+static void round_shape(float x0, float y0, float x1, float y1, float r, int smooth)
 {
     float w = x1 - x0, h = y1 - y0;
     if (!(w > 0 && h > 0)) return;
@@ -183,21 +197,18 @@ void pgx_i_round_shape(float x0, float y0, float x1, float y1, float r, int smoo
     enum { MAX = 40 };
     int at[MAX + 1], n = 0;
     float in[MAX + 1], in_x[2], in_y[2];
-    at[0] = xl;
-    for (int p = xl; p < xr && n < MAX; ) { p = n == MAX - 1 ? xr : next_cut(&sx, p, xr); at[++n] = p; }
+    n = cuts(&sx, xl, xr, pgx_i.clip[0], pgx_i.clip[2], at, MAX);
     for (int i = 0; i <= n; i++) in[i] = i > n / 2 && at[i] - x0 == x1 - at[n - i] ? in[n - i] : inset(&sx, (float)at[i]);
-    in_x[0] = in[0]; in_x[1] = in[n];
+    in_x[0] = n && at[0] == xl ? in[0] : inset(&sx, (float)xl); in_x[1] = n && at[n] == xr ? in[n] : inset(&sx, (float)xr);
     for (int s = 0; s < 2; s++) for (int i = 0; i < n; i++) {   /* above and below */
         const float far = (float)(s ? yb : yt), p = (float)at[i], q = (float)at[i + 1], v[8] = { p, s ? y1 - in[i] : y0 + in[i], q, s ? y1 - in[i + 1] : y0 + in[i + 1], q, far, p, far };
         strip(v, i, aa);
     }
-    if (yt != xl || yb != xr || x0 != y0 || x1 != y1) {
-        at[0] = yt;
-        n = 0;
-        for (int p = yt; p < yb && n < MAX; ) { p = n == MAX - 1 ? yb : next_cut(&sy, p, yb); at[++n] = p; }
+    if (yt != xl || yb != xr || x0 != y0 || x1 != y1 || pgx_i.clip[0] > xl || pgx_i.clip[1] > yt || pgx_i.clip[2] < xr || pgx_i.clip[3] < yb) {
+        n = cuts(&sy, yt, yb, pgx_i.clip[1], pgx_i.clip[3], at, MAX);
         for (int i = 0; i <= n; i++) in[i] = i > n / 2 && at[i] - y0 == y1 - at[n - i] ? in[n - i] : inset(&sy, (float)at[i]);
     }
-    in_y[0] = in[0]; in_y[1] = in[n];
+    in_y[0] = n && at[0] == yt ? in[0] : inset(&sy, (float)yt); in_y[1] = n && at[n] == yb ? in[n] : inset(&sy, (float)yb);
     for (int i = 0; i < n; i++) {                               /* from left to right */
         const float p = (float)at[i], q = (float)at[i + 1], v[8] = { x0 + in[i], p, x0 + in[i + 1], q, x1 - in[i + 1], q, x1 - in[i], p };
         strip(v, i, smooth ? E0 | E2 : 0);
@@ -210,35 +221,54 @@ void pgx_i_round_shape(float x0, float y0, float x1, float y1, float r, int smoo
     }
 }
 
+void pgx_i_round_shape(float x0, float y0, float x1, float y1, float r, int smooth)
+{
+    const bool c = pgx_i_compose(x0, y0);
+    round_shape(x0, y0, x1, y1, r, smooth);
+    pgx_i_composed(c);
+}
+
 void pgx_raster_circle(float x, float y, float r)    { pgx_i_round_shape(x - r, y - r, x + r, y + r, r, 0); }
 void pgx_raster_circle_aa(float x, float y, float r) { pgx_i_round_shape(x - r, y - r, x + r, y + r, r, 1); }
-void pgx_raster_rounded_rect(int x0, int y0, int w, int h, int r) { pgx_i_round_shape((float)x0, (float)y0, (float)(x0 + w), (float)(y0 + h), (float)r, 0); }
+void pgx_raster_rounded_rect(int x0, int y0, int w, int h, int r) { pgx_i_round_shape((float)x0, (float)y0, (float)x0 + (float)w, (float)y0 + (float)h, (float)r, 0); }
 
 /* ------------------------------------------------------------------ rings
    Quads between the inner and the outer arc. Neighbours share an edge with identical end points. */
+static bool touches(const float *v, const float *box)
+{
+    const float x0 = pgx_i_minf(pgx_i_minf(v[0], v[2]), pgx_i_minf(v[4], v[6])), x1 = pgx_i_maxf(pgx_i_maxf(v[0], v[2]), pgx_i_maxf(v[4], v[6]));
+    const float y0 = pgx_i_minf(pgx_i_minf(v[1], v[3]), pgx_i_minf(v[5], v[7])), y1 = pgx_i_maxf(pgx_i_maxf(v[1], v[3]), pgx_i_maxf(v[5], v[7]));
+    return x0 <= box[2] && x1 >= box[0] && y0 <= box[3] && y1 >= box[1];
+}
 static void arc(float x, float y, float r, float w, float from, float to, int smooth, int first, int last)
 {
     float ro = r + 0.5f * w, ri = pgx_i_maxf(r - 0.5f * w, 0), span = to - from;
     if (!(ro > 0 && w > 0) || !(span > 0)) return;
     float half = sqrtf(8.0f * TOLERANCE / ro);                  /* angle of a chord at this tolerance */
-    int n = pgx_i_max(1, pgx_i_ceil(span * 0.017453293f / pgx_i_minf(half, 0.8f)));
+    int n = pgx_i_max(1, pgx_i_ceil(pgx_i_minf(span * 0.017453293f / pgx_i_minf(half, 0.8f), 4000)));
     /* the circle runs through the middle between corner and middle of the chords */
     float k = 1.0f + 0.5f * (1.0f - pgx_cos(0.5f * span / (float)n));
     ro *= k; ri *= k;
     float c0 = pgx_cos(from), s0 = pgx_sin(from);
     const float cf = c0, sf = s0, cd = pgx_cos(span / (float)n), sd = pgx_sin(span / (float)n);
     const float ce = span >= 360.0f ? cf : pgx_cos(to), se = span >= 360.0f ? sf : pgx_sin(to);
-    for (int i = 1; i <= n; i++) {
+    const float box[4] = { (float)pgx_i.clip[0] - 1, (float)pgx_i.clip[1] - 1, (float)pgx_i.clip[2] + 1, (float)pgx_i.clip[3] + 1 };
+    const bool whole = x - ro >= box[0] && y - ro >= box[1] && x + ro <= box[2] && y + ro <= box[3], composed = pgx_i_compose(x - ro, y - ro);
+    for (int i = 1, part = 0; i <= n; i++) {                       /* part: number of the quad in its strip */
         float c1 = i == n ? ce : c0 * cd - s0 * sd, s1 = i == n ? se : s0 * cd + c0 * sd;
-        if (ri > 0.01f) {
-            const float v[8] = { x + ro * c0, y + ro * s0, x + ro * c1, y + ro * s1, x + ri * c1, y + ri * s1, x + ri * c0, y + ri * s0 };
-            strip(v, i - 1, (smooth ? E0 | E2 : 0) | (i == 1 && first ? E3 : 0) | (i == n && last ? (i & 1 || pgx_i.gradient ? E1 : E3) : 0));
-        } else {
-            const float v[6] = { x + ro * c0, y + ro * s0, x + ro * c1, y + ro * s1, x, y };
-            pgx_i_tri(v, (smooth ? E0 : 0) | (i == n && last ? E1 : 0) | (i == 1 && first ? E2 : 0));
-        }
+        const float v[8] = { x + ro * c0, y + ro * s0, x + ro * c1, y + ro * s1, x + ri * c1, y + ri * s1, x + ri * c0, y + ri * s0 };
         c0 = c1; s0 = s1;
+        if (!whole && !touches(v, box)) { part = 0; continue; }    /* invisible pieces would only fill the list */
+        if (ri > 0.01f) {
+            const uint32_t start = E3, end = part & 1 && !pgx_i.gradient ? E3 : E1;
+            strip(v, part, (smooth ? E0 | E2 : 0) | (i == 1 && first ? start : 0) | (i == n && last ? end : 0));
+            part++;
+        } else {
+            const float t[6] = { v[0], v[1], v[2], v[3], x, y };
+            pgx_i_tri(t, (smooth ? E0 : 0) | (i == n && last ? E1 : 0) | (i == 1 && first ? E2 : 0));
+        }
     }
+    pgx_i_composed(composed);
 }
 
 static void ring(float x, float y, float r, float w, int smooth)
@@ -266,7 +296,7 @@ void pgx_raster_stroked_arc_aa_mask(float x0, float y0, float r, float w, float 
 }
 
 /* outline of a rounded rectangle, w wide, centred on the given edges; r: radius of the middle line */
-static void frame(float x0, float y0, float x1, float y1, float r, float w, int smooth)
+static void frame_parts(float x0, float y0, float x1, float y1, float r, float w, int smooth)
 {
     if (!(x1 > x0 && y1 > y0 && w > 0)) return;
     r = pgx_i_maxf(0, pgx_i_minf(r, 0.5f * pgx_i_minf(x1 - x0, y1 - y0)));
@@ -290,11 +320,26 @@ static void frame(float x0, float y0, float x1, float y1, float r, float w, int 
         arc(xa, yb, r, w, 90, 180, smooth, 0, 0);
         arc(xa, ya, r, w, 180, 270, smooth, 0, 0);
         arc(xb, ya, r, w, 270, 360, smooth, 0, 0);
-    } else for (int i = 0; i < 4; i++) {                        /* square corner */
+    } else for (int i = 0; i < 4; i++) {                        /* square corner, on the outside as well if r = 0 */
+        static const float from[4] = { 180, 270, 90, 0 };
         float cx = i & 1 ? x1 : x0, cy = i & 2 ? y1 : y0, ex = i & 1 ? xb : xa, ey = i & 2 ? yb : ya, sx = i & 1 ? 1.0f : -1.0f, sy = i & 2 ? 1.0f : -1.0f;
+        if (r > 0) {                                            /* the outside is round, the inside has no room for it: quarter disc, two rectangles */
+            const float ax = cx - sx * r, ay = cy - sy * r, bx = cx - sx * o, by = cy - sy * o;
+            arc(ax, ay, 0.5f * (r + o), r + o, from[i], from[i] + 90, smooth, 0, 0);
+            quad(ax, cy + sy * o, bx, cy + sy * o, bx, by, ax, by, smooth ? E0 : 0);
+            quad(cx + sx * o, ay, cx + sx * o, by, ax, by, ax, ay, smooth ? E0 : 0);
+            continue;
+        }
         quad(cx + sx * o, cy + sy * o, ex, cy + sy * o, ex, cy - sy * o, cx + sx * o, cy - sy * o, smooth ? E0 | E3 : 0);
         if (r_in > o) quad(cx + sx * o, cy - sy * o, cx - sx * o, cy - sy * o, cx - sx * o, ey, cx + sx * o, ey, smooth ? E1 | E3 : 0);
     }
+}
+
+static void frame(float x0, float y0, float x1, float y1, float r, float w, int smooth)
+{
+    const bool c = pgx_i_compose(x0 - 0.5f * w, y0 - 0.5f * w);
+    frame_parts(x0, y0, x1, y1, r, w, smooth);
+    pgx_i_composed(c);
 }
 
 /* ------------------------------------------------------------------ shapes with a colour */
@@ -321,6 +366,8 @@ void pgx_clear(uint32_t rgba8888)
         pgx_i_tex_regs(0, t);
         pgx_i_set(PGX_REG_DRAW_COLOR, rgba8888);
         pgx_i_clip(pgx_i.clip[0], pgx_i.clip[1], pgx_i.clip[2], pgx_i.clip[3]);
+        const int x1 = pgx_i_min(t->w, pgx_i.clip[2]), y1 = pgx_i_min(t->h, pgx_i.clip[3]);
+        pgx_i_rect(x1 - 1, y1 - 1, x1, y1);                     /* so that the dirty region reaches the real corner */
     } else pgx_i_rect(0, 0, t->w > 0 ? t->w : 0x7fff, t->h > 0 ? t->h : 0x7fff);
     pgx_i.gradient = gradient;
     pgx_i.lost = still | PGX_LOST_BLEND;
@@ -356,6 +403,7 @@ void pgx_draw_line_aa(float x0, float y0, float x1, float y1, float w, uint32_t 
 static void outline_pixels(int x0, int y0, int x1, int y1, int r)
 {
     const float m = (float)r - 0.5f;
+    const bool composed = pgx_i_compose((float)(x0 - r), (float)(y0 - r));
     for (int i = 0, end; i < r; i = end) {
         int j = pgx_i_round(sqrtf(pgx_i_maxf(m * m - ((float)i + 0.5f) * ((float)i + 0.5f), 0)) - 0.5f);
         if (j < i) break;
@@ -376,11 +424,12 @@ static void outline_pixels(int x0, int y0, int x1, int y1, int r)
             if (k > i) pgx_i_rect(qx, qy, qx + 1, qy + k - i);
         }
     }
+    pgx_i_composed(composed);
 }
 
 void pgx_draw_circle(int x, int y, int r, uint32_t c)
 {
-    if (r <= 0) return;
+    if (r <= 0 || r > 0xffff || x < -0x20000 || x > 0x20000 || y < -0x20000 || y > 0x20000) return;     /* far outside */
     pgx_set_raster_color(c);
     if (r <= 1) { pgx_i_rect(x - 1, y - 1, x + 1, y + 1); return; }
     outline_pixels(x, y, x, y, r);
@@ -392,11 +441,14 @@ void pgx_draw_rect(int x, int y, int w, int h, uint32_t c)
 {
     if (w <= 0 || h <= 0) return;
     pgx_set_raster_color(c);
-    if (w <= 2 || h <= 2) { pgx_i_rect(x, y, x + w, y + h); return; }
-    pgx_i_rect(x, y, x + w, y + 1);
-    pgx_i_rect(x, y + h - 1, x + w, y + h);
-    pgx_i_rect(x, y + 1, x + 1, y + h - 1);
-    pgx_i_rect(x + w - 1, y + 1, x + w, y + h - 1);
+    const int x1 = pgx_i_end_of(x, w), y1 = pgx_i_end_of(y, h);
+    if (w <= 2 || h <= 2) { pgx_i_rect(x, y, x1, y1); return; }
+    const bool composed = pgx_i_compose((float)x, (float)y);
+    pgx_i_rect(x, y, x1, y + 1);
+    pgx_i_rect(x, y1 - 1, x1, y1);
+    pgx_i_rect(x, y + 1, x + 1, y1 - 1);
+    pgx_i_rect(x1 - 1, y + 1, x1, y1 - 1);
+    pgx_i_composed(composed);
 }
 
 void pgx_draw_rounded_rect(int x0, int y0, int w, int h, int r, uint32_t c)
@@ -405,7 +457,7 @@ void pgx_draw_rounded_rect(int x0, int y0, int w, int h, int r, uint32_t c)
     if (r <= 0) { pgx_draw_rect(x0, y0, w, h, c); return; }
     if (w <= 2 || h <= 2) { pgx_fill_rect(x0, y0, w, h, c); return; }
     pgx_set_raster_color(c);
-    outline_pixels(x0 + r, y0 + r, x0 + w - r, y0 + h - r, r);
+    outline_pixels(x0 + r, y0 + r, pgx_i_end_of(x0, w) - r, pgx_i_end_of(y0, h) - r, r);
 }
 
 void pgx_fill_circle(int x, int y, int r, uint32_t c) { pgx_set_raster_color(c); pgx_raster_circle((float)x, (float)y, (float)r); }
@@ -426,6 +478,9 @@ static void triangles(const float *v, int n, int stride, bool fan)
     const uint32_t aa = pgx_i.aa;
     const bool plain = !pgx_i.gradient && (!aa || (aa & E0 && aa & E1 && aa & (E2 | E3)));      /* else it matters which corner is the first */
     int held[3] = { -1, -1, -1 };
+    float low[2] = { 1e9f, 1e9f };
+    if (pgx_i.gradient) for (int i = 0; i < n; i++) { low[0] = pgx_i_minf(low[0], v[i * stride]); low[1] = pgx_i_minf(low[1], v[i * stride + 1]); }
+    const bool composed = pgx_i_compose(low[0], low[1]);
     if (plain && pgx_i.lost) pgx_i_restore(~PGX_LOST_GRAD);
     for (int i = 2; i < n; i++) {
         const int k[3] = { fan ? 0 : i - 2, i - 1, i };
@@ -448,6 +503,7 @@ static void triangles(const float *v, int n, int stride, bool fan)
         pgx_i_put(&p, PGX_CMD_HOLD | PGX_REG_DRAW_CMD, PGX_DRAW_TRIANGLE | aa);
         pgx_i_end(p);
     }
+    pgx_i_composed(composed);
 }
 void pgx_fill_triangle_strip_f(float *v, int n, int stride, uint32_t c) { pgx_set_raster_color(c); triangles(v, n, stride, false); }
 void pgx_fill_triangle_fan_f(float *v, int n, int stride, uint32_t c)   { pgx_set_raster_color(c); triangles(v, n, stride, true); }
@@ -470,10 +526,14 @@ static void outline(const float *v, int n, float w)
         p[i][0] = b[0] + mx * k; p[i][1] = b[1] + my * k;
         p[i][2] = b[0] - mx * k; p[i][3] = b[1] - my * k;
     }
+    float low[2] = { p[0][0], p[0][1] };
+    for (int i = 0; i < n; i++) { low[0] = pgx_i_minf(low[0], pgx_i_minf(p[i][0], p[i][2])); low[1] = pgx_i_minf(low[1], pgx_i_minf(p[i][1], p[i][3])); }
+    const bool composed = pgx_i_compose(low[0], low[1]);
     for (int i = 0; i < n; i++) {
         const float *a = p[i], *b = p[(i + 1) % n];
         quad(a[0], a[1], b[0], b[1], b[2], b[3], a[2], a[3], E0 | E2);
     }
+    pgx_i_composed(composed);
 }
 
 void pgx_draw_triangle_aa(float x0, float y0, float x1, float y1, float x2, float y2, float border, uint32_t c)

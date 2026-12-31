@@ -8,8 +8,10 @@ typedef struct {
     int             n;
     float           pos[PGX_VG_PAINT_MAX_GRAD_STOPS];
     pgx_color_var_t col[PGX_VG_PAINT_MAX_GRAD_STOPS];
-    pgx_buffer_t    bo;                         /* size colours, then 256 colours in the order for lookups by index */
-    int             cap, want, size;            /* entries that fit into the buffer; wanted number; entries in use */
+    pgx_buffer_t    bos[3];                     /* for 256, 512, 1024 entries, as needed */
+    pgx_buffer_t    bo;                         /* the one in use: size colours, then 256 colours in the order for lookups by index */
+    int             want, size;                 /* largest number of entries; entries in use */
+    float           first, span;                /* colour t is at first + span * t */
     bool            changed;                    /* the colours in bo are out of date */
     uint32_t        epoch;                      /* pgx_i.epoch when they were drawn */
 } pgx_v_grad;
@@ -72,8 +74,8 @@ extern PGX_THREAD_LOCAL pgx_v_context pgx_v;
 
 uint32_t pgx_v_error(uint32_t e);                               /* note and return it */
 /* Several shapes with one paint: begin (box in the coordinates of m), add as often as needed, end. m may differ from shape to
-   shape. false = nothing visible or an error; then neither add nor end. */
-bool     pgx_v_begin(const float *box, const float *m, float grow, const pgx_v_paint *q, uint8_t rule);
+   shape. only: the shape if there is just one, else 0. false = nothing visible or an error; then neither add nor end. */
+bool     pgx_v_begin(const float *box, const float *m, float grow, const pgx_v_paint *q, uint8_t rule, const pgx_v_shape *only);
 void     pgx_v_add_fill(const pgx_v_shape *s, const float *m);
 void     pgx_v_add_stroke(const pgx_v_shape *s, const float *m, float width);
 void     pgx_v_end(uint8_t rule, const pgx_v_paint *q, const float *m, float alpha);

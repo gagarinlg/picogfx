@@ -97,11 +97,16 @@ void pgx_bind_lut_tex(uintptr_t addr_gpu, uint32_t width, uint32_t height, pgx_t
 }
 
 void pgx_bind_depth_buffer(uintptr_t addr_gpu, uint32_t width, uint32_t height) { pgx_bind_tex(PGX_TEX3, addr_gpu, width, height, PGX_Z24_8, -1, 0); }
-void pgx_set_tex_color(uint32_t color) { pgx_i.tex_color = color; pgx_i.lost &= ~PGX_LOST_COLOR; pgx_i_set(PGX_REG_TEX_COLOR, color); }
+void pgx_set_tex_color(uint32_t color) { pgx_i.tex_color = color; pgx_i_set(PGX_REG_TEX_COLOR, color); }
 
 /* ------------------------------------------------------------------ constants */
 static void constant(int n, uint32_t v) { pgx_i.constant[n] = v; pgx_i_set(PGX_REG_CONST(n), v); }
-void pgx_set_const_reg(int reg, uint32_t value) { if (reg >= 0 && reg < 4) constant(reg, value); }
+void pgx_set_const_reg(int reg, uint32_t value)
+{
+    if (reg < 0 || reg > 3) return;
+    constant(reg, value);
+    if (reg == 0) pgx_i.lost |= PGX_LOST_BLEND;                 /* some blend modes need zero there and write it again */
+}
 
 void pgx_set_const_color(uint32_t rgba)
 {
@@ -188,8 +193,9 @@ void pgx_set_blend(uint32_t mode, pgx_tex_t dst_tex, pgx_tex_t fg, pgx_tex_t bg)
     }
     /* colour key: in the first word if the source is there from the beginning, else in a word after the palette */
     if (mode & PGX_BLOP_SRC_CKEY) {
-        if (index) low(&b, LO_IDLE);
-        uint32_t *lo = &b.w[index ? b.n - 1 : 0].lo;
+        /* It has to come before the first change of the colour, which the spare word may contain. */
+        if (index && spare < 0) low(&b, LO_IDLE);
+        uint32_t *lo = &b.w[!index ? 0 : spare < 0 ? b.n - 1 : spare].lo;
         *lo = (*lo & ~0x000e0000u) | 6u << 17 | 1u << 20;                                               /* keep if C2 != r0 */
     }
     /* what to compute */
@@ -308,7 +314,7 @@ void pgx_enable_depth(int enable) { (void)enable; }
 
 void pgx_enable_gradient(int enable) { pgx_i.gradient = enable != 0; }
 
-static void gradient_start(const float *start) { for (int c = 0; c < 4; c++) pgx_i_cmd(PGX_REG_GRAD_START(c), (uint32_t)pgx_f2fx(start[c])); }
+static void gradient_part(uint32_t reg, uint32_t step, const float *v) { for (uint32_t c = 0; c < 4; c++) pgx_i_cmd(reg + step * c, (uint32_t)pgx_f2fx(v[c])); }
 
 void pgx_set_gradient(float r_init, float g_init, float b_init, float a_init, float r_dx, float r_dy, float g_dx, float g_dy, float b_dx, float b_dy, float a_dx, float a_dy)
 {
@@ -325,18 +331,31 @@ void pgx_set_gradient(float r_init, float g_init, float b_init, float a_init, fl
     pgx_i_end(p);
 }
 
-/* The core counts from the first corner that is left after clipping (7.4). x, y: first pixel of the whole shape. */
-static void gradient_origin(int x, int y)
+/* The core counts from the first corner that is left after clipping (7.4). x, y: first pixel of what is drawn next. */
+void pgx_i_gradient(int x, int y)
 {
-    int dx = pgx_i_max(pgx_i.clip[0], 0) - x, dy = pgx_i_max(pgx_i.clip[1], 0) - y;
-    if (dx <= 0 && dy <= 0) {
-        if (pgx_i.lost & PGX_LOST_GRAD) { gradient_start(pgx_i.grad[0]); pgx_i.lost &= ~PGX_LOST_GRAD; }
+    if (pgx_i.lost & PGX_LOST_GRAD & ~PGX_LOST_GRAD_START) {
+        gradient_part(PGX_REG_GRAD_DX(0), 8, pgx_i.grad[1]);
+        gradient_part(PGX_REG_GRAD_DY(0), 8, pgx_i.grad[2]);
+        pgx_i.lost = (pgx_i.lost & ~PGX_LOST_GRAD) | PGX_LOST_GRAD_START;
+    }
+    int dx = pgx_i_max(pgx_i.clip[0], x) - (pgx_i.composed ? pgx_i.ox : x), dy = pgx_i_max(pgx_i.clip[1], y) - (pgx_i.composed ? pgx_i.oy : y);
+    if (!dx && !dy) {
+        if (pgx_i.lost & PGX_LOST_GRAD) { gradient_part(PGX_REG_GRAD_START(0), 4, pgx_i.grad[0]); pgx_i.lost &= ~PGX_LOST_GRAD; }
         return;
     }
     float s[4];
-    for (int c = 0; c < 4; c++) s[c] = pgx_i.grad[0][c] + (float)pgx_i_max(dx, 0) * pgx_i.grad[1][c] + (float)pgx_i_max(dy, 0) * pgx_i.grad[2][c];
-    gradient_start(s);
-    pgx_i.lost |= PGX_LOST_GRAD;
+    for (int c = 0; c < 4; c++) s[c] = pgx_i.grad[0][c] + (float)dx * pgx_i.grad[1][c] + (float)dy * pgx_i.grad[2][c];
+    gradient_part(PGX_REG_GRAD_START(0), 4, s);
+    pgx_i.lost |= PGX_LOST_GRAD_START;
+}
+
+bool pgx_i_compose(float x, float y)
+{
+    if (!pgx_i.gradient || pgx_i.composed) return false;
+    pgx_i.composed = true;
+    pgx_i.ox = pgx_i_floor(x); pgx_i.oy = pgx_i_floor(y);
+    return true;
 }
 
 void pgx_set_depth(float start, float dx, float dy)
@@ -404,7 +423,7 @@ void pgx_i_rect(int x0, int y0, int x1, int y1)
     int cx = pgx_i_max(x0, 0), cy = pgx_i_max(y0, 0);
     if (cx >= x1 || cy >= y1) return;
     if (pgx_i.lost) pgx_i_restore(~PGX_LOST_GRAD);
-    if (pgx_i.gradient) gradient_origin(x0, y0);
+    if (pgx_i.gradient) pgx_i_gradient(x0, y0);
     uint32_t *p = pgx_i_room(6);
     if (!p) return;
     p[0] = PGX_REG_STARTXY; p[1] = pgx_i_yx(cx, cy);
@@ -442,7 +461,7 @@ static void polygon(const float *v, int n, uint32_t cmd)
     if (pgx_i.gradient) {
         int top = 0;
         for (int i = 1; i < n; i++) if (v[2 * i + 1] < v[2 * top + 1] || (v[2 * i + 1] == v[2 * top + 1] && v[2 * i] < v[2 * top])) top = i;
-        gradient_origin(pgx_i_floor(v[2 * top]), pgx_i_floor(v[2 * top + 1]));
+        pgx_i_gradient(pgx_i_floor(v[2 * top]), pgx_i_floor(v[2 * top + 1]));
     }
     pgx_i_poly(v, n, cmd | (pgx_i.gradient ? PGX_DRAW_GRADIENT : 0));
 }

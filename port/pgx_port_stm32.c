@@ -92,16 +92,17 @@ int32_t pgx_sys_init(void)
 }
 
 /* ------------------------------------------------------------------ waiting */
-static int wait_for(uint32_t reg, uint32_t mask, uint32_t value)        /* job numbers: value reached; else equal */
+WEAK int pgx_wait_irq_cl(int id)
 {
+    if (id < 0) return 0;
     for (uint32_t n = 0;; n += LIMIT != 0xffffffffu) {
-        uint32_t v = pgx_reg_read(reg);
-        if (mask ? ((v - value) & mask) < (mask >> 1) + 1u : v == value) return 0;
+        /* The numbers have 24 bits. The job is done if at least as many jobs came after it as are still waiting. */
+        uint32_t now = pgx_reg_read(0x148u), last = (uint32_t)ring.last_submission_id;
+        if (((last - (uint32_t)id) & PGX_SUBMISSION_ID_MASK) >= ((last - now) & PGX_SUBMISSION_ID_MASK)) return 0;
         if (n >= LIMIT) return -1;
         PGX_WAIT();
     }
 }
-WEAK int pgx_wait_irq_cl(int id) { return id < 0 ? 0 : wait_for(0x148u, PGX_SUBMISSION_ID_MASK, (uint32_t)id); }
 WEAK int pgx_wait_irq(void) { return pgx_wait_irq_cl(ring.last_submission_id); }
 WEAK int pgx_wait_irq_brk(int id)
 {

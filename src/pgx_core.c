@@ -1,7 +1,9 @@
 /* Start, job ring, command lists, allocator. HARDWARE.md chapter 3. */
 #include "pgx_internal.h"
 
-PGX_THREAD_LOCAL pgx_i_context pgx_i;
+/* State of a thread that has done nothing yet */
+#define START { .fg = -1, .clip = { 0, 0, 0x7fff, 0x7fff }, .prog = { { LO_OUT, HI_END | HI_R0 } }, .prog_n = 1, .prog_ptr = CODE(0), .rop = 1 }
+PGX_THREAD_LOCAL pgx_i_context pgx_i = START;
 pgx_i_device pgx_i_dev;
 static uint32_t error_bits;
 
@@ -18,10 +20,10 @@ void *pgx_i_alloc(size_t n)
 /* ------------------------------------------------------------------ start */
 int pgx_checkGPUPresence(void) { return pgx_reg_read(PGX_REG_ID) == PGX_ID_PICO ? 0 : -1; }
 
-static void ring_registers(void)
+static void ring_registers(int32_t last)
 {
     uint32_t base = (uint32_t)pgx_i_dev.rb->bo.base_phys;
-    pgx_reg_write(PGX_REG_CLID, 0);
+    pgx_reg_write(PGX_REG_CLID, (uint32_t)last);
     pgx_reg_write(PGX_REG_CMDRINGSTOP, base | 6u);
     pgx_reg_write(PGX_REG_CMDADDR, base);
     pgx_reg_write(PGX_REG_CMDSIZE, 0x1000);
@@ -29,7 +31,7 @@ static void ring_registers(void)
     pgx_reg_write(PGX_REG_STATUS, 0);
 }
 
-int pgx_rb_init(pgx_ringbuffer_t *rb, int reset)
+static int start_ring(pgx_ringbuffer_t *rb, int reset, int32_t last)
 {
     if (!rb || !rb->bo.base_virt || rb->bo.size < 256 || (rb->bo.base_phys & 15u)) { pgx_i_error(PGX_ERR_RB_INIT_FAILURE); return -1; }
     pgx_i_dev.rb = rb;
@@ -38,11 +40,12 @@ int pgx_rb_init(pgx_ringbuffer_t *rb, int reset)
         memset(rb->bo.base_virt, 0, (size_t)rb->bo.size);
         pgx_buffer_flush(&rb->bo);
         rb->offset = 0;
-        rb->last_submission_id = 0;
-        ring_registers();
+        rb->last_submission_id = last;
+        ring_registers(last);
     }
     return 0;
 }
+int pgx_rb_init(pgx_ringbuffer_t *rb, int reset) { return start_ring(rb, reset, 0); }
 
 static void start_registers(void)
 {
@@ -55,13 +58,8 @@ static void start_registers(void)
 
 static void init_context(void)
 {
-    memset(&pgx_i, 0, sizeof pgx_i);
-    pgx_i.fg = -1;
-    pgx_i.clip[2] = pgx_i.clip[3] = 0x7fff;
-    pgx_i.prog[0].lo = LO_OUT; pgx_i.prog[0].hi = HI_END | HI_R0;
-    pgx_i.prog_n = 1;
-    pgx_i.prog_ptr = CODE(0);
-    pgx_i.rop = 1;
+    static const pgx_i_context start = START;
+    pgx_i = start;
 }
 
 int pgx_init(void)
@@ -85,19 +83,34 @@ int pgx_reinit(void)
 {
     if (!pgx_i_dev.ready) { pgx_i_error(PGX_ERR_NO_INIT); return -1; }
     if (pgx_checkGPUPresence() != 0) { pgx_i_error(PGX_ERR_GPU_ABSENT); return -1; }
-    pgx_rb_init(pgx_i_dev.rb, 1);
+    if (!pgx_i_dev.rb) { pgx_i_error(PGX_ERR_NO_INIT); return -1; }
+    /* The numbers go on, so that lists submitted before count as done. */
+    if (start_ring(pgx_i_dev.rb, 1, pgx_i_dev.rb->last_submission_id)) return -1;
     start_registers();
     pgx_i_forget();
+    pgx_i.lost = PGX_LOST_ALL;
     return 0;
 }
 
 const char *pgx_get_sw_device_name(void) { return !pgx_i_dev.ready ? "none" : pgx_i_dev.vg ? "pico, 32 words, vector unit" : "pico, 16 words"; }
 
 /* ------------------------------------------------------------------ job ring */
-/* Job numbers have 24 bits and wrap around. */
+/* Job numbers have 24 bits and wrap around. A job is done if at least as many were submitted after it as are still waiting. */
 int pgx_i_done(int32_t id)
 {
-    return id < 0 || ((pgx_reg_read(PGX_REG_CLID) - (uint32_t)id) & PGX_SUBMISSION_ID_MASK) < 0x800000u;
+    if (id < 0 || !pgx_i_dev.rb) return 1;
+    uint32_t now = pgx_reg_read(PGX_REG_CLID), last = (uint32_t)pgx_i_dev.rb->last_submission_id;        /* in this order: last is never behind */
+    return ((last - (uint32_t)id) & PGX_SUBMISSION_ID_MASK) >= ((last - now) & PGX_SUBMISSION_ID_MASK);
+}
+
+/* write a part of a buffer back from the data cache */
+static void flush(const pgx_buffer_t *bo, int from, int words)
+{
+    pgx_buffer_t b = *bo;
+    b.base_virt = (uint32_t *)bo->base_virt + from;
+    b.base_phys += 4u * (uint32_t)from;
+    b.size = 4 * words;
+    pgx_buffer_flush(&b);
 }
 
 static int32_t submit(uint32_t address, int words, int irq)
@@ -108,7 +121,11 @@ static int32_t submit(uint32_t address, int words, int irq)
     int32_t id = (rb->last_submission_id + 1) & PGX_SUBMISSION_ID_MASK;
     /* The ring must not run into jobs that have not been fetched yet. Two slots stay free: the next one, and the one being executed. */
     int32_t old = (id - (pgx_i_dev.slots - 2)) & PGX_SUBMISSION_ID_MASK;
-    while (((pgx_reg_read(PGX_REG_CLID) - (uint32_t)old) & PGX_SUBMISSION_ID_MASK) >= 0x800000u) { }
+    if (((rb->last_submission_id - (int32_t)pgx_reg_read(PGX_REG_CLID)) & PGX_SUBMISSION_ID_MASK) > pgx_i_dev.slots - 3 && pgx_wait_irq_cl(old) != 0) {
+        pgx_mutex_unlock(PGX_MUTEX_RB);
+        pgx_i_error(PGX_ERR_DRIVER_FAILURE);
+        return -1;
+    }
     int next = rb->offset + 12;
     if ((next + 12) * 4 > pgx_i_dev.slots * 48) next = 0;
     uint32_t base = (uint32_t)rb->bo.base_phys, *p = (uint32_t *)rb->bo.base_virt + rb->offset;
@@ -118,7 +135,7 @@ static int32_t submit(uint32_t address, int words, int irq)
     p[6] = PGX_REG_INTERRUPT;                  p[7] = irq ? 1 : 0;
     p[8] = PGX_CMD_HOLD | PGX_REG_CMDADDR;     p[9] = base + 4u * (uint32_t)next;
     p[10] = PGX_CMD_HOLD | PGX_REG_CMDSIZE;    p[11] = 0x1000;
-    pgx_buffer_flush(&rb->bo);
+    flush(&rb->bo, rb->offset, 12);
     pgx_reg_write(PGX_REG_CMDRINGSTOP, (base + 4u * (uint32_t)rb->offset + 16u) | 4u);
     pgx_reg_write(PGX_REG_CMDRINGSTOP, (base + 4u * (uint32_t)next) | 4u);
     rb->offset = next;
@@ -186,7 +203,7 @@ static void circular_submit(pgx_cmdlist_t *cl, int irq)
 {
     int from = cl->internal_submitted_id, n = cl->offset - from;
     if (n <= 0) return;
-    pgx_buffer_flush(&cl->bo);
+    flush(&cl->bo, from, n);
     int32_t id = submit((uint32_t)cl->bo.base_phys + 4u * (uint32_t)from, n, irq);
     cl->submission_id = id;
     *sector_job(cl, (int)cl->sector_id) = (uint32_t)id;
@@ -195,14 +212,16 @@ static void circular_submit(pgx_cmdlist_t *cl, int irq)
     cl->internal_submitted_id = cl->offset;
 }
 
-static void circular_next(pgx_cmdlist_t *cl)
+static bool circular_next(pgx_cmdlist_t *cl)
 {
     circular_submit(cl, 1);
-    cl->sector_id = (cl->sector_id + 1) % (uint32_t)cl->sectors;
-    int32_t id = (int32_t)*sector_job(cl, (int)cl->sector_id);
-    if (!pgx_i_done(id)) pgx_wait_irq_cl(id);
+    const uint32_t next = (cl->sector_id + 1) % (uint32_t)cl->sectors;
+    int32_t id = (int32_t)*sector_job(cl, (int)next);
+    if (!pgx_i_done(id) && pgx_wait_irq_cl(id) != 0) { pgx_i_error(PGX_ERR_DRIVER_FAILURE); return false; }
+    cl->sector_id = next;
     cl->offset = cl->internal_submitted_id = (int)cl->sector_id * cl->sector_size;
     cl->size = cl->offset + cl->sector_size - 4;
+    return true;
 }
 
 /* ------------------------------------------------------------------ writing */
@@ -222,10 +241,10 @@ static bool expand(void)
     pgx_cmdlist_t *cl = pgx_i.cl, *n = cl->next;
     if (!n) {
         n = (pgx_cmdlist_t *)pgx_i_alloc(sizeof *n);
-        if (!n) { pgx_i_error(PGX_ERR_CL_EXPANSION); return false; }
+        if (!n) return false;
         int size = pgx_i_min(cl->bo.size * 2, 16384);
         *n = pgx_cl_create_sized(size);
-        if (!n->bo.base_virt) { pgx_host_free(n); pgx_i_error(PGX_ERR_CL_EXPANSION); return false; }
+        if (!n->bo.base_virt) { pgx_host_free(n); return false; }
         n->flags = PGX_CL_EXPANDABLE | PGX_CL_OWNED;
         n->root = pgx_i.root;
         cl->next = n;
@@ -243,17 +262,18 @@ PGX_FAST uint32_t *pgx_i_more(int words)
 {
     pgx_cmdlist_t *cl = pgx_i.cl;
     if (!cl) { pgx_i_error(PGX_ERR_NO_BOUND_CL); return 0; }
+    if (cl->flags & PGX_CL_FULL) return 0;
     int tail = cl->flags & PGX_CL_EXPANDABLE ? TAIL : 0;
     if (cl->offset + words + tail > cl->size) {
         if (cl->flags & PGX_CL_CIRCULAR) {
             if (words > cl->sector_size - 4) { pgx_i_error(PGX_ERR_NON_EXPANDABLE_CL_FULL); return 0; }
-            circular_next(cl);
-        } else if (tail && words + tail <= 256) {
-            if (!expand()) return 0;
+            if (!circular_next(cl)) return 0;
+        } else if (tail && words + tail <= 256 && expand()) {
             cl = pgx_i.cl;
         } else {
             pgx_i_error(tail ? PGX_ERR_CL_EXPANSION : PGX_ERR_NON_EXPANDABLE_CL_FULL);
-            cl->size = tail ? cl->size : cl->offset;            /* nothing more: the GPU must not see half a command sequence */
+            cl->flags |= PGX_CL_FULL;                           /* nothing more: the GPU must not see a sequence with a hole */
+            cl->size = cl->offset;
             return 0;
         }
     }
@@ -328,8 +348,7 @@ int pgx_cl_almost_full(pgx_cmdlist_t *cl)
 /* ------------------------------------------------------------------ binding and submitting */
 static void bind(pgx_cmdlist_t *cl)
 {
-    pgx_i.root = pgx_i.cl = cl;
-    pgx_i.lost = 0;
+    pgx_i.root = pgx_i.cl = cl;                                 /* what is "lost" stays lost in the new list */
     pgx_i_forget();
     if (cl) while (pgx_i.cl->next && pgx_i.cl->next->offset > 0) pgx_i.cl = pgx_i.cl->next;     /* continue where it was left */
 }
@@ -349,9 +368,9 @@ void pgx_cl_bind_sectored_circular(pgx_cmdlist_t *cl, int sectors)
     if (!(cl->flags & PGX_CL_CIRCULAR) || cl->sectors != sectors) {
         int size = sectors > 0 ? cl->bo.size / 16 / sectors * 4 : 0;
         if (sectors < 1 || sectors > 16 || size < 64) { pgx_i_error(PGX_ERR_INVALID_SECTORED_CL_SIZE); bind(0); return; }
-        if (!pgx_i_done(cl->submission_id)) pgx_wait_irq_cl(cl->submission_id);
+        if (pgx_cl_wait(cl) != 0) { pgx_i_error(PGX_ERR_DRIVER_FAILURE); bind(0); return; }
         free_pieces(cl);
-        cl->flags = (cl->flags & ~PGX_CL_EXPANDABLE) | PGX_CL_CIRCULAR;
+        cl->flags = (cl->flags & ~(PGX_CL_EXPANDABLE | PGX_CL_FULL)) | PGX_CL_CIRCULAR;
         cl->sectors = sectors;
         cl->sector_size = size;
         for (int i = 0; i < sectors; i++) *sector_job(cl, i) = 0xffffffffu;
@@ -369,9 +388,7 @@ void pgx_cl_rewind(pgx_cmdlist_t *cl)
     if (!cl) { pgx_i_error(PGX_ERR_INVALID_CL); return; }
     if (cl->flags & PGX_CL_CIRCULAR) cl->offset = cl->internal_submitted_id;    /* only what the GPU has not got yet */
     else {
-        cl->offset = 0;
-        cl->size = cl->bo.size / 8 * 2;
-        for (pgx_cmdlist_t *p = cl->next; p; p = p->next) p->offset = 0;
+        for (pgx_cmdlist_t *p = cl; p; p = p->next) { p->offset = 0; p->size = p->bo.size / 8 * 2; p->flags &= ~PGX_CL_FULL; }
     }
     if (pgx_i.root == cl) bind(cl);
 }
@@ -382,7 +399,7 @@ void pgx_i_close(pgx_cmdlist_t *cl)
     for (; cl; cl = cl->next) {
         pgx_cmdlist_t *n = cl->next;
         if (n && n->offset > 0) ((uint32_t *)cl->bo.base_virt)[cl->offset - 1] = (uint32_t)n->offset;
-        pgx_buffer_flush(&cl->bo);
+        flush(&cl->bo, 0, cl->offset);
         if (!n || n->offset <= 0) break;
     }
 }
