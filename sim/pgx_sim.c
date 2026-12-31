@@ -472,8 +472,15 @@ static void draw(uint32_t cmd)
 
 /* ------------------------------------------------------------------ registers and command processor */
 int pgx_sim_keep_matrix;                                /* for tests: 1 = leave out the side effect of MM02 */
+/* which bits have ever been written as 1 and as 0, and how often: ones, zeros, count for each register */
+static uint32_t seen[1024][3];
+const uint32_t *pgx_sim_seen(void) { return seen[0]; }
+
 static void write_reg(uint32_t r, uint32_t v)
 {
+    uint32_t *const record = seen[(r & 0xfffu) / 4];
+    record[0] |= v; record[1] |= ~v; record[2]++;
+
     static uint32_t last;
     uint32_t before = last;
     last = r;

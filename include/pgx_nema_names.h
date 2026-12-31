@@ -236,6 +236,7 @@
 #define NEMA_BLOP_MASK                           PGX_BLOP_MASK
 #define nema_blending_mode                       pgx_blending_mode
 #define nema_set_blend                           pgx_set_blend
+#define nema_set_blend_complete                  pgx_set_blend_complete
 #define nema_set_blend_fill                      pgx_set_blend_fill
 #define nema_set_blend_fill_compose              pgx_set_blend_fill_compose
 #define nema_set_blend_blit                      pgx_set_blend_blit
@@ -257,6 +258,7 @@
 #define nema_tri_cull_t                          pgx_tri_cull_t
 #define nema_set_clip                            pgx_set_clip
 #define nema_enable_gradient                     pgx_enable_gradient
+#define nema_enable_anchored_gradient            pgx_enable_anchored_gradient
 #define nema_enable_depth                        pgx_enable_depth
 #define nema_enable_aa                           pgx_enable_aa
 #define nema_enable_aa_flags                     pgx_enable_aa_flags
@@ -272,6 +274,7 @@
 #define nema_interpolate_tri_colors              pgx_interpolate_tri_colors
 #define nema_interpolate_tri_depth               pgx_interpolate_tri_depth
 #define nema_interpolate_tx_ty                   pgx_interpolate_tx_ty
+#define nema_interpolate_texture                 pgx_interpolate_texture
 #define nema_clear                               pgx_clear
 #define nema_clear_depth                         pgx_clear_depth
 #define nema_draw_line                           pgx_draw_line

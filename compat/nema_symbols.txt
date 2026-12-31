@@ -61,6 +61,7 @@ nema_texture_size pgx_texture_size
 nema_rgba pgx_rgba
 nema_premultiply_rgba pgx_premultiply_rgba
 nema_set_blend pgx_set_blend
+nema_set_blend_complete pgx_set_blend_complete
 nema_set_const_color pgx_set_const_color
 nema_set_recolor_color pgx_set_recolor_color
 nema_set_src_color_key pgx_set_src_color_key
@@ -69,6 +70,7 @@ nema_debug_overdraws pgx_debug_overdraws
 nema_set_const_reg pgx_set_const_reg
 nema_set_clip pgx_set_clip
 nema_enable_gradient pgx_enable_gradient
+nema_enable_anchored_gradient pgx_enable_anchored_gradient
 nema_enable_depth pgx_enable_depth
 nema_enable_aa pgx_enable_aa
 nema_enable_aa_flags pgx_enable_aa_flags
@@ -83,6 +85,7 @@ nema_interpolate_rect_colors pgx_interpolate_rect_colors
 nema_interpolate_tri_colors pgx_interpolate_tri_colors
 nema_interpolate_tri_depth pgx_interpolate_tri_depth
 nema_interpolate_tx_ty pgx_interpolate_tx_ty
+nema_interpolate_texture pgx_interpolate_texture
 nema_clear pgx_clear
 nema_clear_depth pgx_clear_depth
 nema_draw_line pgx_draw_line

@@ -58,7 +58,7 @@ class Program:
         self.call('set_blend', (blend, 0, -1, -1))
         self.call('set_raster_color', (0xff30c040,))
         if name.startswith('blit'):
-            self.call('bind_src_tex', (m.sym['test_mem'] + 0x14000, 64, 64, 4, -1, 0))
+            self.call('bind_src_tex', (m.sym['test_mem'] + 0x14000, 64, 64, 1, -1, 0))
             self.call('set_blend', (blend, 0, 1, -1))
         self.call('tri_cull', (cull,))
         self.call('enable_aa', [aa >> k & 1 for k in range(4)])

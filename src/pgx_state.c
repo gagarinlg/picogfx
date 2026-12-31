@@ -204,21 +204,43 @@ loaded:
     pgx_i_end(p);
 }
 
-static PGX_RARE void general_blend(uint32_t mode, pgx_tex_t dst_tex, pgx_tex_t fg, pgx_tex_t bg);
-void pgx_set_blend(uint32_t mode, pgx_tex_t dst_tex, pgx_tex_t fg, pgx_tex_t bg)
+static PGX_RARE void general_blend(uint32_t mode, pgx_tex_t dst_tex, pgx_tex_t fg, pgx_tex_t bg, bool complete);
+
+PGX_INLINE void set_blend(uint32_t mode, pgx_tex_t dst_tex, pgx_tex_t fg, pgx_tex_t bg, bool complete)
 {
-    if (mode & ~(0xf0fu | PGX_BLOP_DST_CKEY | PGX_BLOP_DST_CKEY_NEG) || pgx_i.overdraw || (bg != PGX_NOTEX && (mode >> 8 != PGX_BF_ZERO || of_target(mode & 15u)))) general_blend(mode, dst_tex, fg, bg);
+    const bool operations = mode & ~(0xf0fu | PGX_BLOP_DST_CKEY | PGX_BLOP_DST_CKEY_NEG);
+    const bool background = bg != PGX_NOTEX && (mode >> 8 != PGX_BF_ZERO || of_target(mode & 15u));
+
+    if (operations || pgx_i.overdraw || background) general_blend(mode, dst_tex, fg, bg, complete);
     else plain_blend(mode, LO_OUT | (uint32_t)(dst_tex > 0 ? dst_tex : 0) << 7, fg);
 }
 
-static void general_blend(uint32_t mode, pgx_tex_t dst_tex, pgx_tex_t fg, pgx_tex_t bg)
+void pgx_set_blend(uint32_t mode, pgx_tex_t dst_tex, pgx_tex_t fg, pgx_tex_t bg)          { set_blend(mode, dst_tex, fg, bg, false); }
+void pgx_set_blend_complete(uint32_t mode, pgx_tex_t dst_tex, pgx_tex_t fg, pgx_tex_t bg) { set_blend(mode, dst_tex, fg, bg, true); }
+
+/* What the original library leaves out of some combinations. */
+static uint32_t like_original(uint32_t mode, bool in_program)
+{
+    if (in_program) mode &= ~PGX_BLOP_RECOLOR;
+    if (mode & (PGX_BLOP_RECOLOR | PGX_BLOP_MODULATE_RGB)) mode &= ~PGX_BLOP_SRC_PREMULT;
+    if (mode & PGX_BLOP_FORCE_A && !(mode & PGX_BLOP_SRC_PREMULT)) mode &= ~(PGX_BLOP_STENCIL_XY | PGX_BLOP_STENCIL_TXTY);
+
+    return mode;
+}
+
+/* complete: apply all operations of the mode, else only what the original library applies */
+static void general_blend(uint32_t mode, pgx_tex_t dst_tex, pgx_tex_t fg, pgx_tex_t bg, bool complete)
 {
     builder b;
     b.n = 0;
     uint32_t src = mode & 15u, dst = mode >> 8 & 15u, code = CODE(0), rop, out = LO_OUT | (uint32_t)(dst_tex > 0 ? dst_tex : 0) << 7;
-    bool in_program = (bg != PGX_NOTEX && (dst != PGX_BF_ZERO || of_target(src))) || (mode & PGX_BLOP_NO_USE_ROPBL && dst != PGX_BF_ZERO);
+    const bool copy = src == PGX_BF_ONE && dst == PGX_BF_ZERO;
+    bool in_program = !copy && (mode & PGX_BLOP_NO_USE_ROPBL || (bg != PGX_NOTEX && (dst != PGX_BF_ZERO || of_target(src))));
     bool preload = false, zero = false;
     pgx_i.fg = fg;
+    /* A fill with a stencil: the original does not read the background and takes what is in r1, the texture coordinates. */
+    const bool unread = !complete && fg == PGX_NOTEX && mode & (PGX_BLOP_STENCIL_XY | PGX_BLOP_STENCIL_TXTY);
+    if (!complete) mode = like_original(mode, bg != PGX_NOTEX || mode & PGX_BLOP_NO_USE_ROPBL);
 
     if (pgx_i.overdraw) {
         static const pgx_word shade = { LO_OUT, HI_END | 1u << 28 | 18u | 1u << 18 | 1u << 19 };         /* out = 0.125 */
@@ -230,29 +252,20 @@ static void general_blend(uint32_t mode, pgx_tex_t dst_tex, pgx_tex_t fg, pgx_te
     int index = mode & PGX_BLOP_LUT ? 2 : 0;
     /* The stencil and a source that nothing uses before both have been read: measured, reading the source last is faster. */
     const bool late = fg != PGX_NOTEX && !index && (mode & PGX_BLOP_STENCIL_TXTY) && !(mode & (PGX_BLOP_SRC_CKEY | PGX_BLOP_FORCE_A));
-    /* With the vector unit a word that reads should calculate as well, without it that costs time. */
-    const bool split = late && !pgx_i_dev.vg && (mode & (PGX_BLOP_MODULATE_A | PGX_BLOP_SRC_PREMULT | PGX_BLOP_RECOLOR | PGX_BLOP_MODULATE_RGB)) == (PGX_BLOP_MODULATE_A | PGX_BLOP_SRC_PREMULT);
     if (fg != PGX_NOTEX && !late) { code |= CODE_PRELOAD(fg, 0, index); preload = true; }
     if (mode & PGX_BLOP_SRC_CKEY && !index) low(&b, LO_IDLE);                                           /* gets the comparison */
-    int reading = -1;                   /* word that reads the stencil and can compute something else meanwhile */
     if (mode & (PGX_BLOP_STENCIL_XY | PGX_BLOP_STENCIL_TXTY)) {
         bool pixel = (mode & PGX_BLOP_STENCIL_XY) != 0;
         if (!preload) {
             code |= CODE_PRELOAD(3, pixel, 3);
             preload = true;
-            if (late) {
-                if (mode & PGX_BLOP_MODULATE_A && !split) b.w[b.n].hi = HI(0, 0, 0, 0, 0, 0, A_MUL, 3, 3, 5, 0);           /* the stencil times C1 */
-                low(&b, LO_READ_R(fg, 1, 0));
-            }
-        }
-        else {
-            if (!index) reading = b.n;
-            low(&b, pixel ? LO_READ_XY(3, 3) : LO_READ_R(3, 1, 3));
-        }
+            if (late) low(&b, LO_READ_R(fg, 1, 0));
+        } else low(&b, pixel ? LO_READ_XY(3, 3) : LO_READ_R(3, 1, 3));
     }
     if (index && fg != PGX_NOTEX) low(&b, LO_READ_R(2, index, 0));
     int spare = -1;                     /* word that reads the background and can compute something else meanwhile */
-    if (in_program) {
+    const int back = unread ? 1 : 2;
+    if (in_program && !unread) {
         int t = bg != PGX_NOTEX ? bg : dst_tex > 0 ? dst_tex : 0;
         if (!preload) code |= CODE_PRELOAD(t, 1, 2);
         else { spare = b.n; low(&b, LO_READ_XY(t, 2)); }
@@ -264,44 +277,43 @@ static void general_blend(uint32_t mode, pgx_tex_t dst_tex, pgx_tex_t fg, pgx_te
         uint32_t *lo = &b.w[!index ? 0 : spare < 0 ? b.n - 1 : spare].lo;
         *lo = (*lo & ~0x000e0000u) | 6u << 17 | 1u << 20;                                               /* keep if C2 != r0 */
     }
-    /* what to compute */
-    uint32_t hi[6];
+    /* What to compute. The order of the steps and of the factors is that of the original library; another one changes the last bit. */
+    const bool stencil = mode & (PGX_BLOP_STENCIL_XY | PGX_BLOP_STENCIL_TXTY), force = mode & PGX_BLOP_FORCE_A;
+    const bool alpha_op = (force && !complete) || (mode & PGX_BLOP_MODULATE_A && !force);
+    const bool early = !complete && alpha_op && mode & PGX_BLOP_SRC_PREMULT;                            /* before the constant colour */
+    uint32_t hi[7], c = 0, a = 0;
     int n = 0;
-    int colour_op = 0, alpha_op = 0;
-    uint32_t c = 0, a = 0;
-    if (mode & PGX_BLOP_RECOLOR)           { c = HI(C_MAD, 0, 3, 5, 7, 0, 0, 0, 0, 0, 0); colour_op = 1; }
-    else if (mode & PGX_BLOP_MODULATE_RGB) { c = HI(C_MAD, 0, 1, 4, ZERO, 0, 0, 0, 0, 0, 0); colour_op = 1; zero = true; }
-    if (mode & PGX_BLOP_FORCE_A)           { a = HI(0, 0, 0, 0, 0, 0, A_COPY, 0, 12, 0, 0); alpha_op = 1; }
-    else if (mode & PGX_BLOP_MODULATE_A && !late) { a = HI(0, 0, 0, 0, 0, 0, A_MUL, 0, 0, 5, 0); alpha_op = 1; }
-    if (colour_op || alpha_op) hi[n++] = c | a;
-    if (split) {
-        hi[n++] = HI(C_MAD, 0, 0, 1, ZERO, 0, A_MUL, 3, 3, 5, 0);                                       /* r0.rgb *= r0.a, r3.a *= C1.a */
-        hi[n++] = HI(C_MAD, 0, 3, 1, ZERO, 0, A_MUL, 0, 3, 0, 0);                                       /* r0 *= r3.a */
-        zero = true;
-    } else if (mode & (PGX_BLOP_STENCIL_XY | PGX_BLOP_STENCIL_TXTY)) {
-        a = HI(0, 0, 0, 0, 0, 0, A_MUL, 0, 3, 0, 0);
-        if (n && !alpha_op) hi[n - 1] |= a;
-        else if (n && reading >= 0) {
-            b.w[reading].hi = hi[0];
-            hi[0] = a;
-        } else hi[n++] = a;
-    }
-    if (mode & PGX_BLOP_SRC_PREMULT && !split) {
-        /* r, g, b times the final alpha; the alpha stays */
-        hi[n++] = HI(C_MAD, 0, 0, 1, ZERO, 0, A_COPY, 0, 0, 0, 0);
+
+    if (mode & PGX_BLOP_RECOLOR) c = HI(C_MAD, 0, 3, 5, 7, 0, 0, 0, 0, 0, 0);
+    else if (mode & PGX_BLOP_MODULATE_RGB) c = HI(C_MAD, 0, 1, 4, ZERO, 0, 0, 0, 0, 0, 0);
+    else if (early) c = HI(C_MAD, 0, 0, 1, ZERO, 0, 0, 0, 0, 0, 0);
+
+    if (alpha_op) a = force ? HI(0, 0, 0, 0, 0, 0, A_COPY, 0, 12, 0, 0) : HI(0, 0, 0, 0, 0, 0, A_MUL, 0, 12, 0, 0);
+    else if (force) hi[n++] = HI(0, 0, 0, 0, 0, 0, A_COPY, 0, 12, 0, 0);
+
+    if (stencil) {
+        const uint32_t by_stencil = HI(0, 0, 0, 0, 0, 0, A_MAD, 0, 3, ZERO, 0);
+        if (alpha_op) hi[n++] = by_stencil;
+        else a = by_stencil;
         zero = true;
     }
+    if (c | a) hi[n++] = c | a;
+    if (mode & (PGX_BLOP_MODULATE_RGB | PGX_BLOP_SRC_PREMULT)) zero = true;
+    if (mode & PGX_BLOP_SRC_PREMULT && !early) hi[n++] = HI(C_MAD, 0, 0, 1, ZERO, 0, A_COPY, 0, 0, 0, 0);     /* the alpha stays */
+
     bool independent = n > 0 || (src != PGX_BF_ONE && !of_target(src));          /* hi[0] does not use the background */
     if (in_program) {
         int fc, fa, s = 0;
         if (src != PGX_BF_ONE) {
-            pgx_i_factor(src, 0, 2, &fc, &fa);
-            hi[n++] = mad(0, fc, ZERO, 3, 0, fa, ZERO, 3);                                              /* r3 = source * factor */
+            pgx_i_factor(src, 0, back, &fc, &fa);
+            hi[n++] = HI(C_MAD, 0, fc & 15, fc >> 4, ZERO, 3, A_MUL, 0, fa, 0, 3);                      /* r3 = source * factor */
             zero = true;
             s = 3;
         }
-        pgx_i_factor(dst, 0, 2, &fc, &fa);
-        hi[n++] = mad(2, fc, s, 0, 2, fa, s, 0);
+        if (dst != PGX_BF_ZERO) {
+            pgx_i_factor(dst, 0, back, &fc, &fa);
+            hi[n++] = mad(back, fc, s, 0, back, fa, s, 0);
+        }
         rop = 1;
     } else rop = src | dst << 8;
     if (!n) hi[n++] = HI_R0;

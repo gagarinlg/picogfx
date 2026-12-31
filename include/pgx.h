@@ -326,6 +326,13 @@ uint32_t pgx_premultiply_rgba(uint32_t rgba);
 static inline uint32_t pgx_blending_mode(uint32_t src_bf, uint32_t dst_bf, uint32_t blops) { return src_bf | dst_bf << 8 | (blops & PGX_BLOP_MASK); }
 /* fg_tex = PGX_NOTEX: fill with a colour. bg_tex: background instead of the target's own content. */
 void pgx_set_blend(uint32_t blending_mode, pgx_tex_t dst_tex, pgx_tex_t fg_tex, pgx_tex_t bg_tex);
+/* pgx_set_blend() treats some combinations of operations like the original library:
+   - SRC_PREMULT has no effect together with RECOLOR or MODULATE_RGB. With MODULATE_A or FORCE_A it multiplies by the alpha before these.
+   - With NO_USE_ROPBL or a background texture RECOLOR has no effect. A fill with a stencil then
+     mixes with the texture coordinates instead of the background.
+   - The stencils have no effect together with FORCE_A.
+   pgx_set_blend_complete() applies all operations, SRC_PREMULT with the final alpha. */
+void pgx_set_blend_complete(uint32_t blending_mode, pgx_tex_t dst_tex, pgx_tex_t fg_tex, pgx_tex_t bg_tex);
 static inline void pgx_set_blend_fill(uint32_t blending_mode)         { pgx_set_blend(blending_mode, PGX_TEX0, PGX_NOTEX, PGX_NOTEX); }
 static inline void pgx_set_blend_fill_compose(uint32_t blending_mode) { pgx_set_blend(blending_mode, PGX_TEX0, PGX_NOTEX, PGX_TEX2); }
 static inline void pgx_set_blend_blit(uint32_t blending_mode)         { pgx_set_blend(blending_mode, PGX_TEX0, PGX_TEX1, PGX_NOTEX); }

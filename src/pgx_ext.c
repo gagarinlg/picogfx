@@ -286,7 +286,7 @@ void pgx_shadow_draw(const pgx_shadow_t *s, int x, int y, int w, int h, uint32_t
     pgx_bind_src_tex(s->bo.base_phys, (uint32_t)n, (uint32_t)n, PGX_A8, n, PGX_FILTER_BL);
     pgx_set_tex_color(rgba);
     pgx_set_const_color(rgba);
-    pgx_set_blend_blit(PGX_BL_SRC_OVER | PGX_BLOP_MODULATE_A | PGX_BLOP_SRC_PREMULT);
+    pgx_set_blend_complete(PGX_BL_SRC_OVER | PGX_BLOP_MODULATE_A | PGX_BLOP_SRC_PREMULT, PGX_TEX0, PGX_TEX1, PGX_NOTEX);
     pgx_blit_nine_patch(x - m, y - m, w + 2 * m, h + 2 * m, b, b, b, b);
     state_back(state);
 }
