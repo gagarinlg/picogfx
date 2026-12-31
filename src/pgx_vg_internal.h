@@ -57,7 +57,7 @@ typedef struct {
     bool            exact_thin;
     bool            has_global;
     bool            perspective;        /* use the last row of the matrices */
-    float           last_row[3];        /* of the last one from pgx_v_total(), for paints that are locked to the path */
+    float           last[9];        /* of the last one from pgx_v_total(), for paints that are locked to the path */
     float           global[9];
     uint8_t         rule, quality, cap0, cap1, join;
     float           width, miter;

@@ -173,18 +173,18 @@ void pgx_blit_contrast_linear(int x, int y, int w, int h, int low, int high)
     const int whole = (int)factor;
     constants(0, range ? grey(low & 255) : 0, grey((int)((factor - (float)whole) * 255 + 0.5f)), 0);
 
-    enum part_e { SUBTRACT, TWICE, TWICE_AGAIN, ADD, SHOW, SHOW_SUM };
+    enum part_e { PART_SUBTRACT, PART_TWICE, PART_TWICE_AGAIN, PART_ADD, PART_OUT, PART_OUT_SUM };
     pgx_word code[16];
     int n = 0, bit = 128;
     while (bit > 1 && bit > whole) bit >>= 1;
 
-    code[n++] = code_contrast[SUBTRACT];
+    code[n++] = code_contrast[PART_SUBTRACT];
     for (int first = 1; bit > 1; first = 0) {
-        code[n++] = code_contrast[first ? TWICE : TWICE_AGAIN];
+        code[n++] = code_contrast[first ? PART_TWICE : PART_TWICE_AGAIN];
         bit >>= 1;
-        if (whole & bit) code[n++] = code_contrast[ADD];
+        if (whole & bit) code[n++] = code_contrast[PART_ADD];
     }
-    code[n] = code_contrast[n == 1 ? SHOW : SHOW_SUM];
+    code[n] = code_contrast[n == 1 ? PART_OUT : PART_OUT_SUM];
     use(code, n + 1, START_contrast);
     place(x, y, w, h, 0, 0);
 }

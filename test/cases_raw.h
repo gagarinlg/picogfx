@@ -47,7 +47,7 @@ void nema_blit_3L8_to_RGB(int w, int h);
 void nema_blit_RGB_to_3L8(int w, int h);
 #endif
 
-#define SPARE (FB + 0x1d000)            /* the rest of the test memory */
+#define SPARE SRC8                      /* 0x6000 bytes for intermediate images, where SRC8 and SRC5 are not needed */
 
 /* ------------------------------------------------------------------ registers */
 static const float r_corners[] = { 10, 10, 60, 14, 14, 50, 64, 60, 20, 110, 70, 100, 110, 120, 120, 30 };
@@ -247,10 +247,10 @@ static void f_warp(void)
 {
     uint32_t *map = (uint32_t *)(test_mem + (SPARE - FB));
 
-    for (int y = 0; y < 100; y++)
-        for (int x = 0; x < 100; x++) map[y * 100 + x] = (uint32_t)(x * 10 + (y * y >> 5)) | (uint32_t)(y * 10 + (x * (100 - x) >> 5)) << 16;
+    for (int y = 0; y < 64; y++)
+        for (int x = 0; x < 64; x++) map[y * 64 + x] = (uint32_t)(x * 8 + (y * y >> 5)) | (uint32_t)(y * 8 + (x * (64 - x) >> 5)) << 16;
     f_source(NEMA_FILTER_BL);
-    nema_blit_warp(SPARE, 100, 100, NEMA_RGBA8888, -1, 10, 10);
+    nema_blit_warp(SPARE, 64, 64, NEMA_RGBA8888, -1, 30, 30);
     DONE_FILTER;
 }
 

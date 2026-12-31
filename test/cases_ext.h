@@ -7,8 +7,7 @@
 #include "../src/pgx_shader_blur.h"
 static void e_blur(void)
 {
-    static pgx_buffer_t memory;
-    if (!memory.base_phys) memory = pgx_buffer_create(2 * 64 * 64 * 4);
+    const pgx_buffer_t memory = scratch();
 
     pgx_image_t src = { SRCB, 64, 64, -1, PGX_RGBA8888 };
     pgx_image_t w = { memory.base_phys, 64, 64, -1, PGX_RGBA8888 }, o = { memory.base_phys + 64 * 64 * 4, 64, 64, -1, PGX_RGBA8888 };

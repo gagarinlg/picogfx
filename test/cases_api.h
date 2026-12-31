@@ -263,12 +263,8 @@ static void a_vg_accurate_gradient(void)
 
 static void a_vg_stencils(void)
 {
-    static nema_buffer_t memory;
-
     quad();
-    if (!memory.base_virt)
-        memory = nema_buffer_create(2 * FBW * FBH);
-    nema_vg_bind_stencil_prealloc(FBW, FBH, memory);
+    nema_vg_bind_stencil_prealloc(FBW, FBH, scratch());
     draw();
     nema_vg_bind_stencil(FBW, FBH);
     v_star_eo();

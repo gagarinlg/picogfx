@@ -51,7 +51,7 @@ void pgx_v_total(const float *m, float *r)
     if (!m) m = identity;
     if (pgx_v.has_global) pgx_v_mul(pgx_v.global, m, r);
     else pgx_i_copy9(r, m);
-    for (int i = 0; i < 3; i++) pgx_v.last_row[i] = r[6 + i];
+    pgx_i_copy9(pgx_v.last, r);
 
     if (!pgx_v.perspective) {                                   /* the original library leaves it out */
         r[6] = r[7] = 0;
@@ -1069,12 +1069,14 @@ static uint32_t scale_rgb(uint32_t c)
     return r;
 }
 
+static PGX_THREAD_LOCAL const float *ring_paint;                /* matrix of the paint of a ring, if not that of the shape */
+
 /* where the paint is. The original library uses the last row of the matrices here, though not for the shape. */
 static void paint_matrix(const pgx_v_paint *q, const float *m, float *r)
 {
     if (q->locked) {
-        pgx_i_copy9(r, m);
-        for (int i = 6; i < 9; i++) r[i] = pgx_v.last_row[i - 6];
+        pgx_i_copy9(r, ring_paint ? ring_paint : m);
+        for (int i = 6; i < 9; i++) r[i] = pgx_v.last[i];
     } else pgx_i_copy9(r, pgx_v.has_global ? pgx_v.global : identity);
 }
 
@@ -3074,9 +3076,9 @@ static bool ring_closed(float r, float width, float span)
     return span >= 360 || (span > 180 && 2 * r * pgx_sin(0.5f * (360 - span)) <= pgx_i_maxf(width, 1));
 }
 
-static uint32_t ring(float cx, float cy, float r, float a0, float a1, const pgx_v_paint *q, int cap0, int cap1)
+static uint32_t ring_on(const float *t, float cx, float cy, float r, float a0, float a1, const pgx_v_paint *q, int cap0, int cap1)
 {
-    float t[9], alpha;
+    float alpha;
     if (!q) return pgx_v_error(PGX_VG_ERR_BAD_HANDLE);
     if (!(r > 0)) return pgx_v_error(PGX_VG_ERR_INVALID_ARGUMENTS);
 
@@ -3086,7 +3088,6 @@ static uint32_t ring(float cx, float cy, float r, float a0, float a1, const pgx_
     a1 = pgx_i_minf(a1, a0 + 360);
     const float span = a1 - a0;
     const bool simple = !(pgx_v.quality & PGX_VG_QUALITY_MAXIMUM) && cap0 != PGX_VG_CAP_SQUARE && cap1 != PGX_VG_CAP_SQUARE;
-    pgx_v_total(0, t);
 
     shape.closed = ring_closed(r, width, span);
 
@@ -3119,6 +3120,28 @@ static uint32_t ring(float cx, float cy, float r, float a0, float a1, const pgx_
     return e;
 }
 
+static uint32_t ring(float cx, float cy, float r, float a0, float a1, const pgx_v_paint *q, int cap0, int cap1)
+{
+    /* A ring has no matrix of its own, and the original library then leaves out the global one. A locked paint gets the matrix of the
+       shape that was drawn before the ring. */
+    const bool global = pgx_v.has_global;
+    pgx_v.has_global = false;
+    ring_paint = pgx_v.last;
+    const uint32_t e = ring_on(identity, cx, cy, r, a0, a1, q, cap0, cap1);
+    ring_paint = 0;
+    pgx_v.has_global = global;
+
+    return e;
+}
+
+uint32_t pgx_vg_draw_ring_transformed(float cx, float cy, float r, float a0, float a1, pgx_matrix3x3_t m, PGX_VG_PAINT_HANDLE q)
+{
+    float t[9];
+    pgx_v_total(m ? &m[0][0] : 0, t);
+
+    return ring_on(t, cx, cy, r, a0, a1, q, pgx_v.cap0, pgx_v.cap1);
+}
+
 uint32_t pgx_vg_draw_ring(float cx, float cy, float r, float a0, float a1, PGX_VG_PAINT_HANDLE q) { return ring(cx, cy, r, a0, a1, q, pgx_v.cap0, pgx_v.cap1); }
 uint32_t pgx_vg_draw_ring_generic(float cx, float cy, float r, float a0, float a1, PGX_VG_PAINT_HANDLE q, uint8_t caps)
 {
@@ -3135,6 +3158,7 @@ static void defaults(void)
     pgx_v.blend = PGX_BL_SRC_OVER | PGX_BLOP_SRC_PREMULT;
     pgx_v.grad_size = PGX_VG_GRAD_QUALITY_FASTER;
     pgx_v.grad_accurate = false;
+    pgx_i_copy9(pgx_v.last, identity);
     pgx_v.font_scale = 1;
 }
 

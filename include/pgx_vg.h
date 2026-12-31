@@ -222,6 +222,8 @@ uint32_t pgx_vg_draw_ellipse(float cx, float cy, float rx, float ry, pgx_matrix3
 uint32_t pgx_vg_draw_circle(float cx, float cy, float r, pgx_matrix3x3_t m, PGX_VG_PAINT_HANDLE paint);
 /* Arc from angle_start to the larger angle_end, as wide as the stroke width, with its caps */
 uint32_t pgx_vg_draw_ring(float cx, float cy, float ring_radius, float angle_start, float angle_end, PGX_VG_PAINT_HANDLE paint);
+/* The ring above ignores the global matrix, like in the original library. This one follows it, and a matrix of its own (or 0) */
+uint32_t pgx_vg_draw_ring_transformed(float cx, float cy, float ring_radius, float angle_start, float angle_end, pgx_matrix3x3_t m, PGX_VG_PAINT_HANDLE paint);
 uint32_t pgx_vg_draw_ring_generic(float cx, float cy, float ring_radius, float angle_start, float angle_end, PGX_VG_PAINT_HANDLE paint, uint8_t has_caps) PGX_OLD("use pgx_vg_draw_ring");
 
 /* =============================================================== below the usual interface

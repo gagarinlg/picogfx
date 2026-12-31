@@ -213,6 +213,17 @@ static void b_compose_src(void) { compose(NEMA_BL_SRC); }
 static void b_fill_compose(void) { nema_bind_src2_tex(SRCB, 64, 64, NEMA_RGBA8888, -1, NEMA_TEX_REPEAT); nema_set_blend_fill_compose(NEMA_BL_SIMPLE); nema_fill_rect(10, 10, 100, 100, HALF); }
 static void b_fill_stencil(void) { nema_bind_tex(NEMA_TEX3, SRC8, 64, 64, NEMA_A8, -1, 0); nema_set_blend_fill(NEMA_BL_SIMPLE | NEMA_BLOP_STENCIL_XY); nema_fill_rect(0, 0, 64, 64, RED); }
 
+/* one buffer for several tests, as some boards have little memory */
+static nema_buffer_t scratch(void)
+{
+    static nema_buffer_t memory;
+
+    if (!memory.base_virt)
+        memory = nema_buffer_create(2 * FBW * FBH);
+
+    return memory;
+}
+
 /* ------------------------------------------------------------------ transitions */
 static void trans(nema_transition_t t, float s)
 {
