@@ -9,6 +9,40 @@ PGX_THREAD_LOCAL pgx_i_context pgx_i = START;
 pgx_i_device pgx_i_dev;
 static uint32_t error_bits;
 
+/* ------------------------------------------------------------------ copying words */
+#if defined(__GNUC__) && !defined(__clang__)    /* otherwise the compiler makes calls of memcpy() and memset() out of the loops */
+#define WORDWISE __attribute__((optimize("no-tree-loop-distribute-patterns")))
+#else
+#define WORDWISE
+#endif
+#ifdef __GNUC__
+typedef uint32_t __attribute__((may_alias)) word;
+#else
+typedef uint32_t word;
+#endif
+
+WORDWISE void pgx_i_copy(void *to, const void *from, size_t bytes)
+{
+    word *d = to;
+    const word *s = from;
+    size_t n = bytes / 4;
+
+    for (; n >= 4; n -= 4, d += 4, s += 4) {
+        const word a = s[0], b = s[1], c = s[2], e = s[3];
+        d[0] = a; d[1] = b; d[2] = c; d[3] = e;
+    }
+    while (n--) *d++ = *s++;
+}
+
+WORDWISE void pgx_i_clear(void *to, size_t bytes)
+{
+    word *d = to;
+    size_t n = bytes / 4;
+
+    for (; n >= 4; n -= 4, d += 4) { d[0] = 0; d[1] = 0; d[2] = 0; d[3] = 0; }
+    while (n--) *d++ = 0;
+}
+
 void pgx_i_error(uint32_t e) { error_bits |= e; }
 uint32_t pgx_get_error(void) { uint32_t e = error_bits; error_bits = 0; return e; }
 void *pgx_i_alloc(size_t n)
@@ -178,7 +212,7 @@ static int32_t submit(uint32_t address, int words, int irq)
 pgx_cmdlist_t pgx_cl_create_prealloc(pgx_buffer_t *bo)
 {
     pgx_cmdlist_t cl;
-    memset(&cl, 0, sizeof cl);
+    pgx_i_clear(&cl, sizeof cl);
     cl.submission_id = cl.internal_executed_id = -1;
     if (!bo || !bo->base_virt || bo->size < 32) { pgx_i_error(PGX_ERR_INVALID_BO); return cl; }
     if (bo->base_phys & PGX_CL_ALIGNMENT_MASK) { pgx_i_error(PGX_ERR_INVALID_CL_ALIGMENT); return cl; }
@@ -257,7 +291,7 @@ static bool circular_next(pgx_cmdlist_t *cl)
 /* ------------------------------------------------------------------ writing */
 void pgx_i_forget(void)
 {
-    memset(pgx_i.known, 0, sizeof pgx_i.known);
+    pgx_i_clear(pgx_i.known, sizeof pgx_i.known);
     pgx_i.imem_known = 0;
     pgx_i.imem_next = 0;
     pgx_i.epoch++;
@@ -393,7 +427,7 @@ int pgx_cl_add_multiple_cmds(int cmd_no, uint32_t *cmd)
     if (cmd_no <= 0) return 0;
     uint32_t *p = pgx_i_room(2 * cmd_no);
     if (!p) return -1;
-    memcpy(p, cmd, 8u * (size_t)cmd_no);
+    pgx_i_copy(p, cmd, 8u * (size_t)cmd_no);
     for (int i = 0; i < cmd_no; i++) observe(cmd[2 * i], cmd[2 * i + 1]);
     pgx_i.cl->offset += 2 * cmd_no;
     return 0;

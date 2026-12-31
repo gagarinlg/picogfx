@@ -10,7 +10,7 @@
 pgx_capabilities_t pgx_get_capabilities(void)
 {
     pgx_capabilities_t c;
-    memset(&c, 0, sizeof c);
+    pgx_i_clear(&c, sizeof c);
     if (!pgx_i_dev.ready) { pgx_i_error(PGX_ERR_NO_INIT); return c; }
     c.config = pgx_i_dev.config;
     c.configh = pgx_i_dev.configh;
@@ -154,8 +154,8 @@ int pgx_clip_push(int32_t x, int32_t y, uint32_t w, uint32_t h)
 {
     if (pgx_i.clip_n >= PGX_CLIP_DEPTH) return -1;
     int c[4];
-    memcpy(c, pgx_i.clip, sizeof c);
-    memcpy(pgx_i.clips[pgx_i.clip_n++], c, sizeof c);
+    pgx_i_copy(c, pgx_i.clip, sizeof c);
+    pgx_i_copy(pgx_i.clips[pgx_i.clip_n++], c, sizeof c);
     int64_t x1 = (int64_t)x + w, y1 = (int64_t)y + h;
     if (x > c[0]) c[0] = x;
     if (y > c[1]) c[1] = y;
@@ -180,7 +180,7 @@ static void gradient_rect(int x, int y, int w, int h, const uint32_t colour[3])
     float old[3][4];
     int enabled = pgx_i.gradient;
     pgx_color_var_t c[3];
-    memcpy(old, pgx_i.grad, sizeof old);
+    pgx_i_copy(old, pgx_i.grad, sizeof old);
     for (int i = 0; i < 3; i++) {
         c[i].r = (float)(colour[i] & 255u); c[i].g = (float)(colour[i] >> 8 & 255u);
         c[i].b = (float)(colour[i] >> 16 & 255u); c[i].a = (float)(colour[i] >> 24);
@@ -230,18 +230,18 @@ void pgx_blit_mesh(const pgx_vertex_t *v, const uint16_t *index, int triangles)
 #define STATE_AT offsetof(pgx_i_context, lost)
 #define STATE_SIZE (offsetof(pgx_i_context, epoch) - STATE_AT)
 
-static void state_save(uint8_t *s) { memcpy(s, (uint8_t *)&pgx_i + STATE_AT, STATE_SIZE); }
-static void state_back(const uint8_t *s)
+static void state_save(uint32_t *s) { pgx_i_copy(s, (uint8_t *)&pgx_i + STATE_AT, STATE_SIZE); }
+static void state_back(const uint32_t *s)
 {
     uint32_t grad = pgx_i.lost & PGX_LOST_GRAD;
-    memcpy((uint8_t *)&pgx_i + STATE_AT, s, STATE_SIZE);
+    pgx_i_copy((uint8_t *)&pgx_i + STATE_AT, s, STATE_SIZE);
     pgx_i.lost |= grad | LOST | PGX_LOST_COLOR;
 }
 
 int pgx_shadow_create(pgx_shadow_t *s, int radius, int level)
 {
     if (!s) return -1;
-    memset(s, 0, sizeof *s);
+    pgx_i_clear(s, sizeof *s);
     if (radius < 0 || radius > 256 || level < 1 || level > 5) return -1;
     if (!pgx_i.cl) { pgx_i_error(PGX_ERR_NO_BOUND_CL); return -1; }
     int m = (1 << level) - 1, b = 2 * m + radius + 1, n = (2 * b + 2 + 3) & ~3;
@@ -253,7 +253,7 @@ int pgx_shadow_create(pgx_shadow_t *s, int radius, int level)
     s->margin = (int16_t)m;
     pgx_image_t mask = { s->bo.base_phys, (uint16_t)n, (uint16_t)n, n, PGX_L8 }, tmp = mask;
     tmp.base += (uintptr_t)(n * n);
-    uint8_t state[STATE_SIZE];
+    uint32_t state[STATE_SIZE / 4];
     state_save(state);
     pgx_i.gradient = 0;
     pgx_i.overdraw = 0;
@@ -272,7 +272,7 @@ int pgx_shadow_create(pgx_shadow_t *s, int radius, int level)
 void pgx_shadow_draw(const pgx_shadow_t *s, int x, int y, int w, int h, uint32_t rgba)
 {
     if (!s || !s->size || w <= 0 || h <= 0) return;
-    uint8_t state[STATE_SIZE];
+    uint32_t state[STATE_SIZE / 4];
     state_save(state);
     int n = s->size, m = s->margin, b = s->border;
     pgx_i.gradient = 0;
@@ -288,7 +288,7 @@ void pgx_shadow_destroy(pgx_shadow_t *s)
 {
     if (!s) return;
     if (s->bo.base_virt) pgx_buffer_destroy(&s->bo);
-    memset(s, 0, sizeof *s);
+    pgx_i_clear(s, sizeof *s);
 }
 
 /* ------------------------------------------------------------------ own programs */
@@ -375,8 +375,8 @@ pgx_check_t pgx_cl_check(pgx_cmdlist_t *cl, pgx_cl_stats_t *stats, int *position
 {
     pgx_cl_stats_t s;
     loaded m;
-    memset(&s, 0, sizeof s);
-    memset(&m, 0, sizeof m);
+    pgx_i_clear(&s, sizeof s);
+    pgx_i_clear(&m, sizeof m);
     m.at = m.start = 32;
     pgx_check_t e = PGX_CHECK_LENGTH;
     if (cl && cl->bo.base_virt) {

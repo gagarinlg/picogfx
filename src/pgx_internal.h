@@ -231,16 +231,20 @@ PGX_INLINE uint32_t *pgx_i_rect_words(uint32_t *p, int x0, int y0, int x1, int y
     return p + 6;
 }
 
-/* memcpy() of small libraries copies byte by byte, so matrices are copied by hand; d and s may be the same */
+/* memcpy() and memset() of small libraries work byte by byte. These two take whole words; the pointers must be aligned to them. */
+void pgx_i_copy(void *to, const void *from, size_t bytes);
+void pgx_i_clear(void *to, size_t bytes);
+
+/* a matrix; d and s may be the same */
 PGX_INLINE void pgx_i_copy9(float *d, const float *s)
 {
     float a = s[0], b = s[1], c = s[2]; d[0] = a; d[1] = b; d[2] = c;
     a = s[3]; b = s[4]; c = s[5]; d[3] = a; d[4] = b; d[5] = c;
     a = s[6]; b = s[7]; c = s[8]; d[6] = a; d[7] = b; d[8] = c;
 }
-static inline int pgx_i_floor(float f) { int i = (int)f; return i - ((float)i > f); }
-static inline int pgx_i_ceil(float f) { int i = (int)f; return i + ((float)i < f); }
-static inline int pgx_i_round(float f) { return pgx_i_floor(f + 0.5f); }
+PGX_INLINE int pgx_i_floor(float f) { int i = (int)f; return i - ((float)i > f); }
+PGX_INLINE int pgx_i_ceil(float f) { int i = (int)f; return i + ((float)i < f); }
+PGX_INLINE int pgx_i_round(float f) { return pgx_i_floor(f + 0.5f); }
 /* pgx_f2fx() for coordinates; negative ones may be one step (1/65536) larger */
 static inline uint32_t pgx_i_fx(float f)
 {

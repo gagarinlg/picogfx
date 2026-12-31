@@ -41,7 +41,6 @@ typedef struct {
     pgx_v_shape     s;
     float           m[9];
     float           box[4];
-    bool            identity;
 } pgx_v_path;
 
 typedef struct {

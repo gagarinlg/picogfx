@@ -17,8 +17,25 @@ volatile uint32_t mbox[8];              /* request (number + 1), done, error, wa
 pgx_cmdlist_t CL;
 uint32_t bench[200][4];                 /* CPU cycles, cycles from submitting to the end, words of the list, cycles of submitting */
 #define CYC (*(volatile uint32_t *)0xe0001004)
+static void run(void);
 static void fault(void) { mbox[2] = 0xdead; for (;;) __asm volatile("bkpt 1"); }
-void start(void)
+
+/* The processor starts here, still without instruction cache. */
+__attribute__((section(".boot"), noinline)) void start(void)
+{
+#if defined(PGX_PORT_STM32U5G9)
+    *(volatile uint32_t *)0x40030400 = 5;                                       /* ICACHE */
+#elif defined(PGX_PORT_STM32H7S7)
+    *(volatile uint32_t *)0xe000ef50 = 0;                                       /* empty and enable the instruction cache */
+    __asm volatile("dsb\n isb");
+    *(volatile uint32_t *)0xe000ed14 |= 1u << 17;
+#endif
+    __asm volatile("dsb\n isb");
+    void (*volatile next)(void) = run;
+    next();
+}
+
+static void run(void)
 {
     *(volatile uint32_t *)0xe000ed88 |= 0xfu << 20;                             /* FPU */
     __asm volatile("dsb\n isb");

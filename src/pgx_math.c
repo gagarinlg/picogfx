@@ -35,7 +35,13 @@ int pgx_f2fx(float f)
 }
 
 /* ------------------------------------------------------------------ 3 x 3 */
-void pgx_mat3x3_load_identity(pgx_matrix3x3_t m) { for (int i = 0; i < 9; i++) m[i / 3][i % 3] = i % 4 ? 0.0f : 1.0f; }
+void pgx_mat3x3_load_identity(pgx_matrix3x3_t m) 
+{
+    m[0][0] = 1; m[0][1] = 0; m[0][2] = 0;
+    m[1][0] = 0; m[1][1] = 1; m[1][2] = 0;
+    m[2][0] = 0; m[2][1] = 0; m[2][2] = 1;
+}
+
 void pgx_mat3x3_copy(pgx_matrix3x3_t m, pgx_matrix3x3_t s) { pgx_i_copy9(&m[0][0], &s[0][0]); }
 
 /* m = {{a, b, c}, {d, e, f}, {0, 0, 1}} * m */
@@ -149,13 +155,18 @@ int pgx_mat3x3_quad_to_rect(int width, int height, float x0, float y0, float x1,
 }
 
 /* ------------------------------------------------------------------ 4 x 4 */
-void pgx_mat4x4_load_identity(pgx_matrix4x4_t m) { for (int i = 0; i < 16; i++) m[i / 4][i % 4] = i % 5 ? 0.0f : 1.0f; }
-void pgx_mat4x4_copy(pgx_matrix4x4_t d, pgx_matrix4x4_t s) { memmove(d, s, sizeof(pgx_matrix4x4_t)); }
+void pgx_mat4x4_load_identity(pgx_matrix4x4_t m) 
+{
+    pgx_i_clear(m, sizeof(pgx_matrix4x4_t));
+    m[0][0] = m[1][1] = m[2][2] = m[3][3] = 1;
+}
+
+void pgx_mat4x4_copy(pgx_matrix4x4_t d, pgx_matrix4x4_t s) { pgx_i_copy(d, s, sizeof(pgx_matrix4x4_t)); }
 void pgx_mat4x4_mul(pgx_matrix4x4_t m, pgx_matrix4x4_t l, pgx_matrix4x4_t r)
 {
     pgx_matrix4x4_t t;
     for (int i = 0; i < 4; i++) for (int j = 0; j < 4; j++) t[i][j] = l[i][0] * r[0][j] + l[i][1] * r[1][j] + l[i][2] * r[2][j] + l[i][3] * r[3][j];
-    memcpy(m, t, sizeof t);
+    pgx_i_copy(m, t, sizeof t);
 }
 void pgx_mat4x4_mul_vec(pgx_matrix4x4_t m, float *x, float *y, float *z, float *w)
 {
@@ -181,7 +192,7 @@ void pgx_mat4x4_rotate_Z(pgx_matrix4x4_t m, float a) { turn(m, 0, 1, a); }
 static void perspective(pgx_matrix4x4_t m, float fovy, float aspect, float dir)
 {
     float t = 1.0f / pgx_tan(0.5f * fovy);
-    memset(m, 0, sizeof(pgx_matrix4x4_t));
+    pgx_i_clear(m, sizeof(pgx_matrix4x4_t));
     m[0][0] = t / aspect; m[1][1] = t; m[3][2] = dir;
 }
 /* z points into the picture, depth -1..1 */
@@ -200,7 +211,7 @@ void pgx_mat4x4_load_perspective_rh(pgx_matrix4x4_t m, float fovy, float aspect,
 }
 void pgx_mat4x4_load_ortho(pgx_matrix4x4_t m, float l, float r, float b, float t, float n, float f)
 {
-    memset(m, 0, sizeof(pgx_matrix4x4_t));
+    pgx_i_clear(m, sizeof(pgx_matrix4x4_t));
     m[0][0] = 2.0f / (r - l); m[0][3] = -(r + l) / (r - l);
     m[1][1] = 2.0f / (t - b); m[1][3] = -(t + b) / (t - b);
     m[2][2] = -2.0f / (f - n); m[2][3] = -(f + n) / (f - n);

@@ -32,7 +32,7 @@ static bool matrix(bytes t, uint32_t i, const float *outer, float *m)
 {
     bytes v = target(t, i);
     if (length(v) >= 9) { pgx_v_mul(outer, floats(v), m); return true; }
-    memcpy(m, outer, 9 * sizeof *m);
+    pgx_i_copy9(m, outer);
     return false;
 }
 
@@ -127,7 +127,7 @@ static void draw(bytes s, const float *outer, const pgx_v_paint *q)
         void *h = (void *)(uintptr_t)q;
         bool global = pgx_v.has_global;
         matrix(d, 14, outer, m);
-        memcpy(t, m, sizeof t);
+        pgx_i_copy9(&t[0][0], m);
         pgx_v.has_global = false;                               /* contained in outer */
         float rx = number(d, 9, 0), ry = number(d, 10, 0);
         switch (byte(d, 0, 0)) {

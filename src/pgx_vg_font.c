@@ -276,13 +276,14 @@ pgx_font_t *pgx_vg_generate_raster_font(int size, int pool)
     pgx_buffer_unmap(&bo);
     const pgx_font_t whole = { .bo = bo, .ranges = (const pgx_font_range_t *)(void *)(n + 1), .bitmap_size = (int)bytes, .bitmap = bo.base_virt, .xAdvance = (uint8_t)missing,
                                .yAdvance = (uint8_t)line_height, .max_ascender = (uint8_t)ascender, .bpp = 8, .kern_pairs = kerns ? nk : 0 };
-    memcpy(n, &whole, sizeof whole);
+    pgx_i_copy(n, &whole, sizeof whole);
 
     /* the glyphs, each with its bitmap as target */
     pgx_i_tex target = pgx_i.tex[0];
     int clip[4];
-    pgx_v_context old = pgx_v;
-    memcpy(clip, pgx_i.clip, sizeof clip);
+    const bool masking = pgx_v.masking;
+    const uint32_t blend = pgx_v.blend;
+    pgx_i_copy(clip, pgx_i.clip, sizeof clip);
     pgx_v.masking = false;
     pgx_v.blend = PGX_BL_SRC_OVER | PGX_BLOP_SRC_PREMULT;
     pgx_v_paint q;
@@ -301,10 +302,10 @@ pgx_font_t *pgx_vg_generate_raster_font(int size, int pool)
         pgx_i.lost |= PGX_LOST_TEX(0) | PGX_LOST_CLIP;
         if (pgx_v_begin(box, one, 0, &q, PGX_VG_FILL_NON_ZERO, 0)) { pgx_v_add_fill(&s, one); pgx_v_end(PGX_VG_FILL_NON_ZERO, &q, one, 1); }
     }
-    pgx_v.masking = old.masking;
-    pgx_v.blend = old.blend;
+    pgx_v.masking = masking;
+    pgx_v.blend = blend;
     pgx_i.tex[0] = target;
-    memcpy(pgx_i.clip, clip, sizeof clip);
+    pgx_i_copy(pgx_i.clip, clip, sizeof clip);
     pgx_i.lost |= PGX_LOST_TEX(0) | PGX_LOST_CLIP;
     return n;
 }
