@@ -2048,7 +2048,7 @@ static void thin_dash(const segment_t *s, uint32_t ends)
         return;
     }
 
-    const float x = s->d.x * s->d.y > 0 ? 0.5f : -0.5f, y = 0.5f;
+    const float dx = s->b.x - s->a.x, y = fabsf(dx) <= 0.5f ? -0.5f : 0.5f, x = y < 0 || s->d.x * s->d.y > 0 ? 0.5f : -0.5f;
     const point v[4] = { { s->a.x + x, s->a.y - y }, { s->b.x + x, s->b.y - y }, { s->b.x - x, s->b.y + y }, { s->a.x - x, s->a.y + y } };
     piece(v, 4, LONG_SIDES | ends);
 }
@@ -2097,7 +2097,7 @@ static void dashed_part(int n, bool closed)
             if (on && to >= 0) {
                 segment_t part = s;
                 part.a = here;
-                if (to < length) part.b = next;
+                if (at > 0 || to < length) part.b = next;
 
                 const bool empty = to == 0 || left == 0;
                 if (!empty && (at > 0 || to < length)) part = segment(part.a, part.b);
