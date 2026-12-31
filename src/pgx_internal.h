@@ -274,12 +274,13 @@ static inline uint32_t pgx_i_fx(float f)
     return (uint32_t)(int32_t)(f * 65536.0f + (f < 0 ? -0.5f : 0.5f));
 #endif
 }
-PGX_INLINE uint32_t *pgx_i_vertex(uint32_t *p, int i, const float *v)
+PGX_INLINE uint32_t *pgx_i_corner(uint32_t *p, int i, float x, float y)
 {
-    p[0] = PGX_REG_VERTEX_X(i); p[1] = pgx_i_fx(v[0]);
-    p[2] = PGX_REG_VERTEX_Y(i); p[3] = pgx_i_fx(v[1]);
+    p[0] = PGX_REG_VERTEX_X(i); p[1] = pgx_i_fx(x);
+    p[2] = PGX_REG_VERTEX_Y(i); p[3] = pgx_i_fx(y);
     return p + 4;
 }
+PGX_INLINE uint32_t *pgx_i_vertex(uint32_t *p, int i, const float *v) { return pgx_i_corner(p, i, v[0], v[1]); }
 /* The new end of the next quad of a strip, see pgx_i_strip(); 10 words. a, b: corners on the side of corner 0 and on the other side */
 PGX_INLINE uint32_t *pgx_i_strip_words(uint32_t *p, bool odd, float ax, float ay, float bx, float by, uint32_t cmd)
 {

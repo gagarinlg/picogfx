@@ -5,7 +5,10 @@
     python test/compare.py ELF_PICOGFX ELF_VENDOR h7s7|u5g9 SHEET.png [NAME ...]
 
 Both programs run in a CPU emulator (packages unicorn and pyelftools); the command lists are drawn by the simulator in sim/.
-test/build.sh makes the programs. With "-" instead of the vendor's program only picogfx is run and checked for errors."""
+test/build.sh makes the programs. With "-" instead of the vendor's program only picogfx is run and checked for errors.
+
+Pictures that differ from the vendor's on purpose, or that have no counterpart, are compared with test/reference/CHIP_NAME.png. With
+UPDATE=1 in the environment these files are written instead; look at them before they are committed."""
 import ctypes, os, struct, sys, zlib
 from unicorn import *
 from unicorn.arm_const import *
@@ -96,6 +99,17 @@ def png(path, w, h, rgb):
     ch = lambda t, d: struct.pack('>I', len(d)) + t + d + struct.pack('>I', zlib.crc32(t + d))
     open(path, 'wb').write(b'\x89PNG\r\n\x1a\n' + ch(b'IHDR', struct.pack('>IIBBBBB', w, h, 8, 2, 0, 0, 0)) + ch(b'IDAT', zlib.compress(raw)) + ch(b'IEND', b''))
 
+def load(path):                                                 # only files written by png()
+    data, at, packed = open(path, 'rb').read(), 8, b''
+    while at < len(data):
+        n, kind = struct.unpack('>I4s', data[at:at + 8])
+        if kind == b'IDAT': packed += data[at + 8:at + 8 + n]
+        at += 12 + n
+    raw = zlib.decompress(packed)
+    return b''.join(raw[y * (3 * W + 1) + 1:(y + 1) * (3 * W + 1)] for y in range(W))
+
+def distance(P, Q): return [max(abs(P[k] - Q[k]), abs(P[k + 1] - Q[k + 1]), abs(P[k + 2] - Q[k + 2])) for k in range(0, len(P), 3)]
+
 def rgb(p): return b''.join(p[i:i + 3] for i in range(0, len(p), 4))
 
 if __name__ == '__main__':
@@ -104,18 +118,25 @@ if __name__ == '__main__':
     a = Machine(mine, chip, sim); b = Machine(vendor, chip, sim) if vendor != '-' else None
     for m in (a, b):
         if m and m.call('t_init'): sys.exit('t_init failed: %x' % m.call('nema_get_error' if m is b else 'pgx_get_error'))
+    unknown = set(sys.argv[5:]) - {name for name, _ in a.cases()}
+    if unknown: sys.exit('no such picture: ' + ' '.join(sorted(unknown)))
     rows, bad, total = [], 0, [[0] * 3, [0] * 3]
     for i, (name, tol) in enumerate(a.cases()):
         if len(sys.argv) > 5 and name not in sys.argv[5:]: continue
         p, s, t = a.picture(i)
         q, r, e = b.picture(i) if b and tol > -2 else (p, s, '')       # -2: the vendor's function crashes, -3: there is none
         P, Q = rgb(p), rgb(q)
-        d = [max(abs(P[k] - Q[k]), abs(P[k + 1] - Q[k + 1]), abs(P[k + 2] - Q[k + 2])) for k in range(0, len(P), 3)]
+        d = distance(P, Q)
         over = sum(x > abs(tol) for x in d)
         ok = s[0] == 0 and (tol < 0 or over <= (0 if tol == 0 else len(d) // 100))
+        if tol < 0:
+            path = os.path.join(HERE, 'reference', '%s_%s.png' % (chip, name))
+            if os.environ.get('UPDATE') == '1': png(path, W, W, P)
+            elif not os.path.exists(path): ok = False
+            else: ok = ok and sum(x > 8 for x in distance(P, load(path))) <= len(d) // 1000
         bad += not ok
         for k in range(3): total[0][k] += s[k + 1]; total[1][k] += r[k + 1]
-        note = '' if ok and tol >= 0 else '  look at it' if ok else '  FAILED'
+        note = '' if ok and tol >= 0 else '  own reference' if ok else '  FAILED'
         print('%-18s max %3d  over tolerance %5d  mean %6.2f  list words %5d / %5d  pixels %6d / %6d%s' % (name, max(d), over, sum(d) / len(d), s[1], r[1], s[2], r[2], note))
         if b and r[0]: print('   simulator, vendor library:', e.split('\n')[0])
         if s[0]: print('   simulator:', t.replace('\n', '\n   '))

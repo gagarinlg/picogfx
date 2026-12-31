@@ -7,7 +7,7 @@
  * the coverage. Shapes whose whole outline can be seen from one point are drawn directly instead. */
 #if defined(__GNUC__) && !defined(__clang__)
 /* whatever the project is built with; and no calls of memcpy() and memset(), which may be slow, in place of loops */
-#pragma GCC optimize ("O3", "no-tree-loop-distribute-patterns")
+#pragma GCC optimize ("O3", "no-tree-loop-distribute-patterns", "align-functions=16")
 #endif
 
 #include "pgx_vg_internal.h"
@@ -162,7 +162,8 @@ static bool walk(const pgx_v_shape *s, const sink *k)
     return true;
 }
 
-/* box around the points, control points included */
+/* Box around the points. With all end points inside a box, a quadratic curve leaves it by at most 1/2 of the distance by which its control
+   point does, a cubic one by at most 3/4. */
 static PGX_THREAD_LOCAL float bb[4], bb_bad;                      /* bb_bad: not 0 after a coordinate that is infinite or not a number */
 static void box_point(point p)
 {
@@ -170,31 +171,81 @@ static void box_point(point p)
     bb[0] = pgx_i_minf(bb[0], p.x); bb[1] = pgx_i_minf(bb[1], p.y);
     bb[2] = pgx_i_maxf(bb[2], p.x); bb[3] = pgx_i_maxf(bb[3], p.y);
 }
-static void box_quad(point a, point p) { box_point(a); box_point(p); }
-static void box_cubic(point a, point b, point p) { box_point(a); box_point(b); box_point(p); }
+static PGX_THREAD_LOCAL float bb_quad[4], bb_cubic[4];            /* the same for the control points */
+PGX_INLINE void box_control(float *box, float x, float y)
+{
+    bb_bad += (x - x) + (y - y);
+    box[0] = pgx_i_minf(box[0], x); box[1] = pgx_i_minf(box[1], y);
+    box[2] = pgx_i_maxf(box[2], x); box[3] = pgx_i_maxf(box[3], y);
+}
+static void box_quad(point a, point p) { box_control(bb_quad, a.x, a.y); box_point(p); }
+static void box_cubic(point a, point b, point p) { box_control(bb_cubic, a.x, a.y); box_control(bb_cubic, b.x, b.y); box_point(p); }
 static void box_close(void) { }
 static void box_reset(void) { bb[0] = bb[1] = 1e30f; bb[2] = bb[3] = -1e30f; bb_bad = 0; }
+static void box_controls_reset(void)
+{
+    bb_quad[0] = bb_quad[1] = bb_cubic[0] = bb_cubic[1] = 1e30f;
+    bb_quad[2] = bb_quad[3] = bb_cubic[2] = bb_cubic[3] = -1e30f;
+}
+static void box_with_controls(float *box)
+{
+    for (int i = 0; i < 2; i++) {
+        const float low = box[i], high = box[i + 2];
+        box[i] = pgx_i_minf(low, pgx_i_minf(low + 0.5f * (bb_quad[i] - low), low + 0.75f * (bb_cubic[i] - low)));
+        box[i + 2] = pgx_i_maxf(high, pgx_i_maxf(high + 0.5f * (bb_quad[i + 2] - high), high + 0.75f * (bb_cubic[i + 2] - high)));
+    }
+}
+
 bool pgx_v_bounds(const pgx_v_shape *s, float box[4])
 {
     static const sink k = { box_point, box_point, box_quad, box_cubic, box_close };
     static const uint8_t pairs[12] = { 0, 1, 1, 9, 9, 2, 3, 9, 9, 9, 9, 9 };
-    box_reset();
     size_t n = 0, i = 0;
-    if (s->sx == 1 && s->sy == 1 && s->ox == 0 && s->oy == 0) for (; i < s->ns && s->seg[i] <= PGX_VG_PRIM_POLYLINE && pairs[s->seg[i]] < 9; i++) n += pairs[s->seg[i]];
+    bool curves = false;
+    if (s->sx == 1 && s->sy == 1 && s->ox == 0 && s->oy == 0) {
+        for (; i < s->ns && s->seg[i] <= PGX_VG_PRIM_POLYLINE && pairs[s->seg[i]] < 9; i++) {
+            n += pairs[s->seg[i]];
+            curves |= pairs[s->seg[i]] > 1;
+        }
+    }
+
     if (n && i == s->ns && 2 * n <= s->nd && s->seg[0] == PGX_VG_PRIM_MOVE) {       /* all points are in the data as they are */
         const float *d = s->data;
         float x0 = d[0], y0 = d[1], x1 = x0, y1 = y0, bad = 0;
-        for (; n; n--, d += 2) {
-            const float x = d[0], y = d[1];
-            bad += x * 0.0f + y * 0.0f;                         /* not a number after infinity or not a number */
-            x0 = pgx_i_minf(x0, x); x1 = pgx_i_maxf(x1, x);
-            y0 = pgx_i_minf(y0, y); y1 = pgx_i_maxf(y1, y);
+        if (!curves) {
+            for (; n; n--, d += 2) {
+                const float x = d[0], y = d[1];
+                bad += x * 0.0f + y * 0.0f;                     /* not a number after infinity or not a number */
+                x0 = pgx_i_minf(x0, x); x1 = pgx_i_maxf(x1, x);
+                y0 = pgx_i_minf(y0, y); y1 = pgx_i_maxf(y1, y);
+            }
+        } else {
+            bb_bad = 0;
+            box_controls_reset();
+            for (i = 0; i < s->ns; i++) {
+                int count = pairs[s->seg[i]];
+                if (!count) continue;
+                float *const controls = count == 2 ? bb_quad : bb_cubic;
+                for (; count > 1; count--, d += 2) box_control(controls, d[0], d[1]);
+                const float x = d[0], y = d[1];
+                bad += x * 0.0f + y * 0.0f;
+                x0 = pgx_i_minf(x0, x); x1 = pgx_i_maxf(x1, x);
+                y0 = pgx_i_minf(y0, y); y1 = pgx_i_maxf(y1, y);
+                d += 2;
+            }
+            bad += bb_bad;
         }
+
         box[0] = x0; box[1] = y0; box[2] = x1; box[3] = y1;
+        if (curves) box_with_controls(box);
         return bad == 0;
     }
+
+    box_reset();
+    box_controls_reset();
     bool good = walk(s, &k);
     pgx_i_copy(box, bb, sizeof bb);
+    if (box[0] <= box[2]) box_with_controls(box);
     return good && bb_bad == 0;
 }
 
@@ -1262,6 +1313,18 @@ static void join(point c, point a, point b, bool smooth)
         v[3] = v[2];
         v[2] = (point){ c.x + (v[1].x + v[3].x - 2 * c.x) / (2 * q), c.y + (v[1].y + v[3].y - 2 * c.y) / (2 * q) };
         piece(v, 4, PGX_AA_E0 | PGX_AA_E3);
+    } else if (co > -0.9999f && g.near && g.flat) {
+        const float *m = g.m, x = m[0] * c.x + m[1] * c.y + m[2], y = m[3] * c.x + m[4] * c.y + m[5];
+        const float ax = -s * a.y, ay = s * a.x, bx = -s * b.y, by = s * b.x;
+        uint32_t *p = pgx_i_room(14);
+        if (!p) return;
+
+        p = pgx_i_corner(p, 0, x, y);
+        p = pgx_i_corner(p, 1, x + m[0] * ax + m[1] * ay, y + m[3] * ax + m[4] * ay);
+        p = pgx_i_corner(p, 2, x + m[0] * bx + m[1] * by, y + m[3] * bx + m[4] * by);
+        p[0] = PGX_CMD_HOLD | PGX_REG_DRAW_CMD;
+        p[1] = PGX_DRAW_TRIANGLE | (g.aa & ~(pen.over > 0 ? PGX_AA_E0 | PGX_AA_E2 | PGX_AA_E3 : 0));
+        pgx_i_end(p + 2);
     } else if (co > -0.9999f) piece(v, 3, PGX_AA_E0 | PGX_AA_E2 | PGX_AA_E3);
 }
 
@@ -1280,6 +1343,28 @@ static void cap(point c, point d, int kind)                    /* d points outwa
 enum { OPEN, MEETS, SHARED };
 static void chord(point a, point b, point d, point na, point nb, int start, int end)
 {
+    if (g.near && g.flat && start != SHARED) {                  /* a new piece, nothing to be cut */
+        const float *m = g.m, oa = start == MEETS ? pen.over : 0, ob = end == MEETS ? pen.over : 0;
+        const float ax = a.x - oa * d.x, ay = a.y - oa * d.y, bx = b.x + ob * d.x, by = b.y + ob * d.y;
+        const float x0 = m[0] * ax + m[1] * ay + m[2], y0 = m[3] * ax + m[4] * ay + m[5], x1 = m[0] * bx + m[1] * by + m[2], y1 = m[3] * bx + m[4] * by + m[5];
+        const float ux = m[0] * na.x + m[1] * na.y, uy = m[3] * na.x + m[4] * na.y, vx = m[0] * nb.x + m[1] * nb.y, vy = m[3] * nb.x + m[4] * nb.y;
+        uint32_t *p = pgx_i_room(18);
+        if (!p) return;
+
+        pen.er = (point){ x1 + vx, y1 + vy };
+        pen.el = (point){ x1 - vx, y1 - vy };
+        pen.corners = pen.linked = true;
+        pen.odd = false;
+        p = pgx_i_corner(p, 0, x0 + ux, y0 + uy);
+        p = pgx_i_corner(p, 1, pen.er.x, pen.er.y);
+        p = pgx_i_corner(p, 2, pen.el.x, pen.el.y);
+        p = pgx_i_corner(p, 3, x0 - ux, y0 - uy);
+        p[0] = PGX_CMD_HOLD | PGX_REG_DRAW_CMD;
+        p[1] = PGX_DRAW_QUAD | (g.aa & (PGX_AA_E0 | PGX_AA_E2 | (oa > 0 ? 0 : PGX_AA_E3) | (ob > 0 || end == SHARED ? 0 : PGX_AA_E1)));
+        pgx_i_end(p + 2);
+        return;
+    }
+
     float q[24];
     if (end == MEETS) { b.x += pen.over * d.x; b.y += pen.over * d.y; }
     const point r = moved((point){ b.x + nb.x, b.y + nb.y }), l = moved((point){ b.x - nb.x, b.y - nb.y });

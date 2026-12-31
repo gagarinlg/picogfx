@@ -3,7 +3,7 @@
 /* Textures, blend modes, drawing state. HARDWARE.md chapters 4, 5, 6 and 8. */
 #if defined(__GNUC__) && !defined(__clang__)
 /* whatever the project is built with; and no calls of memcpy() and memset(), which may be slow, in place of loops */
-#pragma GCC optimize ("O3", "no-tree-loop-distribute-patterns")
+#pragma GCC optimize ("O3", "no-tree-loop-distribute-patterns", "align-functions=16")
 #endif
 
 #include "pgx_internal.h"
@@ -228,12 +228,23 @@ static void general_blend(uint32_t mode, pgx_tex_t dst_tex, pgx_tex_t fg, pgx_te
     }
     /* what to read */
     int index = mode & PGX_BLOP_LUT ? 2 : 0;
-    if (fg != PGX_NOTEX) { code |= CODE_PRELOAD(fg, 0, index); preload = true; }
+    /* The stencil and a source that nothing uses before both have been read: measured, reading the source last is faster. */
+    const bool late = fg != PGX_NOTEX && !index && (mode & PGX_BLOP_STENCIL_TXTY) && !(mode & (PGX_BLOP_SRC_CKEY | PGX_BLOP_FORCE_A));
+    /* With the vector unit a word that reads should calculate as well, without it that costs time. */
+    const bool split = late && !pgx_i_dev.vg && (mode & (PGX_BLOP_MODULATE_A | PGX_BLOP_SRC_PREMULT | PGX_BLOP_RECOLOR | PGX_BLOP_MODULATE_RGB)) == (PGX_BLOP_MODULATE_A | PGX_BLOP_SRC_PREMULT);
+    if (fg != PGX_NOTEX && !late) { code |= CODE_PRELOAD(fg, 0, index); preload = true; }
     if (mode & PGX_BLOP_SRC_CKEY && !index) low(&b, LO_IDLE);                                           /* gets the comparison */
     int reading = -1;                   /* word that reads the stencil and can compute something else meanwhile */
     if (mode & (PGX_BLOP_STENCIL_XY | PGX_BLOP_STENCIL_TXTY)) {
         bool pixel = (mode & PGX_BLOP_STENCIL_XY) != 0;
-        if (!preload) { code |= CODE_PRELOAD(3, pixel, 3); preload = true; }
+        if (!preload) {
+            code |= CODE_PRELOAD(3, pixel, 3);
+            preload = true;
+            if (late) {
+                if (mode & PGX_BLOP_MODULATE_A && !split) b.w[b.n].hi = HI(0, 0, 0, 0, 0, 0, A_MUL, 3, 3, 5, 0);           /* the stencil times C1 */
+                low(&b, LO_READ_R(fg, 1, 0));
+            }
+        }
         else {
             if (!index) reading = b.n;
             low(&b, pixel ? LO_READ_XY(3, 3) : LO_READ_R(3, 1, 3));
@@ -261,9 +272,13 @@ static void general_blend(uint32_t mode, pgx_tex_t dst_tex, pgx_tex_t fg, pgx_te
     if (mode & PGX_BLOP_RECOLOR)           { c = HI(C_MAD, 0, 3, 5, 7, 0, 0, 0, 0, 0, 0); colour_op = 1; }
     else if (mode & PGX_BLOP_MODULATE_RGB) { c = HI(C_MAD, 0, 1, 4, ZERO, 0, 0, 0, 0, 0, 0); colour_op = 1; zero = true; }
     if (mode & PGX_BLOP_FORCE_A)           { a = HI(0, 0, 0, 0, 0, 0, A_COPY, 0, 12, 0, 0); alpha_op = 1; }
-    else if (mode & PGX_BLOP_MODULATE_A)   { a = HI(0, 0, 0, 0, 0, 0, A_MUL, 0, 0, 5, 0); alpha_op = 1; }
+    else if (mode & PGX_BLOP_MODULATE_A && !late) { a = HI(0, 0, 0, 0, 0, 0, A_MUL, 0, 0, 5, 0); alpha_op = 1; }
     if (colour_op || alpha_op) hi[n++] = c | a;
-    if (mode & (PGX_BLOP_STENCIL_XY | PGX_BLOP_STENCIL_TXTY)) {
+    if (split) {
+        hi[n++] = HI(C_MAD, 0, 0, 1, ZERO, 0, A_MUL, 3, 3, 5, 0);                                       /* r0.rgb *= r0.a, r3.a *= C1.a */
+        hi[n++] = HI(C_MAD, 0, 3, 1, ZERO, 0, A_MUL, 0, 3, 0, 0);                                       /* r0 *= r3.a */
+        zero = true;
+    } else if (mode & (PGX_BLOP_STENCIL_XY | PGX_BLOP_STENCIL_TXTY)) {
         a = HI(0, 0, 0, 0, 0, 0, A_MUL, 0, 3, 0, 0);
         if (n && !alpha_op) hi[n - 1] |= a;
         else if (n && reading >= 0) {
@@ -271,7 +286,7 @@ static void general_blend(uint32_t mode, pgx_tex_t dst_tex, pgx_tex_t fg, pgx_te
             hi[0] = a;
         } else hi[n++] = a;
     }
-    if (mode & PGX_BLOP_SRC_PREMULT) {
+    if (mode & PGX_BLOP_SRC_PREMULT && !split) {
         /* r, g, b times the final alpha; the alpha stays */
         hi[n++] = HI(C_MAD, 0, 0, 1, ZERO, 0, A_COPY, 0, 0, 0, 0);
         zero = true;
