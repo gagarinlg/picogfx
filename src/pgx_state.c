@@ -204,7 +204,7 @@ loaded:
     pgx_i_end(p);
 }
 
-static void general_blend(uint32_t mode, pgx_tex_t dst_tex, pgx_tex_t fg, pgx_tex_t bg);
+static PGX_RARE void general_blend(uint32_t mode, pgx_tex_t dst_tex, pgx_tex_t fg, pgx_tex_t bg);
 void pgx_set_blend(uint32_t mode, pgx_tex_t dst_tex, pgx_tex_t fg, pgx_tex_t bg)
 {
     if (mode & ~(0xf0fu | PGX_BLOP_DST_CKEY | PGX_BLOP_DST_CKEY_NEG) || pgx_i.overdraw || (bg != PGX_NOTEX && (mode >> 8 != PGX_BF_ZERO || of_target(mode & 15u)))) general_blend(mode, dst_tex, fg, bg);
@@ -311,6 +311,21 @@ done:
     pgx_i.prog_ptr = code;
     pgx_i.prog_const0 = zero;
     pgx_i.rop = rop;
+    pgx_i.lost |= PGX_LOST_BLEND;
+    pgx_i_restore(PGX_LOST_BLEND);
+}
+
+/* Source over for an image whose texels all have one colour, the texture colour, and only differ in alpha: letters. The colour is already
+   multiplied by the opacity, which is the alpha of C1; so one word is enough. */
+void pgx_i_blend_letters(void)
+{
+    pgx_i.fg = PGX_TEX1;
+    pgx_i.prog[0].lo = LO_OUT;
+    pgx_i.prog[0].hi = HI_END | HI(C_MAD, 0, 0, 1, ZERO, 0, A_MUL, 0, 0, 5, 0);
+    pgx_i.prog_n = 1;
+    pgx_i.prog_ptr = CODE(0) | CODE_PRELOAD(PGX_TEX1, 0, 0);
+    pgx_i.prog_const0 = 1;
+    pgx_i.rop = PGX_BF_ONE | PGX_BF_INVSRCALPHA << 8;
     pgx_i.lost |= PGX_LOST_BLEND;
     pgx_i_restore(PGX_LOST_BLEND);
 }
@@ -496,23 +511,32 @@ void pgx_i_matrix(const float m[9])
 /* the same for a scaling without rotation, which is frequent: u = a x + c, v = e y + f */
 void pgx_i_scaling(float a, float c, float e, float f)
 {
-    enum { STAYS = 0xca };                                      /* MM01, MM10, MM20, MM21 */
-    const uint32_t known = pgx_i.known[PGX_REG_MATRIX(0) / 128] >> 24, A = pgx_i_bits(a), C = pgx_i_bits(c), E = pgx_i_bits(e), F = pgx_i_bits(f);
-    uint32_t *p = pgx_i_room(12), *s = &pgx_i.shadow[PGX_REG_MATRIX(0) / 4];
+    if (a == 1 && e == 1) { pgx_i_translate(c, f); return; }
+
+    const uint32_t known = pgx_i.known[PGX_REG_MATRIX(0) / 128] >> 24;
+    uint32_t *p = pgx_i_room(22), *s = &pgx_i.shadow[PGX_REG_MATRIX(0) / 4];
     if (!p) return;
-
-    if ((known & STAYS) != STAYS || !(pgx_i.known[PGX_REG_MATRIX(8) / 128] & 1u) || s[1] | s[3] || pgx_i.bent || (a == 1 && e == 1)) {
-        const float m[9] = { a, 0, c, 0, e, f, 0, 0, 1 };
-        pgx_i_matrix(m);
-        return;
-    }
-
     if (pgx_i_after_mm12(p)) { pgx_i_drop(PGX_REG_MATMULT); pgx_i_keep(&p, PGX_REG_MATMULT, 0); }
-    if (!(known & 1u) || s[0] != A)       { s[0] = A; pgx_i_put(&p, PGX_REG_MATRIX(0), A); }
-    if (!(known >> 2 & 1u) || s[2] != C)  { s[2] = C; pgx_i_put(&p, PGX_REG_MATRIX(2), C); }
-    if (!(known >> 4 & 1u) || s[4] != E)  { s[4] = E; pgx_i_put(&p, PGX_REG_MATRIX(4), E); }
-    if (!(known >> 5 & 1u) || s[5] != F)  { s[5] = F; pgx_i_put(&p, PGX_REG_MATRIX(5), F); }
-    pgx_i.known[PGX_REG_MATRIX(0) / 128] |= 0x35000000u;
+
+#define ELEMENT(i, f) do { const uint32_t v = pgx_i_bits(f); if (!(known >> (i) & 1u) || s[i] != v) { s[i] = v; pgx_i_put(&p, PGX_REG_MATRIX(i), v); } } while (0)
+    ELEMENT(0, a);
+    ELEMENT(1, 0.0f);
+    ELEMENT(2, c);
+    ELEMENT(3, 0.0f);
+    ELEMENT(4, e);
+    ELEMENT(5, f);
+    if ((known & 0xc0u) != 0xc0u || !(pgx_i.known[PGX_REG_MATRIX(8) / 128] & 1u) || pgx_i.bent) {
+        s[6] = s[7] = 0;
+        s[8] = 0x3f800000u;
+        pgx_i_put(&p, PGX_REG_MATRIX(6), 0);
+        pgx_i_put(&p, PGX_REG_MATRIX(7), 0);
+        pgx_i_put(&p, PGX_REG_MATRIX(8), 0x3f800000u);
+        pgx_i.bent = false;
+    }
+#undef ELEMENT
+
+    pgx_i.known[PGX_REG_MATRIX(0) / 128] |= 0xff000000u;
+    pgx_i.known[PGX_REG_MATRIX(8) / 128] |= 1u;
     pgx_i_keep(&p, PGX_REG_MATMULT, 0);
     pgx_i_end(p);
 }

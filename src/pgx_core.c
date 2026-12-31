@@ -305,7 +305,7 @@ void pgx_i_forget(void)
     }
 }
 
-static void settle_matrix(void)
+static PGX_RARE void settle_matrix(void)
 {
     uint32_t *p = pgx_i_room(6);
     if (!p) return;

@@ -100,6 +100,7 @@ void      pgx_i_restore(uint32_t what);                         /* give back sta
 void      pgx_i_tex_regs(int unit, const pgx_i_tex *t);
 void      pgx_i_draw(uint32_t cmd);                             /* restore, gradient, DRAW_CMD */
 void      pgx_i_matrix(const float m[9]);
+void      pgx_i_blend_letters(void);
 void      pgx_i_scaling(float a, float c, float e, float f);
 void      pgx_i_translate(float x, float y);
 void      pgx_i_gradient(int x, int y);                         /* x, y: first pixel of what comes next */
@@ -137,8 +138,10 @@ static inline uint32_t pgx_i_yx(int x, int y) { return ((uint32_t)y & 0xffffu) <
 #define PGX_CL_TAIL 4                   /* words a grown list needs for the jump to its next piece */
 #if defined(__GNUC__)
 #define PGX_INLINE static inline __attribute__((always_inline))
+#define PGX_RARE   __attribute__((noinline))   /* keeps long branches that are seldom taken out of the short ones */
 #else
 #define PGX_INLINE static inline
+#define PGX_RARE
 #endif
 /* contiguous space, not yet taken; 0 = list full */
 PGX_INLINE uint32_t *pgx_i_room(int words)

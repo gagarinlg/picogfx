@@ -131,44 +131,68 @@ int pgx_vg_string_get_bbox(const char *str, float *w, float *h, float max_w, uin
 }
 
 /* Runs through the characters of a line. With box != 0 it only enlarges the box, else it adds the glyphs to the open shape. */
-static void run(const line *l, const char *s, float x, float y, float space, float limit, const float *m, float *box, float width)
+typedef struct { const char *s; float x; int last; } cursor;    /* next character, its position, the character before */
+
+/* Letters up to the end of the line. With box: only measure, and stop before a gap wider than that; else draw. */
+static void run(const char *end, cursor *at, float y, float space, float limit, const float *m, float *box, float gap, float width)
 {
-    int last = 0;
-    float k = pgx_v.font_scale, start = x;
-    while (s < l->end) {
-        int c = pgx_i_utf8(&s);
+    const float k = pgx_v.font_scale;
+    while (at->s < end) {
+        const char *s = at->s;
+        const int c = pgx_i_utf8(&s);
         float b[4];
-        if (c == '\r') continue;
+        if (c == '\r') { at->s = s; continue; }
+
         const pgx_vg_glyph_t *g = find(c);
-        float kern = g ? kerning(g, last) * k : 0;
-        if (g && x - start < limit && glyph_box(g, k, x + kern, y, b)) {
+        const float kern = g ? kerning(g, at->last) * k : 0;
+        if (g && at->x < limit && glyph_box(g, k, at->x + kern, y, b)) {
             if (box) {
+                if (box[0] <= box[2] && b[0] - box[2] > gap) return;
                 box[0] = pgx_i_minf(box[0], b[0]); box[1] = pgx_i_minf(box[1], b[1]);
                 box[2] = pgx_i_maxf(box[2], b[2]); box[3] = pgx_i_maxf(box[3], b[3]);
             } else {
-                pgx_v_shape t = shape(g, k, x + kern, y);
-                if (width > 0) pgx_v_add_stroke(&t, m, width); else pgx_v_add_fill(&t, m);
+                const pgx_v_shape t = shape(g, k, at->x + kern, y);
+                if (width > 0) pgx_v_add_stroke(&t, m, width);
+                else pgx_v_add_fill(&t, m);
             }
         }
-        x += (g ? g->xAdvance : pgx_v.font->xAdvance) * k + kern + (c == ' ' ? space : 0);
-        last = c;
+
+        at->x += (g ? g->xAdvance : pgx_v.font->xAdvance) * k + kern + (c == ' ' ? space : 0);
+        at->last = c;
+        at->s = s;
     }
 }
 
-/* text is always filled by the non-zero rule: outlines of glyphs may overlap */
+/* Text is always filled by the non-zero rule: outlines of glyphs may overlap. Letters with a wide gap between them are painted separately, as
+   the empty pixels of the gap would take longer. */
 static void draw_line(const line *l, const char *s, float x, float y, float space, float limit, const float *m, const pgx_v_paint *q)
 {
-    float box[4] = { 1e30f, 1e30f, -1e30f, -1e30f }, width = 0, alpha = 1;
-    run(l, s, x, y, space, limit, m, box, 0);
-    if (box[0] > box[2]) return;
+    enum { GAP = 500 };                                         /* pixels that take as long as painting another part */
+    const float height = pgx_v.font->size * pgx_v.font_scale, area = height * fabsf(m[0] * m[4] - m[1] * m[3]);
+    const float gap = area > 1e-6f ? GAP / area : 1e30f;
+    const uint32_t old = pgx_v.error;
+    float width = 0, alpha = 1;
+    bool any = false;
     if (pgx_v.rule == PGX_VG_STROKE) {
         width = pgx_v.width;
-        float k = pgx_v_scale(m) * width;
+        const float k = pgx_v_scale(m) * width;
         if (k < 1 && k > 0) { alpha = k; width /= k; }
     }
-    if (!pgx_v_begin(box, m, pgx_v_stroke_grow(width), q, PGX_VG_FILL_NON_ZERO, 0)) return;
-    run(l, s, x, y, space, limit, m, 0, width);
-    pgx_v_end(PGX_VG_FILL_NON_ZERO, q, m, alpha);
+
+    const float grow = pgx_v_stroke_grow(width);
+    cursor at = { s, x, 0 };
+    while (at.s < l->end) {
+        float box[4] = { 1e30f, 1e30f, -1e30f, -1e30f };
+        cursor from = at;
+        run(l->end, &at, y, space, x + limit, m, box, gap + 2 * grow, 0);
+        if (box[0] > box[2]) break;
+
+        if (!pgx_v_begin(box, m, grow, q, PGX_VG_FILL_NON_ZERO, 0)) continue;
+        run(at.s, &from, y, space, x + limit, m, 0, 0, width);
+        pgx_v_end(PGX_VG_FILL_NON_ZERO, q, m, alpha);
+        any = true;
+    }
+    if (any && !(old & PGX_VG_ERR_DRAW_OUT_OF_BOUNDS)) pgx_v.error &= ~(uint32_t)PGX_VG_ERR_DRAW_OUT_OF_BOUNDS;      /* only a part of the line */
 }
 
 void pgx_v_text(const pgx_v_paint *q, const char *str, float x, float y, const float *m)

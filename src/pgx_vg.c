@@ -76,7 +76,7 @@ typedef struct {
 } sink;
 
 /* Elliptical arc as cubic curves (the construction of the SVG specification, appendix B.2.4) */
-static void arc(const sink *k, const pgx_v_shape *s, point p, const float *d, point e, bool large, bool sweep)
+static PGX_RARE void arc(const sink *k, const pgx_v_shape *s, point p, const float *d, point e, bool large, bool sweep)
 {
 #define OUT(X, Y) (point){ (X) * s->sx + s->ox, (Y) * s->sy + s->oy }
     float rx = fabsf(d[0]), ry = fabsf(d[1]), co = pgx_cos(d[2]), si = pgx_sin(d[2]);
@@ -260,7 +260,7 @@ static point clamped(point p)
 
 /* An edge that leaves the guard rectangle is moved onto its border there. As this maps the plane continuously onto the rectangle,
    closed outlines stay closed, and the winding numbers inside do not change. */
-static void cut_edge(point a, point b)
+static PGX_RARE void cut_edge(point a, point b)
 {
     if (!g.cut) { edge(a, b); return; }
     if (a.x >= g.guard[0] && a.x <= g.guard[2] && a.y >= g.guard[1] && a.y <= g.guard[3] && b.x >= g.guard[0] && b.x <= g.guard[2] && b.y >= g.guard[1] && b.y <= g.guard[3]) { edge(a, b); return; }
@@ -360,7 +360,7 @@ static void curve(const point *p, int depth)
 }
 
 /* With perspective the points of a curve are not those of the curve through the transformed control points. */
-static void curve_in_perspective(const point *s, const point *p)
+static PGX_RARE void curve_in_perspective(const point *s, const point *p)
 {
     const int n = pgx_i_max(4, 2 * pgx_i_max(chords(p[0].x - 2 * p[1].x + p[2].x, p[0].y - 2 * p[1].y + p[2].y, 6), chords(p[1].x - 2 * p[2].x + p[3].x, p[1].y - 2 * p[2].y + p[3].y, 6)));
     point a = p[0];
@@ -460,7 +460,7 @@ static bool fits(const pgx_v_grad *q, int steps, bool ends)
     return true;
 }
 
-static bool table(pgx_v_grad *q, float length, bool ends)
+static PGX_RARE bool table(pgx_v_grad *q, float length, bool ends)
 {
     if (!q->n) { pgx_v_error(PGX_VG_ERR_INVALID_GRAD_STOPS); return false; }
     /* A buffer is kept until the gradient is destroyed, since older lists may still use it. */
@@ -539,7 +539,7 @@ static bool table(pgx_v_grad *q, float length, bool ends)
 static void drop(pgx_buffer_t *bo) { if (bo->base_virt) pgx_buffer_destroy(bo); memset(bo, 0, sizeof *bo); }
 
 #define DIST 128
-static bool distances(void)
+static PGX_RARE bool distances(void)
 {
     if (pgx_v.dist.base_virt) return true;
     pgx_v.dist = pgx_buffer_create(DIST * DIST);
@@ -556,7 +556,7 @@ static bool distances(void)
 
 /* Without vector unit: coverage for each value of the stencil, min(|s - 0x80| * 16, 255), read as a palette;
    hence the order, see table() */
-static bool coverages(void)
+static PGX_RARE bool coverages(void)
 {
     if (pgx_v.cover.base_virt) return true;
     pgx_v.cover = pgx_buffer_create(256);
@@ -839,7 +839,7 @@ static void constants(uint32_t c1)
 
 /* The conical gradient consists of triangles around the centre. Inside each of them the colour depends on the tangent of the angle to
    its middle line, which a matrix with perspective gives; for 8 triangles it differs from the angle by 0.45 degrees at most. */
-static void draw_sectors(const pgx_v_paint *q, const float *m)
+static PGX_RARE void draw_sectors(const pgx_v_paint *q, const float *m)
 {
     enum { N = 8 };
     const float n = q->grad->span, o = q->grad->first;
@@ -884,7 +884,7 @@ static void draw_sectors(const pgx_v_paint *q, const float *m)
 }
 
 /* The stencil becomes an image of the coverage, multiplied by the mask if there is one. A8 cannot be written, but grey as L8. */
-static void convert(uint8_t rule, const pgx_img_obj_t *mask)
+static PGX_RARE void convert(uint8_t rule, const pgx_img_obj_t *mask)
 {
     program p;
     p.n = 0;
@@ -936,7 +936,7 @@ static uint32_t enter(void)
 static void leave(void) { pgx_i.lost = g.lost | LOST; }
 
 /* Is the quad around a turned shape much smaller than the box around it? x, y: its middle, w, h: half its size */
-static void turned(const float *m, float x, float y, float w, float h)
+static PGX_RARE void turned(const float *m, float x, float y, float w, float h)
 {
     const float ux = m[0] * w, uy = m[3] * w, vx = m[1] * h, vy = m[4] * h, area = fabsf(ux * vy - uy * vx);
     if (!((fabsf(ux) + fabsf(vx)) * (fabsf(uy) + fabsf(vy)) - area > 100) || area < 1) return;
@@ -1155,7 +1155,7 @@ void pgx_v_end(uint8_t rule, const pgx_v_paint *q, const float *m, float alpha)
 /* Opaque strokes need no stencil: the pieces are painted directly, and it does no harm that they overlap. Edges between neighbours
    are then not smoothed, as the picture would shine through there, but overlap by pen.over. inner: these edges. */
 static PGX_THREAD_LOCAL struct {
-    float h, round;             /* half width; angle of one step on round parts */
+    float h, round;             /* half width; angle of one step on round parts, 0 = not yet calculated */
     float over;                 /* overlap of neighbours; 0 = stencil */
     bool  any, closed;
     bool  waiting;              /* the piece from a to b has not been drawn yet */
@@ -1224,8 +1224,13 @@ static void place(float *q, int n, uint32_t smooth)            /* after the matr
     }
 }
 
-static void round_part(point c, float a, float da)
+static PGX_RARE void round_part(point c, float a, float da)
 {
+    if (pen.round <= 0) {
+        const float r = pen.h * largest_scale(g.m);
+        pen.round = r > g.tol ? 2 * acosf(1 - g.tol / r) : 1.6f;
+    }
+
     int n = pgx_i_max(1, pgx_i_ceil(fabsf(da) / pen.round));
     float st = da / (float)n, cd = pgx_cos_r(st), sd = pgx_sin_r(st), back = pen.over > 1e-6f ? 0.05f * st : 0, x = pen.h * pgx_cos_r(a), y = pen.h * pgx_sin_r(a);
     point v[4];
@@ -1395,6 +1400,59 @@ static void store_curve(point p, point a, point b, point c, point e, int n)
 }
 #define PTS(i) (point){ pgx_v.pts[3 * (i)], pgx_v.pts[3 * (i) + 1] }
 
+/* The inner part of a curve: chord by chord two new corners. The chord that ends at point i - 1 is waiting, its start has been drawn. The
+   corners lie across the direction from the point before to the point after, so one root per chord is enough. Returns the first point
+   that needs pen_line(). */
+static int along_curve(int i, int n)
+{
+    const float *q = &pgx_v.pts[3 * i], *m = g.m;
+    if (!pen.linked || !pen.waiting || pen.begin != SHARED || q[-3] != pen.b.x || q[-2] != pen.b.y || q[-6] != pen.a.x || q[-5] != pen.a.y) return i;
+
+    const float h = pen.h, hh = h * h;
+    const uint32_t cmd = PGX_DRAW_QUAD | (g.aa & (PGX_AA_E0 | PGX_AA_E2));
+    const int begin = i;
+    float ux = q[-3] - q[-6], uy = q[-2] - q[-5], uu = ux * ux + uy * uy;
+    bool odd = pen.odd;
+    for (; i < n && q[-1] != 0; i++, q += 3) {
+        const float vx = q[0] - q[-3], vy = q[1] - q[-2], vv = vx * vx + vy * vy, cross = ux * vy - uy * vx, dot = ux * vx + uy * vy, least = pgx_i_minf(uu, vv);
+        if (!(dot > 0 && cross * cross < 0.04f * dot * dot && hh * cross * cross < 0.5f * least * least * least && least > 1e-9f)) break;
+
+        const float tx = ux + vx, ty = uy + vy, k = h / pgx_i_sqrt(tx * tx + ty * ty), nx = k * ty, ny = -k * tx;
+        const float x = m[0] * q[-3] + m[1] * q[-2] + m[2], y = m[3] * q[-3] + m[4] * q[-2] + m[5], ex = m[0] * nx + m[1] * ny, ey = m[3] * nx + m[4] * ny;
+        uint32_t *p = pgx_i_room(10);
+        if (!p) return n;
+        odd = !odd;
+        pgx_i_end(pgx_i_strip_words(p, odd, x + ex, y + ey, x - ex, y - ey, cmd));
+        ux = vx; uy = vy; uu = vv;
+        pen.er = (point){ x + ex, y + ey };
+        pen.el = (point){ x - ex, y - ey };
+    }
+    if (i == begin) return i;
+
+    const float l = pgx_i_sqrt(uu), k = 1 / l;
+    pen.odd = odd;
+    pen.a = (point){ q[-6], q[-5] };
+    pen.b = pen.p = (point){ q[-3], q[-2] };
+    pen.d = (point){ ux * k, uy * k };
+    pen.nb = (point){ h * pen.d.y, -h * pen.d.x };
+    pen.l = l;
+
+    return i;
+}
+
+/* the line through the first n of the stored points, except its start and its end */
+static void pen_points(int n)
+{
+    const bool quick = g.near && g.flat && pen.h * largest_scale(g.m) < 8;
+    for (int i = 1; i < n; i++) {
+        if (quick && pgx_v.pts[3 * i - 1] != 0) {
+            i = along_curve(i, n);
+            if (i >= n) break;
+        }
+        pen_line(PTS(i), pgx_v.pts[3 * i - 1] != 0);
+    }
+}
+
 static PGX_THREAD_LOCAL struct { float phase, first, total; } dash;    /* position in the pattern at the start of the next part */
 
 /* Where the line from a in direction d, with everything the pen draws around it, touches the visible pixels */
@@ -1411,6 +1469,16 @@ static void seen(point a, point d, float *from, float *to)
     }
 }
 
+/* a dash inside one chord, without caps: from there to there on the line from a in direction d */
+static void whole_dash(point a, point d, float from, float to)
+{
+    const float *m = g.m, x = m[0] * a.x + m[1] * a.y + m[2], y = m[3] * a.x + m[4] * a.y + m[5], dx = m[0] * d.x + m[1] * d.y, dy = m[3] * d.x + m[4] * d.y;
+    const float ex = pen.h * (m[0] * d.y - m[1] * d.x), ey = pen.h * (m[3] * d.y - m[4] * d.x), x0 = x + from * dx, y0 = y + from * dy, x1 = x + to * dx, y1 = y + to * dy;
+    if (!(to > from)) return;
+
+    POLY(4, PGX_DRAW_QUAD | g.aa, x0 + ex, y0 + ey, x1 + ex, y1 + ey, x1 - ex, y1 - ey, x0 - ex, y0 - ey);
+}
+
 static void stroke_part(bool closed)
 {
     int n = pgx_v.npts;
@@ -1423,7 +1491,7 @@ static void stroke_part(bool closed)
     }
     if (dash.total <= 0) {
         pen_start(PTS(0), closed && n > 2);
-        for (int i = 1; i < n; i++) pen_line(PTS(i), pgx_v.pts[3 * i - 1] != 0);
+        pen_points(n);
         pen_stop((point){ 1, 0 });
         pgx_v.npts = 0;
         return;
@@ -1442,7 +1510,7 @@ static void stroke_part(bool closed)
     if (skip && ahead >= len) {                                 /* one dash covers everything */
         dash.phase = fmodf(dash.phase + len, dash.total);
         pen_start(PTS(0), true);
-        for (int i = 1; i < n; i++) pen_line(PTS(i), pgx_v.pts[3 * i - 1] != 0);
+        pen_points(n);
         pen_stop((point){ 1, 0 });
         pgx_v.npts = 0;
         return;
@@ -1455,6 +1523,7 @@ static void stroke_part(bool closed)
             if (!on) { pen_start(PTS(0), false); on = true; }
             left = ahead;
         }
+        const bool plain = !pass && g.near && g.flat && pgx_v.cap0 == PGX_VG_CAP_BUTT && pgx_v.cap1 == PGX_VG_CAP_BUTT;
         for (int i = 1; i < n; i++) {
             point a = PTS(i - 1), b = PTS(i);
             float l = pgx_i_len(b.x - a.x, b.y - a.y), at = 0;
@@ -1462,6 +1531,7 @@ static void stroke_part(bool closed)
             dir = (point){ (b.x - a.x) / l, (b.y - a.y) / l };
             bool smooth = pgx_v.pts[3 * i - 1] != 0;
             float in = 0, out = l;                              /* the part of the chord that can be visible */
+            float from = -1;                                    /* where the current dash began in this chord; -1 = before it */
             if (!pass && !g.inside && l > 2 * dash.total) seen(a, dir, &in, &out);
             while (l - at > left) {
                 if (in - at > dash.total + left || (at > out && l - at > dash.total + left)) {      /* whole periods that nobody sees */
@@ -1471,11 +1541,12 @@ static void stroke_part(bool closed)
                 at += left;
                 point c = { a.x + dir.x * at, a.y + dir.y * at };
                 if (pass) { pen_line(c, smooth); pen_stop(dir); goto done; }
-                if (on) { if (skipped >= ahead || !skip) { pen_line(c, smooth); pen_stop(dir); } skipped = ahead; }
+                if (on && from >= 0 && plain) whole_dash(a, dir, from, at);
+                else if (on) { if (skipped >= ahead || !skip) { pen_line(c, smooth); pen_stop(dir); } skipped = ahead; }
                 k = (int)((size_t)(k + 1) % nd);
                 left = pgx_v.dash[k];
                 on = !on;
-                if (on) pen_start(c, false);
+                if (on) { from = at; pen_start(c, false); }
                 smooth = false;
                 if (++turns > 20000) goto done;                 /* a pattern far too small to be seen */
             }
@@ -1524,8 +1595,7 @@ static void stroke(const pgx_v_shape *s, const float *m, float width)
     static const sink k = { stroke_move, stroke_line, stroke_quad, stroke_cubic, stroke_close };
     take_matrix(m);
     pen.h = 0.5f * width;
-    float r = pen.h * largest_scale(m);
-    pen.round = r > g.tol ? 2 * acosf(1 - g.tol / r) : 1.6f;
+    pen.round = 0;
     dash.total = 0;
     dash.phase = dash.first = 0;
     size_t nd = pgx_v.dashes & ~(size_t)1;
