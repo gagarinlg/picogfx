@@ -71,7 +71,7 @@ static bool gradient(bytes t, pgx_v_paint *q)
         uint32_t v = u32(colors + 4 + 4 * i);
         c[i] = (pgx_color_var_t){ (float)(v & 255), (float)(v >> 8 & 255), (float)(v >> 16 & 255), (float)(v >> 24) };
     }
-    pgx_vg_grad_set_accurate(pgx_v.tsvg_grad, (int)n, floats(stops), c);
+    pgx_vg_grad_set(pgx_v.tsvg_grad, (int)n, (float *)(uintptr_t)floats(stops), c);
     q->grad = pgx_v.tsvg_grad;
     q->wrap = (uint8_t)(byte(t, 7, 0) & 0xc);
     if (q->wrap == PGX_TEX_BORDER) q->wrap = PGX_TEX_CLAMP;
@@ -95,20 +95,27 @@ static bool paint(bytes t, pgx_v_paint *q)
     return !g || gradient(g, q);
 }
 
-static void stroke_style(bytes t)
+static void default_style(void)
 {
     pgx_v.cap0 = pgx_v.cap1 = PGX_VG_CAP_BUTT;
     pgx_v.join = PGX_VG_JOIN_BEVEL;
     pgx_v.miter = 4;
     pgx_v.dashes = 0;
+}
+
+static void stroke_style(bytes t)
+{
     if (!t) return;
-    int j = byte(t, 0, 0), c = byte(t, 1, 0);
+
+    const int j = byte(t, 0, 0), c = byte(t, 1, 0);
     if (pgx_v.tsvg_off != PGX_VG_TSVG_DISABLE_JOINS && j < (int)PGX_VG_JOIN_MAX) pgx_v.join = (uint8_t)j;
     if (pgx_v.tsvg_off != PGX_VG_TSVG_DISABLE_CAPS && c < (int)PGX_VG_CAP_MAX) pgx_v.cap0 = pgx_v.cap1 = (uint8_t)c;
     pgx_v.miter = number(t, 2, 4);
-    bytes d = target(t, 3), n = field(t, 4);
+
+    const bytes d = target(t, 3), n = field(t, 4);
+    pgx_v.dashes = 0;
     if (d && n && pgx_v.tsvg_off != PGX_VG_TSVG_DISABLE_DASHING) {
-        uint32_t k = u32(n);
+        const uint32_t k = u32(n);
         pgx_vg_stroke_set_dash_pattern(floats(d), k < length(d) ? k : length(d));
         pgx_v.dash_phase = number(t, 5, 0);
     }
@@ -141,7 +148,7 @@ static void draw(bytes s, const float *outer, const pgx_v_paint *q)
             if (rx > 0 || ry > 0) pgx_vg_draw_rounded_rect(number(d, 1, 0), number(d, 2, 0), number(d, 7, 0), number(d, 8, 0), rx > 0 ? rx : ry, ry > 0 ? ry : rx, t, h);
             else pgx_vg_draw_rect(number(d, 1, 0), number(d, 2, 0), number(d, 7, 0), number(d, 8, 0), t, h);
             break;
-        case 2: if (pgx_v.rule == PGX_VG_STROKE) pgx_vg_draw_line(number(d, 3, 0), number(d, 4, 0), number(d, 5, 0), number(d, 6, 0), t, h); break;
+        case 2: pgx_vg_draw_line(number(d, 3, 0), number(d, 4, 0), number(d, 5, 0), number(d, 6, 0), t, h); break;
         case 3: pgx_vg_draw_ellipse(number(d, 12, 0), number(d, 13, 0), rx, ry, t, h); break;
         case 4: pgx_vg_draw_circle(number(d, 12, 0), number(d, 13, 0), number(d, 11, 0), t, h); break;
         default: break;
@@ -149,37 +156,62 @@ static void draw(bytes s, const float *outer, const pgx_v_paint *q)
         pgx_v.has_global = global;
     }
     if (x && target(x, 3)) {
-        float size = pgx_v.font_size, scale = pgx_v.font_scale;
         matrix(x, 4, outer, m);
         pgx_vg_set_font_size(number(x, 2, 12));
-        pgx_v_text(q, (const char *)target(x, 3) + 4, number(x, 0, 0), number(x, 1, 0), m);
-        pgx_v.font_size = size;
-        pgx_v.font_scale = scale;
+        pgx_v_text(q, (const char *)target(x, 3) + 4, number(x, 0, 0), number(x, 1, 0) - (float)pgx_vg_get_ascender_pt() + pgx_v.font->ascender * pgx_v.font_scale, m);
     }
 }
 
-void pgx_vg_draw_tsvg(const void *buffer)
+/* apart: every line without a style has the default one */
+static void draw_file(const void *buffer, bool apart)
 {
-    bytes r = root(buffer), list = r ? target(r, 0) : 0;
+    const bytes r = root(buffer), list = r ? target(r, 0) : 0;
     if (!list) return;
+
     float outer[9], global[9];
     pgx_v_total(0, global);
     matrix(r, 3, global, outer);
-    pgx_v_context old = pgx_v;
+    const uint32_t blend = pgx_v.blend;
+    const uint8_t rule = pgx_v.rule;
+    pgx_v.blend = PGX_BL_SRC_OVER | PGX_BLOP_SRC_PREMULT;
+
     for (uint32_t i = 0; i < length(list); i++) {
-        bytes e = list + 4 + 4 * i, s = e + u32(e), fill = target(s, 1), line = target(s, 2);
+        const bytes e = list + 4 + 4 * i, s = e + u32(e), fill = target(s, 1), line = target(s, 2);
         pgx_v_paint q;
         if (fill && paint(fill, &q)) {
             pgx_v.rule = byte(s, 3, 0) ? PGX_VG_FILL_NON_ZERO : PGX_VG_FILL_EVEN_ODD;
             draw(s, outer, &q);
         }
+
         if (line && number(line, 3, 1) > 0 && paint(line, &q)) {
+            const bytes style = target(s, 6);
             pgx_v.rule = PGX_VG_STROKE;
             pgx_v.width = number(line, 3, 1);
-            stroke_style(target(s, 6));
+            if (apart && !style) default_style();
+            stroke_style(style);
             draw(s, outer, &q);
         }
     }
-    pgx_v.rule = old.rule; pgx_v.width = old.width; pgx_v.cap0 = old.cap0; pgx_v.cap1 = old.cap1; pgx_v.join = old.join; pgx_v.miter = old.miter;
-    pgx_v.dash = old.dash; pgx_v.dashes = old.dashes; pgx_v.dash_phase = old.dash_phase;
+
+    pgx_v.blend = blend;
+    pgx_v.rule = rule;
+}
+
+void pgx_vg_draw_tsvg(const void *buffer) { draw_file(buffer, false); }
+
+void pgx_vg_draw_tsvg_isolated(const void *buffer)
+{
+    const pgx_v_context old = pgx_v;
+    draw_file(buffer, true);
+
+    pgx_v.width = old.width;
+    pgx_v.cap0 = old.cap0;
+    pgx_v.cap1 = old.cap1;
+    pgx_v.join = old.join;
+    pgx_v.miter = old.miter;
+    pgx_v.dash = old.dash;
+    pgx_v.dashes = old.dashes;
+    pgx_v.dash_phase = old.dash_phase;
+    pgx_v.font_size = old.font_size;
+    pgx_v.font_scale = old.font_scale;
 }

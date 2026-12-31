@@ -1038,9 +1038,12 @@ static bool paint(const pgx_v_paint *q, const float *m, float alpha, painting *p
 
     if (q->type == PGX_VG_PAINT_COLOR) {
         p->fill = scale_alpha(q->color, pgx_i_minf(1, q->opacity));
-        if (p->premultiply) p->fill = scale_rgb(p->fill);
-        if (alpha < 1) p->fill = scale_all(p->fill, alpha);     /* of a thin line */
-        p->premultiply = false;
+        if (alpha < 1) {
+            p->fill = scale_all(p->fill, alpha);                /* of a thin line; the program multiplies by the lower alpha once more */
+        } else if (p->premultiply) {
+            p->fill = scale_rgb(p->fill);
+            p->premultiply = false;
+        }
         return true;
     }
     p->texel = true;
@@ -1152,7 +1155,13 @@ static bool paint_program(const painting *q, uint8_t rule, int how)
     int T = 0, K = 1, F = 2, G = 3;     /* texel or colour, coverage, target, free */
     const uint32_t modulate = q->modulate ? HI(0, 0, 0, 0, 0, 0, A_MUL, 0, 0, 5, 0) : 0;
     if (how == 0) {
-        if (!q->texel) { put(&p, LO_IDLE, HI_R0); run_program(&p, 0, 0); pgx_i_set(PGX_REG_ROP, q->rop); return true; }
+        if (!q->texel) {
+            put(&p, LO_IDLE, q->premultiply ? HI(C_MAD, 0, 0, 1, ZERO, 0, A_COPY, 0, 0, 0, 0) : HI_R0);
+            run_program(&p, 0, 0);
+            pgx_i_set(PGX_REG_ROP, q->rop);
+            return true;
+        }
+
         code = CODE_PRELOAD(1, 0, 0);
         if (q->lookup) put(&p, LO_READ_R(2, 0, 0), 0);
         if (modulate) put(&p, LO_IDLE, modulate);
@@ -1676,6 +1685,7 @@ static PGX_THREAD_LOCAL struct {
     bool    placed;                     /* points are transformed before curves are divided */
     bool    outline;                    /* of a shape: its curves and lines meet without corners */
     bool    seamless;                   /* that includes its start */
+    bool    loop;                       /* a shape with dashes: they have their caps where its end meets its start, and a corner */
 } pen;
 
 enum { LONG_SIDES = PGX_AA_E0 | PGX_AA_E2, START_SIDE = PGX_AA_E3, END_SIDE = PGX_AA_E1, OUTER_SIDES = PGX_AA_E1 | PGX_AA_E2, CAP_SIDES = PGX_AA_E1 | PGX_AA_E2 | PGX_AA_E3 };
@@ -1847,13 +1857,14 @@ static void round_join(const segment_t *a, const segment_t *b)
 
 /* On which side do the lines leave a gap? Not on that side whose corners the other line covers. As areas are cut to whole pixels, the
    original library misses this for some thin lines and draws the miter on the wrong side. */
-static bool gap_on_right(const segment_t *a, const segment_t *b, const point *tip)
+static bool gap_on_right(const segment_t *a, const segment_t *b)
 {
     if (covers(b, left_of(a->b, a->n)) || covers(a, left_of(b->a, b->n))) return true;
     if (covers(b, right_of(a->b, a->n)) || covers(a, right_of(b->a, b->n))) return false;
 
-    /* Both are too short to cover anything. */
-    return (tip->x - right_of(a->b, a->n).x) * (tip->x - b->a.x) < 0;
+    /* The lines do not touch, for example because one begins with a gap. */
+    const float y = left_of(a->b, a->n).y;
+    return (right_of(a->b, a->n).y < y) == (y < left_of(b->a, b->n).y);
 }
 
 /* Corners of a miter: the outer sides of both lines meet in its tip. The limit applies to its length from there to where the inner sides
@@ -1866,7 +1877,7 @@ static bool miter(const segment_t *a, const segment_t *b, point *v)
     if (!crossing(right_of(a->a, a->m), ar, br, right_of(b->b, b->n), &r)) return false;
     if (near_length(l.x - r.x, l.y - r.y) > pgx_v.miter * 2 * pen.h) return false;
 
-    const bool right = gap_on_right(a, b, &r);
+    const bool right = gap_on_right(a, b);
     if (!joint(a, b, right, &v[0])) return false;
 
     v[1] = right ? ar : al;
@@ -2189,6 +2200,7 @@ static void dashed_part(int n, bool closed)
     /* Also if the path ends in a gap: then the cap gets drawn twice, which is visible with translucent colours only. */
     if (!ends && !closed) cap(before.b, &before, true, pgx_v.cap1);
     cap(first.a, &first, false, pgx_v.cap0);
+    if (pen.loop && reaches) join(&before, &first, false);
 }
 
 static void stroke_part(bool closed)
@@ -2417,21 +2429,25 @@ static void add_thin(const pgx_v_shape *s, const float *m)
 /* the ROP alone can do it; otherwise the opacity needs the program that also mixes with the target */
 static bool simple_blend(const pgx_v_paint *q, float alpha) { return q && (q->opacity * alpha > 0.999f || mixes((int)(pgx_v.blend & 15), (int)(pgx_v.blend >> 8 & 15))); }
 
-/* Programs of strokes that need no stencil. The pieces are painted one over the other, and the ROP only smoothes their edges. */
+/* Programs of strokes that need no stencil. The pieces are painted one over the other, and the ROP only smoothes their edges. The colour is
+   already multiplied by its alpha if the mode asks for that; like in the original library, that happens again here unless the mode is
+   "source over". */
 static void direct_program(uint32_t mode, bool opaque)
 {
     const uint32_t fs = mode & 15, fd = mode >> 8 & 15;
-    if (fd == PGX_BF_ZERO && fs == PGX_BF_ONE) opaque = true;
-    pgx_word w[2];
+    const bool again = mode & PGX_BLOP_SRC_PREMULT && (fs != PGX_BF_ONE || fd != PGX_BF_INVSRCALPHA);
+    const uint32_t premultiply = HI(C_MAD, 0, 0, 1, ZERO, 0, A_COPY, 0, 0, 0, 0);
+    pgx_word w[3];
     int n = 0, source = 0, fc, fa;
 
     pgx_i_set(PGX_REG_ROP, 1);
-    if (opaque) {
-        w[n++] = (pgx_word){ LO_OUT, HI_END | HI_R0 };
+    if (opaque || (fd == PGX_BF_ZERO && fs == PGX_BF_ONE)) {
+        w[n++] = (pgx_word){ LO_OUT, HI_END | (again ? premultiply : HI_R0) };
         pgx_i_code(CODE(pgx_i_program(w, n)));
         return;
     }
 
+    if (again) w[n++] = (pgx_word){ LO_IDLE, premultiply };
     if (fs != PGX_BF_ONE) {
         pgx_i_factor(fs, 0, 1, &fc, &fa);
         w[n++] = (pgx_word){ LO_IDLE, HI(1, 0, fc & 15, fc >> 4, 4, 2, 3, 0, fa, 0, 2) };                 /* r2 = source * factor */
@@ -2722,10 +2738,13 @@ static bool paints_directly(const float *m, const pgx_v_paint *q, const float *b
 }
 static bool direct(const float *m, const pgx_v_paint *q, const float *box) { return pgx_v.rule != PGX_VG_STROKE && paints_directly(m, q, box); }
 
+/* Colours of gradients and textures are only multiplied by their alpha behind the stencil, except in rectangles. */
+static bool premultiplies(const pgx_v_paint *q) { return q->type != PGX_VG_PAINT_COLOR && pgx_v.blend & PGX_BLOP_SRC_PREMULT; }
+
 /* The best quality goes through the stencil for all but rectangles. */
 static bool fills_directly(const float *m, const pgx_v_paint *q, const float *box)
 {
-    return !(pgx_v.quality & PGX_VG_QUALITY_MAXIMUM) && direct(m, q, box);
+    return !(pgx_v.quality & PGX_VG_QUALITY_MAXIMUM) && !premultiplies(q) && direct(m, q, box);
 }
 
 
@@ -2761,13 +2780,23 @@ uint32_t pgx_vg_draw_path_perspective(PGX_VG_PATH_HANDLE path, PGX_VG_PAINT_HAND
    pieces overlap. */
 static bool strokes_directly(const float *m, const pgx_v_paint *q, const float *box, bool overlaps, bool *thin, float *alpha)
 {
-    if (pgx_v.exact_thin || !paints_directly(m, q, box)) return false;
+    if (pgx_v.exact_thin || (overlaps && premultiplies(q)) || !paints_directly(m, q, box)) return false;
 
     *thin = thin_line_width(m, pgx_v.width, alpha);
     if (!*thin) *alpha = 1;
 
     const bool clear = q->type == PGX_VG_PAINT_COLOR && q->color >> 24 != 255;
-    return *thin || !overlaps || !clear || (pgx_v.blend & 0xf0f) != PGX_BL_SRC_OVER;
+    return (*thin && !(clear && overlaps && pgx_v.blend & PGX_BLOP_SRC_PREMULT)) || !overlaps || !clear || (pgx_v.blend & 0xf0f) != PGX_BL_SRC_OVER;
+}
+
+/* An outline with dashes; the path ends at its start, but is not closed. */
+static uint32_t draw_dashed_outline(const pgx_v_shape *s, const float *box, const float *m, const pgx_v_paint *q)
+{
+    pen.loop = true;
+    const uint32_t error = pgx_v_draw(s, box, m, q, PGX_VG_STROKE);
+    pen.loop = false;
+
+    return error;
 }
 
 /* A path that is the outline of one of the shapes. Without stencil the original library uses the join only at the start of a rounded
@@ -2816,7 +2845,7 @@ uint32_t pgx_vg_draw_rect(float x, float y, float w, float h, pgx_matrix3x3_t m,
         return draw_shape(box, t, 0, q, 1);
     }
 
-    if (pgx_v.rule == PGX_VG_STROKE && paints_directly(t, q, box)) {
+    if (pgx_v.rule == PGX_VG_STROKE && !pgx_v.dashes && paints_directly(t, q, box)) {
         float alpha = 1;
         const bool thin = pgx_v_thin(t, pgx_v.width, &alpha);
         round_shape(SHAPE_FRAME, x, y, 0, 0);
@@ -2824,6 +2853,17 @@ uint32_t pgx_vg_draw_rect(float x, float y, float w, float h, pgx_matrix3x3_t m,
         shape.h = h;
         shape.width = pgx_v.width;
         return draw_shape(box, t, 0.5f * shape.width + 1, q, thin ? alpha : 1);
+    }
+
+    if (pgx_v.rule == PGX_VG_STROKE && pgx_v.dashes) {
+        static const uint8_t around[5] = { PGX_VG_PRIM_MOVE, PGX_VG_PRIM_HLINE, PGX_VG_PRIM_VLINE, PGX_VG_PRIM_HLINE, PGX_VG_PRIM_VLINE };
+        const float e[6] = { x, y, x + w, y + h, x, y };
+        const pgx_v_shape o = { around, 5, e, 6, 1, 1, 0, 0 };
+        const uint8_t join = pgx_v.join;
+        pgx_v.join = PGX_VG_JOIN_MITER;                         /* rectangles always have corners */
+        const uint32_t error = draw_dashed_outline(&o, box, t, q);
+        pgx_v.join = join;
+        return error;
     }
 
     return pgx_v_draw(&s, box, t, q, pgx_v.rule);
@@ -2855,6 +2895,15 @@ uint32_t pgx_vg_draw_rounded_rect(float x, float y, float w, float h, float rx, 
     const float kx = ROUND * rx, ky = ROUND * ry, xr = x + w, yb = y + h, x1 = x + rx, x2 = x + (w - rx), y1 = y + ry, y2 = y + (h - ry);
     const float d[29] = { x, y1, x, y1 - ky, x1 - kx, y, x1, y, x2, x2 + kx, y, xr, y1 - ky, xr, y1, y2, xr, y2 + ky, x2 + kx, yb, x2, yb, x1, x1 - kx, yb, x, y2 + ky, x, y2 };
     const pgx_v_shape s = { seg, 9, d, 29, 1, 1, 0, 0 };
+    if (pgx_v.rule == PGX_VG_STROKE && pgx_v.dashes) {
+        /* dashes begin at the upper side */
+        static const uint8_t from_top[9] = { PGX_VG_PRIM_MOVE, PGX_VG_PRIM_HLINE, PGX_VG_PRIM_BEZIER_CUBIC, PGX_VG_PRIM_VLINE, PGX_VG_PRIM_BEZIER_CUBIC,
+                                             PGX_VG_PRIM_HLINE, PGX_VG_PRIM_BEZIER_CUBIC, PGX_VG_PRIM_VLINE, PGX_VG_PRIM_BEZIER_CUBIC };
+        const float e[30] = { x1, y, x2, x2 + kx, y, xr, y1 - ky, xr, y1, y2, xr, y2 + ky, x2 + kx, yb, x2, yb, x1, x1 - kx, yb, x, y2 + ky, x, y2, y1,
+                              x, y1 - ky, x1 - kx, y, x1, y };
+        const pgx_v_shape o = { from_top, 9, e, 30, 1, 1, 0, 0 };
+        return draw_dashed_outline(&o, box, t, q);
+    }
     if (pgx_v.rule == PGX_VG_STROKE) return draw_outline(&s, box, t, q, true);
 
     return pgx_v_draw(&s, box, t, q, pgx_v.rule);
@@ -2874,7 +2923,10 @@ static uint32_t ellipse(float cx, float cy, float rx, float ry, const float *m, 
         return draw_shape(box, m, 0, q, 1);
     }
 
-    if (pgx_v.rule == PGX_VG_STROKE) return draw_outline(&s, box, m, q, true);
+    if (pgx_v.rule == PGX_VG_STROKE) {
+        const pgx_v_shape open = { seg, 5, d, 26, 1, 1, 0, 0 };
+        return pgx_v.dashes ? draw_dashed_outline(&open, box, m, q) : draw_outline(&s, box, m, q, true);
+    }
 
     return pgx_v_draw(&s, box, m, q, pgx_v.rule);
 }
