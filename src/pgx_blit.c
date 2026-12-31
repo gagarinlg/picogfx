@@ -258,40 +258,67 @@ void pgx_interpolate_texture(float x0, float y0, float w0, float tx0, float ty0,
 /* ------------------------------------------------------------------ transitions */
 static void show(pgx_tex_t t, uint32_t mode) { pgx_set_blend(mode, PGX_TEX0, t, PGX_NOTEX); }
 
-static void black(int w, int h) { pgx_set_blend_fill(PGX_BL_SRC); pgx_fill_rect(0, 0, w, h, 0xff000000u); }
+/* The background is transparent black, as in the original library. */
+static void clear_area(int width, int height)
+{
+    pgx_set_blend_fill(PGX_BL_SRC);
+    pgx_fill_rect(0, 0, width, height, 0);
+}
 
 void pgx_transition_linear_hor(pgx_tex_t left, pgx_tex_t right, uint32_t mode, float step, int width)
 {
-    int x = pgx_i_round(step * (float)width);
-    if (x > 0) { show(left, mode); pgx_blit(x - width, 0); }
-    if (x < width) { show(right, mode); pgx_blit(x, 0); }
+    const int x = (int)(step * (float)width);
+
+    show(left, mode);
+    pgx_blit(x - width, 0);
+    show(right, mode);
+    pgx_blit(x, 0);
 }
 
 void pgx_transition_linear_ver(pgx_tex_t up, pgx_tex_t down, uint32_t mode, float step, int height)
 {
-    int y = pgx_i_round(step * (float)height);
-    if (y > 0) { show(up, mode); pgx_blit(0, y - height); }
-    if (y < height) { show(down, mode); pgx_blit(0, y); }
+    const int y = (int)(step * (float)height);
+
+    show(up, mode);
+    pgx_blit(0, y - height);
+    show(down, mode);
+    pgx_blit(0, y);
 }
 
 /* Two faces of a cube, or of a room seen from the inside. Seen from above, the corners A, B, C are turned by step * 90 degrees;
-   the first image is on A-B, the second on B-C. A face seen from the front has its natural size. The camera is one edge length in front of it
-   for the cube and two for the room. The turning cube reaches beyond the area; set a clip rectangle if that matters. */
+   the first image is on A-B, the second on B-C. A face seen from the front has its natural size: the camera is one edge length in front of
+   it for the cube and two in front of the opposite one for the room. The turning cube reaches beyond the area; set a clip rectangle if that
+   matters. */
 static void cube(pgx_tex_t first, pgx_tex_t second, uint32_t mode, float step, int width, int height, bool vertical, bool inner)
 {
-    if (step <= 0 || step >= 1) { show(step <= 0 ? second : first, mode); pgx_blit_rect_fit(0, 0, width, height); return; }
-    black(width, height);
-    float across = (float)(vertical ? width : height), half = 0.5f * (float)(vertical ? height : width), eye = (inner ? 4.0f : 2.0f) * half;
-    float c = half * pgx_cos(90.0f * step), s = half * pgx_sin(90.0f * step);
-    const float p[3] = { -c - s, s - c, c + s }, z[3] = { s - c, c + s, c - s };                /* z: towards the viewer, outside view */
-    float k[3];
-    for (int i = 0; i < 3; i++) k[i] = eye / (eye + (inner ? z[i] - half : half - z[i]));
-    for (int f = 0; f < 2; f++) {
-        float u0 = half + p[f] * k[f], u1 = half + p[f + 1] * k[f + 1], h0 = 0.5f * across * k[f], h1 = 0.5f * across * k[f + 1], m = 0.5f * across;
-        if (u1 - u0 < 0.5f) continue;
+    if (inner && (step == 0.0f || step == 1.0f)) {                                              /* one image, filling the area */
+        show(step == 0.0f ? second : first, mode);
+        pgx_blit_quad_fit(0, 0, (float)width, 0, (float)width, (float)height, 0, (float)height);
+        return;
+    }
+
+    clear_area(width, height);
+
+    const float half = 0.5f * (float)(vertical ? height : width), middle = 0.5f * (float)(vertical ? width : height);
+    const float focus = half * (inner ? 3.9996272f : 2.0f);                                    /* 1 / tan(angle / 2): 28.075 and 53.1301 degrees */
+    const float c = half * pgx_cos(90.0f * step), s = half * pgx_sin(90.0f * step);
+    const float position[3] = { -c - s, s - c, c + s }, depth[3] = { s - c, c + s, c - s };      /* depth: towards the viewer, outside view */
+    float at[3], size[3];
+
+    for (int i = 0; i < 3; i++) {
+        const float scale = focus / (3.0f * half + (inner ? depth[i] : -depth[i]));
+        at[i] = half + position[i] * scale;
+        size[i] = middle * scale;
+    }
+
+    for (int i = 0; i < 2; i++) {
+        const int f = inner ? i : 1 - i;
+        const float a = at[f], b = at[f + 1], h0 = size[f], h1 = size[f + 1];
+
+        if (!inner && b <= a) continue;                           /* seen from behind */
         show(f ? second : first, mode);
-        if (vertical) pgx_blit_quad_fit(m - h0, u0, m + h0, u0, m + h1, u1, m - h1, u1);
-        else pgx_blit_quad_fit(u0, m - h0, u1, m - h1, u1, m + h1, u0, m + h0);
+        if (vertical) pgx_blit_quad_fit(middle - h0, a, middle + h0, a, middle + h1, b, middle - h1, b);
+        else pgx_blit_quad_fit(a, middle - h0, b, middle - h1, b, middle + h1, a, middle + h0);
     }
 }
 
@@ -300,12 +327,18 @@ void pgx_transition_cube_ver(pgx_tex_t u, pgx_tex_t d, uint32_t mode, float step
 void pgx_transition_innercube_hor(pgx_tex_t l, pgx_tex_t r, uint32_t mode, float step, int w, int h) { cube(l, r, mode, step, w, h, false, true); }
 void pgx_transition_innercube_ver(pgx_tex_t u, pgx_tex_t d, uint32_t mode, float step, int w, int h) { cube(u, d, mode, step, w, h, true, true); }
 
-/* Image t, scaled by k around the centre of the area and mixed with what is there. */
-static void faded(pgx_tex_t t, float k, float alpha, int width, int height)
+/* The constant colour carries the opacity and keeps it afterwards. */
+static uint32_t opacity(float step)
 {
-    float w = (float)width * k, h = (float)height * k;
-    if (w < 1 || h < 1) return;
-    pgx_set_const_color((uint32_t)pgx_i_round(255.0f * alpha) << 24);
+    return step <= 0 ? 0 : step >= 1 ? 255u : (uint32_t)(255.0f * step);
+}
+
+/* Image t, scaled by k around the centre of the area and mixed with what is there. */
+static void faded(pgx_tex_t t, float k, uint32_t alpha, int width, int height)
+{
+    const float w = (float)width * k, h = (float)height * k;
+
+    pgx_set_const_color(alpha << 24);
     show(t, PGX_BL_SIMPLE | PGX_BLOP_MODULATE_A);
     pgx_blit_rect_fit((int)(0.5f * ((float)width - w)), (int)(0.5f * ((float)height - h)), (int)w, (int)h);
 }
@@ -313,37 +346,33 @@ static void faded(pgx_tex_t t, float k, float alpha, int width, int height)
 /* The first image slides in and appears, the second one shrinks to one half and disappears. */
 static void stack(pgx_tex_t first, pgx_tex_t second, float step, int width, int height, bool vertical)
 {
-    if (step <= 0 || step >= 1) { show(step <= 0 ? second : first, PGX_BL_SRC); pgx_blit_rect_fit(0, 0, width, height); return; }
-    uint32_t old = pgx_i.constant[1];
-    black(width, height);
-    faded(second, 1.0f - 0.5f * step, 1.0f - step, width, height);
-    pgx_set_const_color((uint32_t)pgx_i_round(255.0f * step) << 24);
+    clear_area(width, height);
+    faded(second, 1.0f - 0.5f * step, 255u - opacity(step), width, height);
+    pgx_set_const_color(opacity(step) << 24);
     show(first, PGX_BL_SIMPLE | PGX_BLOP_MODULATE_A);
-    if (vertical) pgx_blit_rect_fit(0, pgx_i_round((step - 1.0f) * (float)height), width, height);
-    else pgx_blit_rect_fit(pgx_i_round((step - 1.0f) * (float)width), 0, width, height);
-    pgx_set_const_color(old);
+    if (vertical) pgx_blit(0, (int)(step * (float)height) - height);
+    else pgx_blit((int)(step * (float)width) - width, 0);
 }
+
 void pgx_transition_stack_hor(pgx_tex_t l, pgx_tex_t r, float step, int w, int h) { stack(l, r, step, w, h, false); }
 void pgx_transition_stack_ver(pgx_tex_t u, pgx_tex_t d, float step, int w, int h) { stack(u, d, step, w, h, true); }
 
+/* Both images are mixed in the program, which writes every pixel; the blend mode has no influence. */
 void pgx_transition_fade(pgx_tex_t initial, pgx_tex_t final, uint32_t mode, float step, int w, int h)
 {
-    uint32_t old = pgx_i.constant[1];
-    if (step < 1) { show(final, mode); pgx_blit_rect_fit(0, 0, w, h); }
-    if (step >= 1) { show(initial, mode); pgx_blit_rect_fit(0, 0, w, h); }
-    else if (step > 0) faded(initial, 1, step, w, h);
-    pgx_set_const_color(old);
+    (void)mode;
+    pgx_set_const_color(opacity(step) << 24);
+    pgx_set_blend(PGX_BL_SIMPLE | PGX_BLOP_MODULATE_A, PGX_TEX0, initial, final);
+    pgx_blit_rect_fit(0, 0, w, h);
 }
 
 /* The first image grows from the middle and appears, the second one shrinks to nothing and disappears. */
 void pgx_transition_fade_zoom(pgx_tex_t initial, pgx_tex_t final, uint32_t mode, float step, int w, int h)
 {
-    if (step <= 0 || step >= 1) { show(step <= 0 ? final : initial, mode); pgx_blit_rect_fit(0, 0, w, h); return; }
-    uint32_t old = pgx_i.constant[1];
-    black(w, h);
-    faded(initial, step, step, w, h);
-    faded(final, 1.0f - step, 1.0f - step, w, h);
-    pgx_set_const_color(old);
+    (void)mode;
+    clear_area(w, h);
+    faded(initial, step, opacity(step), w, h);
+    faded(final, 1.0f - step, 255u - opacity(step), w, h);
 }
 
 void pgx_transition(pgx_transition_t effect, pgx_tex_t initial, pgx_tex_t final, uint32_t mode, float step, int w, int h)

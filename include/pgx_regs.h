@@ -54,7 +54,7 @@
 #define PGX_CMD_HOLD            0xff000000u             /* wait for the preceding work, 3.1 */
 #define PGX_CMD_NOP             0x00010000u             /* 3.5 */
 #define PGX_CMD_CALL            0x00020000u
-#define PGX_CMD_RETURN          0x00040000u
+#define PGX_CMD_RETURN          0x00050000u
 
 #define PGX_DRAW_LINE           1u                      /* 7.1 */
 #define PGX_DRAW_RECT           2u

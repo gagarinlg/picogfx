@@ -342,7 +342,7 @@ static pgx_check_t look(const uint32_t *p, uint32_t n, int depth, pgx_cl_stats_t
         if (position) *position = (int)i;
         s->words += 2;
         if (s->words > 0x4000000u) return PGX_CHECK_LENGTH;                     /* a list that calls itself */
-        if (c & (PGX_CMD_RETURN | 0x80000u)) return PGX_CHECK_GOOD;
+        if (c & 0xc0000u) return PGX_CHECK_GOOD;
         if (c & PGX_CMD_NOP) { if (r == PGX_REG_CMDSIZE) return PGX_CHECK_REGISTER; continue; }
         if (r >= 0x1000u || r & 3u) return PGX_CHECK_REGISTER;
         if (c >> 24 == 0xffu) s->waits++;

@@ -9,7 +9,7 @@
 #include "pgx_internal.h"
 
 /* ------------------------------------------------------------------ formats */
-/* Bits per pixel; 0 = unknown. The block formats are handled in pgx_stride_size(). */
+/* Bits per pixel; The block formats are handled in pgx_stride_size(). */
 static int format_bits(pgx_tex_format_t f)
 {
     f &= PGX_FORMAT_MASK;
@@ -26,14 +26,24 @@ static int format_bits(pgx_tex_format_t f)
     case PGX_RGB24: case PGX_BGR24: return 24;
     case PGX_RGBX8888: case PGX_RGBA8888: case PGX_XRGB8888: case PGX_ARGB8888: case PGX_ABGR8888: case PGX_XBGR8888: case PGX_BGRA8888: case PGX_BGRX8888:
     case PGX_YUV: case PGX_Z24_8: case PGX_UV: return 32;
-    default: return 0;
+    default: return 32;                 /* like the original library */
     }
 }
 
 int pgx_format_size(pgx_tex_format_t format)
 {
-    int b = format_bits(format);
-    return b == 12 ? 2 : (b + 7) / 8;
+    const int bits = format_bits(format);
+
+    switch (format & PGX_FORMAT_MASK) {
+    case PGX_L1:
+    case PGX_A4LE:
+    case PGX_L1LE:
+    case PGX_L2LE:
+    case PGX_L4LE:
+        return 4;                       /* like the original library */
+    default:
+        return bits == 12 ? 2 : (bits + 7) / 8;
+    }
 }
 
 /* bytes of a line; for the block formats bytes of a row of blocks */
@@ -42,7 +52,7 @@ int pgx_stride_size(pgx_tex_format_t format, pgx_tex_mode_t wrap_mode, int width
     switch (format & PGX_FORMAT_MASK) {
     case PGX_TSC4: return (width + 3) / 4 * 8;
     case PGX_TSC6: case PGX_TSC6A: case PGX_TSC6AP: return (width + 3) / 4 * 12;
-    case PGX_TSC12: case PGX_TSC12A: return (width + 1) / 2 * 6;
+    case PGX_TSC12: case PGX_TSC12A: return ((wrap_mode & PGX_TEX_MORTON_ORDER ? (width + 3) & ~3 : width) + 1) / 2 * 6;
     default: break;
     }
     if (wrap_mode & PGX_TEX_MORTON_ORDER) width = (width + 3) & ~3;
@@ -242,11 +252,10 @@ static void general_blend(uint32_t mode, pgx_tex_t dst_tex, pgx_tex_t fg, pgx_te
     const bool unread = !complete && fg == PGX_NOTEX && mode & (PGX_BLOP_STENCIL_XY | PGX_BLOP_STENCIL_TXTY);
     if (!complete) mode = like_original(mode, bg != PGX_NOTEX || mode & PGX_BLOP_NO_USE_ROPBL);
 
-    if (pgx_i.overdraw) {
-        static const pgx_word shade = { LO_OUT, HI_END | 1u << 28 | 18u | 1u << 18 | 1u << 19 };         /* out = 0.125 */
-        b.w[b.n++] = shade;
-        rop = PGX_BL_ADD;
-        goto done;
+    if (pgx_i.overdraw) {                                                               /* every image becomes a fill with this colour */
+        pgx_set_raster_color(0x20202020u);
+        plain_blend(PGX_BL_ADD, out, PGX_NOTEX);
+        return;
     }
     /* what to read */
     int index = mode & PGX_BLOP_LUT ? 2 : 0;
@@ -331,7 +340,6 @@ static void general_blend(uint32_t mode, pgx_tex_t dst_tex, pgx_tex_t fg, pgx_te
     if (spare == 0 && !(mode & (PGX_BLOP_STENCIL_XY | PGX_BLOP_STENCIL_TXTY))) pgx_i_busy(b.w, b.n);
     b.w[b.n - 1].hi |= HI_END;
     rop |= mode & (PGX_BLOP_DST_CKEY | PGX_BLOP_DST_CKEY_NEG);
-done:
     if (fg == PGX_NOTEX && !(mode & PGX_BLOP_STENCIL_TXTY)) pgx_i_set(PGX_REG_MATMULT, PGX_MATMULT_TRANSLATE);
     for (int i = 0; i < b.n; i++) pgx_i.prog[i] = b.w[i];
     pgx_i.prog_n = b.n;

@@ -41,6 +41,11 @@ CALLS = {
     'blit_tri_uv': (p, p, f(0.5, 2), p, p, f(0.5, 2), p, p, f(0.5, 2), f(0, 64), f(0, 64), f(0, 64), f(0, 64), f(0, 64), f(0, 64)),
 }
 BL_SRC, BL_SIMPLE = 1, 0x504
+T1, T2, MODE, STEP, SIZE = i(1, 1), i(2, 2), lambda: R.choice([1, 0x504, 0x501]), f(0, 1), i(40, 64)
+def step(): return R.choice([0., 1., R.random(), R.random(), R.random(), R.random(), -.25, 1.25])
+for n in ('linear_hor', 'linear_ver'): CALLS['transition_' + n] = (T1, T2, MODE, step, SIZE)
+for n in ('cube_hor', 'cube_ver', 'innercube_hor', 'innercube_ver', 'fade', 'fade_zoom'): CALLS['transition_' + n] = (T1, T2, MODE, step, SIZE, SIZE)
+for n in ('stack_hor', 'stack_ver'): CALLS['transition_' + n] = (T1, T2, step, SIZE, SIZE)
 CULL, AA, GRAD = os.environ.get('CULL'), os.environ.get('AA'), os.environ.get('GRAD')
 
 class Program:
@@ -60,6 +65,8 @@ class Program:
         if name.startswith('blit'):
             self.call('bind_src_tex', (m.sym['test_mem'] + 0x14000, 64, 64, 1, -1, 0))
             self.call('set_blend', (blend, 0, 1, -1))
+        if name.startswith('transition'):
+            for unit, at in (1, 0x14000), (2, 0x10000): self.call('bind_tex', (unit, m.sym['test_mem'] + at, 64, 64, 1, -1, 1))
         self.call('tri_cull', (cull,))
         self.call('enable_aa', [aa >> k & 1 for k in range(4)])
         if GRAD:
