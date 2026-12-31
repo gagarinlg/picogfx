@@ -180,6 +180,7 @@ static PGX_THREAD_LOCAL struct {
     bool     open;
     uint32_t aa;
     uint32_t step[2];           /* CODEPTR for adding and subtracting */
+    bool     inverting;         /* even-odd rule without vector unit: every triangle inverts the stencil, which so holds the coverage */
     uint32_t lost;
     int      gradient;
     /* direct drawing */
@@ -367,6 +368,25 @@ static bool distances(void)
     return true;
 }
 
+/* Without vector unit: coverage for each value of the stencil, min(|s - 0x80| * 16, 255), read as a palette;
+   hence the order, see table() */
+static bool coverages(void)
+{
+    if (pgx_v.cover.base_virt) return true;
+    pgx_v.cover = pgx_buffer_create(256);
+    uint8_t *p = pgx_buffer_map(&pgx_v.cover);
+    if (!pgx_v.cover.base_virt || !p) return false;             /* then by calculation */
+    for (int i = 0; i < 256; i++) p[(i & 15) << 4 | i >> 4] = (uint8_t)pgx_i_min(16 * (i < 128 ? 128 - i : i - 128), 255);
+    pgx_buffer_flush(&pgx_v.cover);
+    pgx_buffer_unmap(&pgx_v.cover);
+    return true;
+}
+static void bind_coverages(void)
+{
+    const pgx_i_tex t = { (uint32_t)pgx_v.cover.base_phys, PGX_A8, PGX_FILTER_PS | PGX_TEX_REPEAT, 256, 1, 256 };
+    pgx_i_tex_regs(2, &t);
+}
+
 /* ------------------------------------------------------------------ paint */
 typedef struct {
     bool     texel, lookup;     /* r0 comes from texture 1; and is an index into texture 2 */
@@ -493,7 +513,8 @@ static void coverage_words(program *p, uint8_t rule, bool texel, bool lookup, bo
     if (target) p->w[first].lo = LO_READ_XY(0, 2);                      /* r2 = target */
 }
 
-/* Program for the paint. how: 0 no coverage, 1 alpha of texture 3, 2 stencil without vector unit. false = too long */
+/* Program for the paint. how: 0 no coverage, 1 alpha of texture 3, 2 stencil without vector unit, 3 the same with the table of coverages.
+   false = too long */
 static bool paint_program(const painting *q, uint8_t rule, int how)
 {
     program p;
@@ -528,11 +549,13 @@ static bool paint_program(const painting *q, uint8_t rule, int how)
         if (q->texel) {
             code = CODE_PRELOAD(1, 0, 0);
             put(&p, LO_READ_XY(3, 1), 0);
+            if (how == 3) put(&p, LO_READ_R(2, 1, 1), 0);
             if (q->lookup) put(&p, LO_READ_R(2, 0, 0), 0);
             if (q->lerp) p.w[p.n++] = (pgx_word){ LO_READ_XY(0, 2), 0 };
             if (q->premultiply || mod) put(&p, LO_IDLE, HI(q->premultiply ? C_MAD : 0, 0, 0, 1, ZERO, 0, mod ? A_MUL : 0, 0, 1, 5, 1));
         } else {
             code = CODE_PRELOAD(3, 1, 1);
+            if (how == 3) put(&p, LO_READ_R(2, 1, 1), 0);
             if (q->lerp) put(&p, LO_READ_XY(0, 2), 0);
         }
     }
@@ -635,9 +658,20 @@ static void convert(uint8_t rule, const pgx_img_obj_t *mask)
         put(&p, LO_IDLE, mask ? HI(C_MAD, 3, 1, 1, ZERO, 0, 0, 0, 0, 0, 0) : HI(C_B, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0));
         run_program(&p, mask ? CODE_PRELOAD(1, 0, 0) : 0, 0);
     } else {
-        coverage_words(&p, rule, mask != 0, false, false);
-        put(&p, LO_IDLE, mask ? HI(C_MAD, 0, 3, 1, ZERO, 0, 0, 0, 0, 0, 0) : HI_R0);
-        run_program(&p, CODE_PRELOAD(3, 1, 0), 0);
+        if (g.inverting || (rule == PGX_VG_FILL_NON_ZERO && coverages())) {
+            if (mask) put(&p, LO_READ_R(1, 1, 3), 0);
+            if (!g.inverting) {
+                bind_coverages();
+                put(&p, LO_READ_R(2, 0, 2), 0);
+                put(&p, LO_IDLE, HI(C_B, 0, 2, 1, 0, 0, 0, 0, 0, 0, 0));              /* r0 = coverage */
+            }
+            put(&p, LO_IDLE, mask ? HI(C_MAD, 0, 3, 1, ZERO, 0, 0, 0, 0, 0, 0) : HI_R0);
+            run_program(&p, CODE_PRELOAD(3, 1, 0), 0);
+        } else {
+            coverage_words(&p, rule, mask != 0, false, false);
+            put(&p, LO_IDLE, mask ? HI(C_MAD, 0, 3, 1, ZERO, 0, 0, 0, 0, 0, 0) : HI_R0);
+            run_program(&p, CODE_PRELOAD(3, 1, 0), 0);
+        }
     }
     draw_box();
     pgx_i_tex_regs(0, &pgx_i.tex[0]);
@@ -695,16 +729,18 @@ static bool ready_paint(const pgx_v_paint *q, const float *m)
     return q->type != PGX_VG_PAINT_GRAD_RADIAL || pgx_i_dev.radial || distances();
 }
 
-bool pgx_v_begin(const float *box, const float *m, float grow, const pgx_v_paint *q)
+static const pgx_word stencil_colour = { 0x000c0182u, 0x90280011u };            /* TEX3[pixel] = DRAW_COLOR */
+
+bool pgx_v_begin(const float *box, const float *m, float grow, const pgx_v_paint *q, uint8_t rule)
 {
     if (enter()) return false;
     if (!visible(box, m, grow) || !ready_paint(q, m)) { leave(); return false; }
-    static const pgx_word value = { 0x000c0182u, 0x90280011u };                 /* TEX3[pixel] = colour */
     pgx_i_tex s = stencil(PGX_L8);
     pgx_i_tex_regs(3, &s);
-    pgx_i_code(CODE(pgx_i_program(&value, 1)));
+    pgx_i_code(CODE(pgx_i_program(&stencil_colour, 1)));
     pgx_i_set(PGX_REG_ROP, 1);
-    pgx_i_set(PGX_REG_DRAW_COLOR, 0x80808080u);
+    g.inverting = !pgx_i_dev.vg && rule == PGX_VG_FILL_EVEN_ODD;
+    pgx_i_set(PGX_REG_DRAW_COLOR, g.inverting ? 0 : 0x80808080u);
     if (s.base & 3) { draw_box(); return true; }
     /* four bytes at once, as the GPU fills one pixel per cycle whatever its size */
     s.format = PGX_RGBA8888; s.w /= 4;
@@ -724,7 +760,12 @@ bool pgx_v_begin(const float *box, const float *m, float grow, const pgx_v_paint
 /* programs that add to the stencil: r1 = stencil, r3 = coverage */
 static void start_adding(bool stroke)
 {
-    if (pgx_i_dev.vg) {
+    if (g.inverting) {
+        g.step[0] = g.step[1] = CODE(pgx_i_program(&stencil_colour, 1));
+        pgx_i_set(PGX_REG_DRAW_COLOR, 0xffffffffu);
+        pgx_i_set(PGX_REG_ROP, PGX_BF_INVDESTCOLOR);            /* and smoothed edges mix the old value with the inverted one */
+        pgx_i_set(PGX_REG_CODEPTR, g.step[0]);
+    } else if (pgx_i_dev.vg) {
         static const pgx_word fill[2] = { { 0x080c0182u, 0x8a9f5a24u }, { 0x080c0182u, 0x8a9f5a34u } };     /* r1 + r3, r1 - r3 */
         /* A stroke adds many overlapping pieces. Its sum must stay below the value where the format begins to count backwards. */
         static const pgx_word add[2] = { { LO_IDLE, 0x1100c218u }, { 0x000c0182u, HI_END | HI(7, 0, 1, 0, 7, 0, 0, 0, 0, 0, 0) } };       /* r1 = r1 + r3; out = min(r1, C3) */
@@ -770,6 +811,7 @@ void pgx_v_end(uint8_t rule, const pgx_v_paint *q, const float *m, float alpha)
     painting p;
     int how = pgx_i_dev.vg ? 1 : 2;
     pgx_i_tex s = stencil(PGX_L8);
+    if (g.inverting) { how = 1; s.format = PGX_A8; }
     if (pgx_i_dev.vg) s.format = rule == PGX_VG_FILL_EVEN_ODD ? PGX_COV_EVENODD : PGX_COV_NONZERO;
     pgx_i_tex_regs(3, &s);
     if (pgx_v.masking) {
@@ -779,6 +821,7 @@ void pgx_v_end(uint8_t rule, const pgx_v_paint *q, const float *m, float alpha)
     if (paint(q, m, alpha, &p)) {
         constants(p.color);
         if (!p.texel) pgx_i_set(PGX_REG_DRAW_COLOR, p.color);
+        if (how == 2 && !p.lookup && coverages()) { how = 3; bind_coverages(); }
         if (!paint_program(&p, rule, how)) {                    /* too long: in two passes */
             convert(rule, 0);
             s.format = PGX_A8;
@@ -1126,11 +1169,11 @@ uint32_t pgx_v_draw(const pgx_v_shape *s, const float *box, const float *m, cons
                 stroke(s, m, width);
                 leave();
             }
-        } else if (pgx_v_begin(box, m, pgx_v_stroke_grow(width), q)) {
+        } else if (pgx_v_begin(box, m, pgx_v_stroke_grow(width), q, PGX_VG_FILL_NON_ZERO)) {
             pgx_v_add_stroke(s, m, width);
             pgx_v_end(PGX_VG_FILL_NON_ZERO, q, m, alpha);
         }
-    } else if (pgx_v_begin(box, m, 0, q)) {
+    } else if (pgx_v_begin(box, m, 0, q, rule)) {
         pgx_v_add_fill(s, m);
         pgx_v_end(rule, q, m, 1);
     }
@@ -1397,6 +1440,7 @@ void pgx_vg_deinit(void)
 {
     drop_stencil();
     if (pgx_v.dist.base_virt) pgx_buffer_destroy(&pgx_v.dist);
+    if (pgx_v.cover.base_virt) pgx_buffer_destroy(&pgx_v.cover);
     if (pgx_v.pts) pgx_host_free(pgx_v.pts);
     pgx_vg_grad_destroy(pgx_v.tsvg_grad);
     memset(&pgx_v, 0, sizeof pgx_v);

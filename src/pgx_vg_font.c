@@ -159,7 +159,7 @@ static void draw_line(const line *l, const char *s, float x, float y, float spac
         float k = pgx_v_scale(m) * width;
         if (k < 1 && k > 0) { alpha = k; width /= k; }
     }
-    if (!pgx_v_begin(box, m, pgx_v_stroke_grow(width), q)) return;
+    if (!pgx_v_begin(box, m, pgx_v_stroke_grow(width), q, PGX_VG_FILL_NON_ZERO)) return;
     run(l, s, x, y, space, limit, m, 0, width);
     pgx_v_end(PGX_VG_FILL_NON_ZERO, q, m, alpha);
 }
@@ -297,7 +297,7 @@ pgx_font_t *pgx_vg_generate_raster_font(int size, int pool)
         pgx_i.tex[0] = (pgx_i_tex){ (uint32_t)bo.base_phys + o->bitmapOffset, PGX_L8, 0, o->width, h, o->width };
         pgx_i.clip[0] = pgx_i.clip[1] = 0; pgx_i.clip[2] = o->width; pgx_i.clip[3] = h;
         pgx_i.lost |= PGX_LOST_TEX(0) | PGX_LOST_CLIP;
-        if (pgx_v_begin(box, one, 0, &q)) { pgx_v_add_fill(&s, one); pgx_v_end(PGX_VG_FILL_NON_ZERO, &q, one, 1); }
+        if (pgx_v_begin(box, one, 0, &q, PGX_VG_FILL_NON_ZERO)) { pgx_v_add_fill(&s, one); pgx_v_end(PGX_VG_FILL_NON_ZERO, &q, one, 1); }
     }
     pgx_v.masking = old.masking;
     pgx_v.blend = old.blend;

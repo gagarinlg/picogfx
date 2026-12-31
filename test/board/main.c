@@ -7,8 +7,8 @@
 #ifndef BENCH_SKIP
 #define BENCH_SKIP 0
 #endif
-#ifndef LIST_WORDS
-#define LIST_WORDS (1 << 18)
+#ifndef LIST_BYTES
+#define LIST_BYTES (1 << 18)
 #endif
 extern uint32_t __stack;
 volatile uint32_t mbox[8];              /* request (number + 1), done, error, wait result, cycles of the GPU job */
@@ -26,7 +26,7 @@ void start(void)
     *(volatile uint32_t *)0xe0001fb0 = 0xc5acce55u;                             /* Cortex-M7: unlock it */
     *(volatile uint32_t *)0xe0001000 |= 1;
     if (pgx_init()) { mbox[2] = 0x100 | pgx_get_error(); for (;;) __asm volatile("bkpt 1"); }
-    CL = pgx_cl_create_sized(LIST_WORDS);
+    CL = pgx_cl_create_sized(LIST_BYTES);
     mbox[1] = 0x1000;
     for (;;) {
         __asm volatile("bkpt 0");                                                /* back to board.py */
