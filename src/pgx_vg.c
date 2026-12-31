@@ -362,9 +362,14 @@ static void clip_range(bool across, int from, int to)
     pgx_i_clip(r[0], r[1], r[2], r[3]);
 }
 
+/* Whether the triangle of centre, a and b runs backwards. Like the original library with 4 binary places: that decides for flat ones. */
 static bool turns_back(point a, point b)
 {
-    return (a.x - g.centre[0]) * (b.y - g.centre[1]) < (a.y - g.centre[1]) * (b.x - g.centre[0]);
+    const int32_t x = (int32_t)(g.fan[0] * 16), y = (int32_t)(g.fan[1] * 16);
+    const int32_t ax = (int32_t)(a.x * 16) - x, ay = (int32_t)(a.y * 16) - y;
+    const int32_t bx = (int32_t)(b.x * 16) - x, by = (int32_t)(b.y * 16) - y;
+
+    return (int64_t)ax * by < (int64_t)ay * bx;
 }
 
 static void spoke(point a, point b, bool thin, float limit)
@@ -380,7 +385,7 @@ static void spoke(point a, point b, bool thin, float limit)
         w = pgx_i_vertex(w, g.odd ? 1 : 2, &b.x);
         g.odd = !g.odd;
     } else {
-        if (!g.inverting) pgx_i_put(&w, PGX_REG_CODEPTR, g.step[turns_back(a, b)]);
+        if (!g.inverting) pgx_i_keep(&w, PGX_REG_CODEPTR, g.step[turns_back(a, b)]);
         w = pgx_i_vertex(w, 1, &a.x);
         w = pgx_i_vertex(w, 2, &b.x);
     }
