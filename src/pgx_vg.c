@@ -2313,7 +2313,7 @@ static void stroke(const pgx_v_shape *s, const float *m, float width)
     take_matrix(m);
     g.quick = pgx_i_dev.vg && g.flat && !g.cut;
     pen.h = pen.hx = pen.hy = 0.5f * width;
-    if (pen.placed) {
+    if (pen.placed && !pen.thin) {
         pen.hx *= row_x(m);
         pen.hy *= row_y(m);
     } else if (pgx_v.lettering && !pen.thin) {
