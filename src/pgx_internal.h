@@ -83,7 +83,7 @@ void      pgx_i_poly(const float *v, int n, uint32_t cmd);      /* n corners and
 void      pgx_i_strip(const float *v, int odd, uint32_t cmd);   /* the next quad of a strip */
 void      pgx_i_clip(int x0, int y0, int x1, int y1);
 void      pgx_i_cmd(uint32_t reg, uint32_t value);              /* always written */
-void      pgx_i_set(uint32_t reg, uint32_t value);              /* left out if the register holds the value already */
+void      pgx_i_set_any(uint32_t reg, uint32_t value);          /* pgx_i_set(): left out if the register holds the value already */
 int       pgx_i_done(int32_t id);
 void      pgx_i_close(pgx_cmdlist_t *cl);                       /* finish the lengths of a grown list */
 void      pgx_i_factor(uint32_t f, int s, int d, int *colour, int *alpha);      /* pgx_state.c */
@@ -98,6 +98,7 @@ void      pgx_i_gradient(int x, int y);                         /* x, y: first p
 bool      pgx_i_compose(float x, float y);                      /* a shape of several parts begins, x, y: its upper left corner */
 static inline void pgx_i_composed(bool begun) { if (begun) pgx_i.composed = false; }     /* what pgx_i_compose() returned */
 void      pgx_i_rect(int x0, int y0, int x1, int y1);           /* x1, y1 exclusive */
+void      pgx_i_image(float tx, float ty, int x0, int y0, int w, int h);
 void      pgx_i_quad(const float *v, uint32_t aa);              /* 8 values */
 void      pgx_i_tri(const float *v, uint32_t aa);               /* 6 values */
 void      pgx_i_round_shape(float x0, float y0, float x1, float y1, float r, int smooth);
@@ -122,17 +123,17 @@ void     *pgx_i_alloc(size_t n);                                /* zeroed */
 static inline uint32_t pgx_i_bits(float f) { union { float f; uint32_t u; } v; v.f = f; return v.u; }
 static inline uint32_t pgx_i_yx(int x, int y) { return ((uint32_t)y & 0xffffu) << 16 | ((uint32_t)x & 0xffffu); }
 #define PGX_CL_TAIL 4                   /* words a grown list needs for the jump to its next piece */
-/* contiguous space, not yet taken; 0 = list full */
-static inline uint32_t *pgx_i_room(int words)
-{
-    const pgx_cmdlist_t *cl = pgx_i.cl;
-    return cl && cl->offset + words + PGX_CL_TAIL <= cl->size ? (uint32_t *)cl->bo.base_virt + cl->offset : pgx_i_more(words);
-}
 #if defined(__GNUC__)
 #define PGX_INLINE static inline __attribute__((always_inline))
 #else
 #define PGX_INLINE static inline
 #endif
+/* contiguous space, not yet taken; 0 = list full */
+PGX_INLINE uint32_t *pgx_i_room(int words)
+{
+    const pgx_cmdlist_t *cl = pgx_i.cl;
+    return cl && cl->offset + words + PGX_CL_TAIL <= cl->size ? (uint32_t *)cl->bo.base_virt + cl->offset : pgx_i_more(words);
+}
 /* Registers whose value stays until the next write. STARTXY, ENDXY and the vertices share storage and are always written, the
    gradient as well, since it was not examined whether drawing changes it. */
 PGX_INLINE bool pgx_i_filtered(uint32_t reg)
@@ -178,6 +179,46 @@ PGX_INLINE void pgx_i_keep(uint32_t **p, uint32_t reg, uint32_t value)         /
     pgx_i_put(p, reg, value);
 }
 PGX_INLINE void pgx_i_end(const uint32_t *p) { pgx_i.cl->offset = (int)(p - (const uint32_t *)pgx_i.cl->bo.base_virt); }
+PGX_INLINE void pgx_i_set_known(uint32_t reg, uint32_t value)
+{
+    if (pgx_i.known[reg / 128] >> (reg / 4 & 31) & 1u && pgx_i.shadow[reg / 4] == value) return;
+    uint32_t *p = pgx_i_room(2);                                /* a new list may begin here, after which nothing is known */
+    if (!p) return;
+    pgx_i_note(reg, value);
+    p[0] = reg; p[1] = value;
+    pgx_i.cl->offset += 2;
+}
+#if defined(__GNUC__)                   /* for a constant register only a few instructions are left */
+#define pgx_i_set(reg, value) (__builtin_constant_p(reg) && pgx_i_filtered(reg) ? pgx_i_set_known(reg, value) : pgx_i_set_any(reg, value))
+#else
+#define pgx_i_set(reg, value) pgx_i_set_any(reg, value)
+#endif
+/* The matrix registers are written by pgx_i_translate() and pgx_i_matrix() only, which avoid the side effects of MM02. It has none if the
+   command before it is not a write to MM12. p: next command; at the start of a piece of the list the one before is not known. */
+PGX_INLINE bool pgx_i_after_mm12(const uint32_t *p) { return pgx_i.cl->offset < 2 || p[-2] == PGX_REG_MATRIX(5); }
+PGX_INLINE uint32_t *pgx_i_translate_words(uint32_t *p, float x, float y)       /* at most 8 */
+{
+    const uint32_t u = pgx_i_bits(x), v = pgx_i_bits(y), known = pgx_i.known[PGX_REG_MATRIX(0) / 128] >> (PGX_REG_MATRIX(0) / 4 & 31);
+    uint32_t *s = &pgx_i.shadow[PGX_REG_MATRIX(0) / 4];
+    if (!(known >> 2 & 1u) || s[2] != u) {
+        if (pgx_i_after_mm12(p)) { pgx_i_drop(PGX_REG_MATMULT); pgx_i_keep(&p, PGX_REG_MATMULT, PGX_MATMULT_TRANSLATE); }
+        s[2] = u;
+        pgx_i_put(&p, PGX_REG_MATRIX(2), u);
+    }
+    if (!(known >> 5 & 1u) || s[5] != v) { s[5] = v; pgx_i_put(&p, PGX_REG_MATRIX(5), v); }
+    pgx_i.known[PGX_REG_MATRIX(0) / 128] |= 0x24u << (PGX_REG_MATRIX(0) / 4 & 31);
+    pgx_i_keep(&p, PGX_REG_MATMULT, PGX_MATMULT_TRANSLATE);
+    return p;
+}
+/* Rectangle, x1 and y1 exclusive. A line is faster than a rectangle one pixel wide. */
+PGX_INLINE uint32_t *pgx_i_rect_words(uint32_t *p, int x0, int y0, int x1, int y1)
+{
+    const bool line = x1 - x0 == 1;
+    p[0] = PGX_REG_STARTXY; p[1] = pgx_i_yx(x0, y0);
+    p[2] = PGX_REG_ENDXY; p[3] = line ? pgx_i_yx(x0, y1 - 1) : pgx_i_yx(x1, y1);
+    p[4] = PGX_CMD_HOLD | PGX_REG_DRAW_CMD; p[5] = line ? PGX_DRAW_LINE : PGX_DRAW_RECT;
+    return p + 6;
+}
 
 /* memcpy() of small libraries copies byte by byte, so matrices are copied by hand; d and s may be the same */
 PGX_INLINE void pgx_i_copy9(float *d, const float *s)

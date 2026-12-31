@@ -181,6 +181,9 @@ static PGX_THREAD_LOCAL struct {
     float    m[9];              /* of the shape being added */
     bool     flat;              /* without perspective */
     bool     curves;            /* the GPU can take the curves */
+    bool     turned;            /* a quad around the shape is much smaller than the box */
+    float    quad[8];           /* its corners */
+    float    side[4];           /* its sides from the middle, one pixel long when seen across: ux, uy, vx, vy */
     float    tol;               /* largest distance of a chord, pixels */
     float    fan[2];
     point    p, start;          /* after the matrix */
@@ -302,10 +305,34 @@ static void curve_in_perspective(const point *s, const point *p)
     }
 }
 
+/* The GPU covers the area between a curve and the centre with many long triangles. It is faster to fill only the area between the curve
+   and its chord like that, with the centre at the start of the curve, and to add one triangle between chord and centre. Both have the
+   chord as an edge that is not smoothed, so each pixel belongs to exactly one of them. */
+static void fill_curve(const point *p, int n, uint32_t cmd)
+{
+    const point e = p[n - 1];
+    const bool split = fabsf(p[0].x - g.fan[0]) + fabsf(p[0].y - g.fan[1]) + fabsf(e.x - g.fan[0]) + fabsf(e.y - g.fan[1]) > 24;
+    uint32_t *w = pgx_i_room(32);
+    if (!w) return;
+    if (split) {
+        pgx_i_put(&w, PGX_REG_FAN_X, pgx_i_fx(p[0].x));
+        pgx_i_put(&w, PGX_REG_FAN_Y, pgx_i_fx(p[0].y));
+    }
+    for (int i = 0; i < n; i++) w = pgx_i_vertex(w, i, &p[i].x);
+    pgx_i_put(&w, PGX_CMD_HOLD | PGX_REG_DRAW_CMD, cmd | (g.aa ? PGX_AA_E0 : 0));
+    if (split) {
+        pgx_i_put(&w, PGX_REG_FAN_X, pgx_i_fx(g.fan[0]));
+        pgx_i_put(&w, PGX_REG_FAN_Y, pgx_i_fx(g.fan[1]));
+        w = pgx_i_vertex(w, 1, &e.x);                           /* corner 0 is still the start */
+        pgx_i_put(&w, PGX_CMD_HOLD | PGX_REG_DRAW_CMD, PGX_DRAW_FAN_EDGE);
+    }
+    pgx_i_end(w);
+}
+
 static void fill_cubic(point a, point b, point e)
 {
     const point p[4] = { g.p, apply(g.m, a.x, a.y), apply(g.m, b.x, b.y), apply(g.m, e.x, e.y) };
-    if (g.curves) POLY(4, PGX_DRAW_FAN_CUBIC | (g.aa ? PGX_AA_E0 : 0), p[0].x, p[0].y, p[1].x, p[1].y, p[2].x, p[2].y, p[3].x, p[3].y);
+    if (g.curves) fill_curve(p, 4, PGX_DRAW_FAN_CUBIC);
     else if (g.flat) curve(p, 0);
     else { const point s[4] = { g.s, a, b, e }; curve_in_perspective(s, p); }
     g.p = p[3];
@@ -319,9 +346,9 @@ static void fill_quad(point a, point e)
         fill_cubic((point){ (s.x + 2 * a.x) * k, (s.y + 2 * a.y) * k }, (point){ (e.x + 2 * a.x) * k, (e.y + 2 * a.y) * k }, e);
         return;
     }
-    const point b = apply(g.m, a.x, a.y), q = apply(g.m, e.x, e.y);
-    POLY(3, PGX_DRAW_FAN_QUADRATIC | (g.aa ? PGX_AA_E0 : 0), g.p.x, g.p.y, b.x, b.y, q.x, q.y);
-    g.p = q;
+    const point p[3] = { g.p, apply(g.m, a.x, a.y), apply(g.m, e.x, e.y) };
+    fill_curve(p, 3, PGX_DRAW_FAN_QUADRATIC);
+    g.p = p[2];
     g.s = e;
 }
 
@@ -341,7 +368,7 @@ static void fill_box(int x0, int y0, int x1, int y1, uint32_t cmd)
    still draws with its old colours. */
 /* length: pixels from the first to the last colour on the screen. More entries than that would only cost time, as each pixel then has to
    be fetched from another place in memory. */
-/* A stop between two entries loses its peak; where the table is small, all of them must meet one. */
+/* A stop between two entries loses a little of its peak; where the table is small, all of them must meet one. */
 static bool fits(const pgx_v_grad *q, int steps, bool ends)
 {
     for (int i = 0; i < q->n; i++) {
@@ -370,7 +397,7 @@ static bool table(pgx_v_grad *q, float length, bool ends)
     float need = pgx_i_minf(length, closest * length < 4 ? length : 0.5f * length);
     /* Colours that stay the same beyond the ends must be exact there. So the first and the last entry are the colours at 0 and 1, and
        the number is odd. A table that repeats has to fit together at its ends instead. */
-    while (size > 16 && (float)size * 0.5f >= need && fits(q, size / 2, ends)) size /= 2;
+    while (size > 16 && (float)size * 0.5f >= need && (size >= 128 || fits(q, size / 2, ends))) size /= 2;
     size += ends;
     if (!q->changed && q->epoch == pgx_i.epoch && q->size == size) return true;    /* every list draws its own table, as an older one may never be run */
     q->size = size;
@@ -573,12 +600,15 @@ static bool paint(const pgx_v_paint *q, const float *m, float alpha, painting *p
 /* ------------------------------------------------------------------ programs that paint */
 typedef struct { pgx_word w[24]; int n; } program;
 static void put(program *p, uint32_t lo, uint32_t hi) { p->w[p->n].lo = lo; p->w[p->n].hi = hi; p->n++; }
+/* Leave out pixels whose alpha of register r is 0, compared with C0. Without them the GPU need not read and write the target. */
+#define LO_COMPARE      0x00300000u
+#define LO_NOT_EMPTY(r) (4u << 17 | 1u << 20 | (uint32_t)(r) << 22 | 1u << 25)
 enum { A_COPY = 1, A_MAD = 2, A_MUL = 3, C_MAD = 1, C_B = 2 };
 
 static void run_program(program *p, uint32_t code, int unit)
 {
     pgx_word *w = &p->w[p->n - 1];
-    w->lo = (w->lo & 0x7ff80000u) | LO_OUT | (uint32_t)unit << 7;
+    w->lo = (w->lo & LO_COMPARE ? w->lo & 0x7ffe0000u : LO_IDLE) | 2 | (uint32_t)unit << 7;
     w->hi |= HI_END;
     pgx_i_code(code | CODE(pgx_i_program(p->w, p->n)));
 }
@@ -637,8 +667,11 @@ static bool paint_program(const painting *q, uint8_t rule, int how)
             put(&p, LO_READ_XY(3, 1), 0);
             if (how == 3) put(&p, LO_READ_R(2, 1, 1), 0);
             if (q->lookup) put(&p, LO_READ_R(2, 0, 0), 0);
-            if (q->lerp) p.w[p.n++] = (pgx_word){ LO_READ_XY(0, 2), 0 };
-            if (q->premultiply || mod) put(&p, LO_IDLE, HI(q->premultiply ? C_MAD : 0, 0, 0, 1, ZERO, 0, mod ? A_MUL : 0, 0, 1, 5, 1));
+            if (q->lerp) put(&p, LO_READ_XY(0, 2), 0);
+            /* A word may calculate while it reads something else. */
+            if (mod || (q->lookup && !q->lerp && q->premultiply)) put(&p, LO_IDLE, 0);
+            if (q->premultiply) p.w[p.n - 1].hi = HI(C_MAD, 0, 0, 1, ZERO, 0, 0, 0, 0, 0, 0);
+            if (mod) p.w[p.n - 1].hi |= HI(0, 0, 0, 0, 0, 0, A_MUL, 0, 1, 5, 1);
         } else {
             code = CODE_PRELOAD(3, 1, 1);
             if (how == 3) put(&p, LO_READ_R(2, 1, 1), 0);
@@ -662,7 +695,7 @@ static bool paint_program(const painting *q, uint8_t rule, int how)
         } else if (q->fs == PGX_BF_ZERO) { put(&p, LO_IDLE, HI(C_MAD, F, K, 3, ZERO, 0, A_MUL, 0, 4 + K, F, 0)); goto done; }
         put(&p, LO_IDLE, HI(C_MAD, s, K, 1, ZERO, G, A_MUL, 0, s, K, G));
         put(&p, LO_IDLE, HI(C_MAD, F, K, 3, G, 0, A_MAD, F, 4 + K, G, 0));
-    } else put(&p, LO_IDLE, HI(q->scale ? C_MAD : 0, T, K, 1, ZERO, 0, A_MUL, 0, T, K, 0));
+    } else put(&p, how == 2 ? LO_IDLE : LO_NOT_EMPTY(K), HI(q->scale ? C_MAD : 0, T, K, 1, ZERO, 0, A_MUL, 0, T, K, 0));
 done:
     if (p.n > pgx_i_dev.words) return false;
     run_program(&p, code, 0);
@@ -673,8 +706,21 @@ done:
 /* ------------------------------------------------------------------ from the stencil to the picture */
 static pgx_i_tex stencil(uint32_t format) { return (pgx_i_tex){ (uint32_t)pgx_v.stencil.base_phys, format, 0, pgx_v.w, pgx_v.h, pgx_v.w }; }
 
+/* the quad around a turned shape, everywhere larger by a number of pixels */
+static void fill_quad_around(float larger, float scale_x)
+{
+    float v[8];
+    for (int i = 0; i < 4; i++) {
+        const float a = i == 0 || i == 3 ? -larger : larger, b = i < 2 ? -larger : larger;
+        v[2 * i] = (g.quad[2 * i] + a * g.side[0] + b * g.side[2]) * scale_x;
+        v[2 * i + 1] = g.quad[2 * i + 1] + a * g.side[1] + b * g.side[3];
+    }
+    pgx_i_poly(v, 4, PGX_DRAW_QUAD);
+}
+
 static void draw_box(void)
 {
+    if (g.turned) { fill_quad_around(1.5f, 1); return; }
     fill_box(g.box[0], g.box[1], g.box[2], g.box[3], 0);
 }
 
@@ -787,13 +833,27 @@ static uint32_t enter(void)
 }
 static void leave(void) { pgx_i.lost = g.lost | LOST; }
 
+/* Is the quad around a turned shape much smaller than the box around it? x, y: its middle, w, h: half its size */
+static void turned(const float *m, float x, float y, float w, float h)
+{
+    const float ux = m[0] * w, uy = m[3] * w, vx = m[1] * h, vy = m[4] * h, area = fabsf(ux * vy - uy * vx);
+    if (!((fabsf(ux) + fabsf(vx)) * (fabsf(uy) + fabsf(vy)) - area > 100) || area < 1) return;
+    const float cx = m[0] * x + m[1] * y + m[2], cy = m[3] * x + m[4] * y + m[5], ku = pgx_i_len(vx, vy) / area, kv = pgx_i_len(ux, uy) / area;
+    const float q[8] = { cx - ux - vx, cy - uy - vy, cx + ux - vx, cy + uy - vy, cx + ux + vx, cy + uy + vy, cx - ux + vx, cy - uy + vy };
+    memcpy(g.quad, q, sizeof q);
+    g.side[0] = ux * ku; g.side[1] = uy * ku; g.side[2] = vx * kv; g.side[3] = vy * kv;
+    g.turned = true;
+}
+
 /* Pixels that a box in the coordinates of m can touch, inside clip rectangle, target and stencil */
 static bool visible(const float *box, const float *m, float grow)
 {
     float b[4] = { box[0] - grow, box[1] - grow, box[2] + grow, box[3] + grow };
     if (!(b[0] <= b[2]) || !(b[1] <= b[3])) return false;
+    g.turned = false;
     if (affine(m)) {
         const float w = 0.5f * (b[2] - b[0]), h = 0.5f * (b[3] - b[1]), x = b[0] + w, y = b[1] + h;
+        if (m[1] != 0 || m[3] != 0) turned(m, x, y, w, h);
         const float cx = m[0] * x + m[1] * y + m[2], cy = m[3] * x + m[4] * y + m[5], ex = fabsf(m[0]) * w + fabsf(m[1]) * h, ey = fabsf(m[3]) * w + fabsf(m[4]) * h;
         bb[0] = cx - ex; bb[1] = cy - ey; bb[2] = cx + ex; bb[3] = cy + ey;
     } else {
@@ -811,6 +871,7 @@ static bool visible(const float *box, const float *m, float grow)
     if (w != pgx_i.clip[2] || h != pgx_i.clip[3]) { pgx_i_clip(g.clip[0], g.clip[1], w, h); g.lost |= PGX_LOST_CLIP; }
     g.inside = bb[0] >= (float)g.box[0] && bb[1] >= (float)g.box[1] && bb[2] <= (float)g.box[2] && bb[3] <= (float)g.box[3];
     g.cut = bb[0] < -GUARD || bb[1] < -GUARD || bb[2] > GUARD || bb[3] > GUARD;
+    if (g.cut) g.turned = false;
     for (int i = 0; i < 4; i++) g.guard[i] = (float)g.box[i] + (i < 2 ? -4.0f : 4.0f);
     /* The centre of the fan must not lie on an edge, whose smoothing would be lost; hence the odd fractions. */
     g.fan[0] = (g.cut ? 0.5f * (g.guard[0] + g.guard[2]) : 0.5f * (bb[0] + bb[2])) + 0.137f * pgx_i_minf(1, bb[2] - bb[0]);
@@ -832,7 +893,6 @@ static bool ready_paint(const pgx_v_paint *q, const float *m)
         if (q->type == PGX_VG_PAINT_GRAD_LINEAR) length = pgx_i_len(q->g[2] - q->g[0], q->g[3] - q->g[1]) * largest_scale(t);
         else if (q->type == PGX_VG_PAINT_GRAD_RADIAL && pgx_i_dev.radial) length = pgx_i_maxf(q->g[2], q->g[3]) * largest_scale(t);
     }
-    if (q->wrap != 0) length *= 2;                              /* sharp borders between the repetitions */
     if (!table(q->grad, length, q->wrap == 0 && (q->type != PGX_VG_PAINT_GRAD_RADIAL || !pgx_i_dev.radial))) return false;
     return q->type != PGX_VG_PAINT_GRAD_RADIAL || pgx_i_dev.radial || distances();
 }
@@ -853,6 +913,7 @@ bool pgx_v_begin(const float *box, const float *m, float grow, const pgx_v_paint
 {
     if (enter()) return false;
     if (!visible(box, m, grow) || !ready_paint(q, m)) { leave(); return false; }
+    if (q->type == PGX_VG_PAINT_GRAD_CONICAL) g.turned = false;  /* its triangles cover the box */
     pgx_i_tex s = stencil(PGX_L8);
     pgx_i_tex_regs(3, &s);
     pgx_i_code(CODE(pgx_i_program(&stencil_colour, 1)));
@@ -868,7 +929,8 @@ bool pgx_v_begin(const float *box, const float *m, float grow, const pgx_v_paint
     s.format = PGX_RGBA8888; s.w /= 4;
     pgx_i_tex_regs(3, &s);
     pgx_i_clip(0, 0, s.w, s.h);
-    fill_box(g.box[0] / 4, g.box[1], (g.box[2] + 3) / 4, g.box[3], 0);
+    if (g.turned) fill_quad_around(3.2f, 0.25f);                /* the centres of the four are up to 1.5 pixels away from each of them */
+    else fill_box(g.box[0] / 4, g.box[1], (g.box[2] + 3) / 4, g.box[3], 0);
     pgx_i_clip(g.clip[0], g.clip[1], g.clip[2], g.clip[3]);
     s.format = PGX_L8; s.w = pgx_v.w;
     pgx_i_tex_regs(3, &s);

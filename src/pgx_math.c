@@ -120,16 +120,29 @@ int pgx_mat3x3_square_to_quad(float x0, float y0, float x1, float y1, float x2, 
 
 int pgx_mat3x3_quad_to_rect(int width, int height, float x0, float y0, float x1, float y1, float x2, float y2, float x3, float y3, pgx_matrix3x3_t m)
 {
-    pgx_matrix3x3_t q;
-    if (width <= 0 || height <= 0 || pgx_mat3x3_square_to_quad(x0, y0, x1, y1, x2, y2, x3, y3, q) != 0) return -1;
-    for (int i = 0; i < 3; i++) { q[i][0] /= (float)width; q[i][1] /= (float)height; }
-    if (pgx_mat3x3_invert(q) != 0) return -1;
-    /* the scale is free: w = 1 in the middle of the quad keeps the numbers small; an affine result gets the row 0, 0, 1 */
-    float w = q[2][0] * 0.25f * (x0 + x1 + x2 + x3) + q[2][1] * 0.25f * (y0 + y1 + y2 + y3) + q[2][2];
+    if (width <= 0 || height <= 0) return -1;
+    const float sx = x0 - x1 + x2 - x3, sy = y0 - y1 + y2 - y3;
+    float g = 0, h = 0;                                         /* pgx_mat3x3_square_to_quad() */
+    if (sx != 0 || sy != 0) {
+        const float ax = x1 - x2, bx = x3 - x2, ay = y1 - y2, by = y3 - y2, det = ax * by - bx * ay;
+        if (!(fabsf(det) > 1e-9f)) return -1;
+        const float k = 1 / det;
+        g = (sx * by - bx * sy) * k;
+        h = (ax * sy - sx * ay) * k;
+    }
+    const float a = x1 - x0 + g * x1, b = x3 - x0 + h * x3, d = y1 - y0 + g * y1, e = y3 - y0 + h * y3;
+    /* its adjugate, which is the inverse except for the scale */
+    const float p0 = e - y0 * h, p1 = x0 * h - b, p2 = b * y0 - x0 * e, q0 = y0 * g - d, q1 = a - x0 * g, q2 = x0 * d - a * y0, r0 = d * h - e * g, r1 = b * g - a * h, r2 = a * e - b * d;
+    const float t0 = a * p0, t1 = b * q0, t2 = x0 * r0;
+    if (!(fabsf(t0 + t1 + t2) > 1e-6f * (fabsf(t0) + fabsf(t1) + fabsf(t2)))) return -1;
+    /* The scale is free: w = 1 in the middle of the quad keeps the numbers small; an affine result gets the row 0, 0, 1. */
+    const float w = r0 * 0.25f * (x0 + x1 + x2 + x3) + r1 * 0.25f * (y0 + y1 + y2 + y3) + r2;
     if (!(fabsf(w) > 1e-12f)) return -1;
-    pgx_mat3x3_div_scalar(q, w);
-    if (x0 - x1 + x2 - x3 == 0 && y0 - y1 + y2 - y3 == 0) { q[2][0] = q[2][1] = 0; q[2][2] = 1; }
-    pgx_mat3x3_copy(m, q);
+    const float k = 1 / w, ku = k * (float)width, kv = k * (float)height;
+    m[0][0] = p0 * ku; m[0][1] = p1 * ku; m[0][2] = p2 * ku;
+    m[1][0] = q0 * kv; m[1][1] = q1 * kv; m[1][2] = q2 * kv;
+    if (sx == 0 && sy == 0) { m[2][0] = m[2][1] = 0; m[2][2] = 1; }
+    else { m[2][0] = r0 * k; m[2][1] = r1 * k; m[2][2] = r2 * k; }
     return 0;
 }
 

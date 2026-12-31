@@ -83,81 +83,28 @@ static void strip(const float *v, int i, uint32_t aa)
     else pgx_i_strip(v + 2, i & 1, PGX_DRAW_QUAD | aa);
 }
 
-/* Rectangle x0, y0, x1, y1 with corner radius r; a circle if the sides are 2 r. It is cut at whole pixels: strips over the full
-   width between the 45 degree points, strips above and below them, and four small triangles at the corners. */
-typedef struct { float lo, hi, r, a, b; int step, ca, fb; } side;        /* of one direction: outer edges, radius, centres of the arcs; pixels per cut */
+/* Rounded shapes are cut into horizontal strips over their full width: long runs of pixels are what the GPU does best. The outline is a
+   polygon with a horizontal edge at the top and at the bottom, since only edges of a quad are smoothed, but not its tips. */
+typedef struct {
+    float    cx, y, x;                  /* middle; last level: position, half width */
+    float    lo, hi;                    /* visible rows */
+    int      part;                      /* number of quads in the strip that is being drawn */
+    bool     begun;
+    uint32_t sides, start, end;         /* smooth edges */
+} tower;
 
-/* distance of the arc from the outer edge at position p along the edge */
-static float inset(const side *s, float p)
+static void level(tower *t, float y, float x, bool last)
 {
-    float d = p < s->a ? s->a - p : p > s->b ? p - s->b : 0;
-    if (d <= 0) return 0;
-    if (d >= s->r) return s->r;
-    return pgx_i_maxf(s->r - sqrtf(s->r * s->r - d * d) - 0.06f, 0);     /* the arc runs through the middle between corners and chords */
-}
-
-/* next cut after p, at most end */
-static int next_cut(const side *s, int n, int p, int end)
-{
-    int a = s->ca, b = s->fb, q;
-    if (p < a) q = pgx_i_min(p + n, a);
-    else if (p < b) q = b;
-    else q = p + n;
-    return pgx_i_min(q, end);
-}
-
-/* all cuts between from and to that matter inside the clip rectangle c0..c1; returns the number of pieces */
-static int cuts(const side *s, int from, int to, int c0, int c1, int *at, int max)
-{
-    from = pgx_i_max(from, c0 - 1);
-    to = pgx_i_min(to, c1 + 1);
-    if (from >= to) return 0;
-    const int step = pgx_i_max(s->step, (to - from) / (max - 4) + 1);
-    int n = 0;
-    at[0] = from;
-    for (int p = from; p < to; ) at[++n] = p = next_cut(s, step, p, to);
-    return n;
-}
-
-/* The same with the curves of the vector unit: triangles between the centre and each piece of the outline, which touch but do not overlap */
-static void curved_shape(float x0, float y0, float x1, float y1, float r, int smooth)
-{
-    float q = r * 0.44771525f, cx = 0.5f * (x0 + x1) + 0.137f, cy = 0.5f * (y0 + y1) + 0.219f;       /* centre on no edge between two pieces and pixels */
-    uint32_t aa = smooth ? E0 : 0;
-    if (pgx_i.lost) pgx_i_restore(~PGX_LOST_GRAD);
-    pgx_i_set(PGX_REG_VERTEX_MODE, 1);
-    pgx_i_set(PGX_REG_FAN_X, pgx_i_fx(cx));
-    pgx_i_set(PGX_REG_FAN_Y, pgx_i_fx(cy));
-    const float c[4][8] = { { x1 - r, y0, x1 - q, y0, x1, y0 + q, x1, y0 + r }, { x1, y1 - r, x1, y1 - q, x1 - q, y1, x1 - r, y1 },
-                            { x0 + r, y1, x0 + q, y1, x0, y1 - q, x0, y1 - r }, { x0, y0 + r, x0, y0 + q, x0 + q, y0, x0 + r, y0 } };
-    for (int i = 0; i < 4; i++) {
-        const float *a = c[i], *b = c[(i + 1) & 3], e[4] = { a[6], a[7], b[0], b[1] };
-        pgx_i_poly(a, 4, PGX_DRAW_FAN_CUBIC | aa);
-        if (fabsf(e[0] - e[2]) + fabsf(e[1] - e[3]) > 0.001f) pgx_i_poly(e, 2, PGX_DRAW_FAN_EDGE | aa);
-    }
-}
-
-/* Rounded rectangle from four quarter discs around the centres of the arcs and three rectangles. false = edges could run through
-   centres of pixels, where neither neighbour would draw. */
-static bool rounded_parts(float x0, float y0, float x1, float y1, float r, int smooth)
-{
-    const float c[4] = { x0 + r, y0 + r, x1 - r, y1 - r };
-    for (int i = 0; i < 4; i++) if (fabsf(c[i] - (float)pgx_i_floor(c[i]) - 0.5f) < 0.01f) return false;
-    if (pgx_i.lost) pgx_i_restore(~PGX_LOST_GRAD);
-    pgx_i_set(PGX_REG_VERTEX_MODE, 1);
-    for (int i = 0; i < 4; i++) {                               /* clockwise on the screen, from the top left */
-        float cx = c[i == 0 || i == 3 ? 0 : 2], cy = c[i < 2 ? 1 : 3], u = i == 0 || i == 3 ? -r : r, v = i < 2 ? -r : r, k = 0.55228475f;
-        const float p[8] = { cx + u, cy, cx + u, cy + k * v, cx + k * u, cy + v, cx, cy + v };
-        pgx_i_cmd(PGX_REG_FAN_X, pgx_i_fx(cx));
-        pgx_i_cmd(PGX_REG_FAN_Y, pgx_i_fx(cy));
-        pgx_i_poly(p, 4, PGX_DRAW_FAN_CUBIC | (smooth ? E0 : 0));
-    }
-    if (c[2] > c[0]) {
-        quad(c[0], y0, c[2], y0, c[2], c[1], c[0], c[1], smooth ? E0 : 0);
-        quad(c[0], c[3], c[2], c[3], c[2], y1, c[0], y1, smooth ? E2 : 0);
-    }
-    if (c[3] > c[1]) quad(x0, c[1], x1, c[1], x1, c[3], x0, c[3], smooth ? E1 | E3 : 0);
-    return true;
+    if (x > 30000) x = 30000;
+    const float y0 = t->y, x0 = t->x;
+    const bool begun = t->begun;
+    t->y = y; t->x = x; t->begun = true;
+    if (!begun || !(y > y0)) return;
+    if (y < t->lo || y0 > t->hi) { t->part = 0; t->start = 0; return; }
+    const float v[8] = { t->cx - x0, y0, t->cx - x, y, t->cx + x, y, t->cx + x0, y0 };
+    const int i = t->part++;
+    strip(v, i, t->sides | (i ? 0 : t->start) | (!last || !t->end ? 0 : i & 1 && !pgx_i.gradient ? E3 : E1));
+    t->start = 0;
 }
 
 static void round_shape(float x0, float y0, float x1, float y1, float r, int smooth)
@@ -165,17 +112,8 @@ static void round_shape(float x0, float y0, float x1, float y1, float r, int smo
     float w = x1 - x0, h = y1 - y0;
     if (!(w > 0 && h > 0)) return;
     r = pgx_i_maxf(0, pgx_i_minf(r, 0.5f * pgx_i_minf(w, h)));
-    int step = pgx_i_max(1, (int)(0.85f * sqrtf(r)));
-    const side sx = { x0, x1, r, x0 + r, x1 - r, step, pgx_i_ceil(x0 + r), pgx_i_floor(x1 - r) }, sy = { y0, y1, r, y0 + r, y1 - r, step, pgx_i_ceil(y0 + r), pgx_i_floor(y1 - r) };
-    if (pgx_i_dev.vg && r >= 3 && !pgx_i.gradient) {
-        if (w - 2 * r > 0.01f || h - 2 * r > 0.01f) { if (rounded_parts(x0, y0, x1, y1, r, smooth)) return; }
-        /* Large circles: strips cost the CPU more, but the GPU much less than the thin triangles into which it divides the curves */
-        if (r < 24) { curved_shape(x0, y0, x1, y1, r, smooth); return; }
-    }
     float d = r * 0.29289322f;                                  /* 1 - 1 / sqrt(2) */
-    int xl = pgx_i_ceil(x0 + d), xr = pgx_i_floor(x1 - d), yt = pgx_i_ceil(y0 + d), yb = pgx_i_floor(y1 - d);
-    uint32_t aa = smooth ? E0 : 0;
-    if (xl >= xr || yt >= yb) {                                 /* very small or thin: a polygon with the same area */
+    if (pgx_i_ceil(x0 + d) >= pgx_i_floor(x1 - d) || pgx_i_ceil(y0 + d) >= pgx_i_floor(y1 - d)) {                                 /* very small or thin: a polygon with the same area */
         float cut = r * 0.4634f, m = r > 0 ? cut : 0;           /* 4 corner triangles with (1 - pi / 4) r^2 each */
         if (m < 0.05f || (w < 1.5f && h < 1.5f)) {
             float k = m > 0 ? sqrtf((w * h - 0.8584f * r * r) / (w * h)) : 1.0f, cx = 0.5f * (x0 + x1), cy = 0.5f * (y0 + y1);
@@ -192,32 +130,30 @@ static void round_shape(float x0, float y0, float x1, float y1, float r, int smo
         }
         return;
     }
-    /* Mirror images need no second calculation. An outline that is symmetric in itself, like that of a circle around the corner or the
-       centre of a pixel, has the same insets in all directions. */
-    enum { MAX = 40 };
-    int at[MAX + 1], n = 0;
-    float in[MAX + 1], in_x[2], in_y[2];
-    n = cuts(&sx, xl, xr, pgx_i.clip[0], pgx_i.clip[2], at, MAX);
-    for (int i = 0; i <= n; i++) in[i] = i > n / 2 && at[i] - x0 == x1 - at[n - i] ? in[n - i] : inset(&sx, (float)at[i]);
-    in_x[0] = n && at[0] == xl ? in[0] : inset(&sx, (float)xl); in_x[1] = n && at[n] == xr ? in[n] : inset(&sx, (float)xr);
-    for (int s = 0; s < 2; s++) for (int i = 0; i < n; i++) {   /* above and below */
-        const float far = (float)(s ? yb : yt), p = (float)at[i], q = (float)at[i + 1], v[8] = { p, s ? y1 - in[i] : y0 + in[i], q, s ? y1 - in[i + 1] : y0 + in[i + 1], q, far, p, far };
-        strip(v, i, aa);
-    }
-    if (yt != xl || yb != xr || x0 != y0 || x1 != y1 || pgx_i.clip[0] > xl || pgx_i.clip[1] > yt || pgx_i.clip[2] < xr || pgx_i.clip[3] < yb) {
-        n = cuts(&sy, yt, yb, pgx_i.clip[1], pgx_i.clip[3], at, MAX);
-        for (int i = 0; i <= n; i++) in[i] = i > n / 2 && at[i] - y0 == y1 - at[n - i] ? in[n - i] : inset(&sy, (float)at[i]);
-    }
-    in_y[0] = n && at[0] == yt ? in[0] : inset(&sy, (float)yt); in_y[1] = n && at[n] == yb ? in[n] : inset(&sy, (float)yb);
-    for (int i = 0; i < n; i++) {                               /* from left to right */
-        const float p = (float)at[i], q = (float)at[i + 1], v[8] = { x0 + in[i], p, x0 + in[i + 1], q, x1 - in[i + 1], q, x1 - in[i], p };
-        strip(v, i, smooth ? E0 | E2 : 0);
-    }
-    for (int i = 0; i < 4; i++) {                               /* the corners, first edge = arc */
-        float cx = (float)(i & 1 ? xr : xl), cy = (float)(i & 2 ? yb : yt);
-        float dy = in_x[i & 1], dx = in_y[i >> 1], ax = i & 1 ? x1 - dx : x0 + dx, ay = i & 2 ? y1 - dy : y0 + dy;
-        const float v[6] = { ax, cy, cx, ay, cx, cy };
-        if (fabsf(ax - cx) > 0.002f && fabsf(ay - cy) > 0.002f) pgx_i_tri(v, aa);
+    /* n steps from the top edge to the side, the angle st each; the circle runs through the middle between corners and chords */
+    tower t = { 0.5f * (x0 + x1), 0, 0, (float)pgx_i.clip[1] - 1, (float)pgx_i.clip[3] + 1, 0, false, smooth ? E0 | E2 : 0, smooth ? E3 : 0, smooth ? E1 : 0 };
+    const int n = pgx_i_max(1, pgx_i_ceil(1.6f * sqrtf(r) - 0.5f));
+    const float st = 3.14159265f / (float)(2 * n + 1), sh = pgx_sin_r(0.5f * st), ch = pgx_cos_r(0.5f * st), sd = 2 * sh * ch, cd = 1 - 2 * sh * sh;
+    const float ro = r * (1.5f - 0.5f * ch), a = 0.5f * w - r, ya = y0 + r, yb = y1 - r;
+    for (int half = 0; half < 2; half++) {                      /* angle from the vertical axis: st / 2 + i * st */
+        int from = 0, to = n;
+        if (n > 12) {                                           /* large: only what can be seen */
+            const float near = half ? yb - t.hi : t.lo - ya, far = half ? yb - t.lo : t.hi - ya;       /* rows measured from the centre, negative outwards */
+            if (near > -ro) from = near >= 0 ? n : pgx_i_max(0, (int)(acosf(-near / ro) / st - 0.5f) - 1);
+            if (far < 0) to = far <= -ro ? 0 : pgx_i_min(n, (int)(acosf(-far / ro) / st - 0.5f) + 2);
+        }
+        float s, c;
+        const int first = half ? to : from;
+        if (!first) { s = sh; c = ch; }
+        else if (first == n) { s = 1; c = 0; }
+        else { const float at = ((float)first + 0.5f) * st; s = pgx_sin_r(at); c = pgx_cos_r(at); }
+        for (int i = first; half ? i >= from : i <= to; i += half ? -1 : 1) {
+            const float x = i == n ? a + r : a + ro * s, y = i == n ? 0 : i ? ro * c : r;
+            if (i < n || !half || yb > ya) level(&t, half ? yb + y : ya - y, x, half && !i);
+            const float z = half ? c * cd + s * sd : c * cd - s * sd;
+            s = half ? s * cd - c * sd : s * cd + c * sd;
+            c = z;
+        }
     }
 }
 

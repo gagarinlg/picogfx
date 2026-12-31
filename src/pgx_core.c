@@ -288,7 +288,7 @@ PGX_FAST void pgx_i_cmd(uint32_t reg, uint32_t value)
     pgx_i.cl->offset += 2;
 }
 
-PGX_FAST void pgx_i_set(uint32_t reg, uint32_t value)
+PGX_FAST void pgx_i_set_any(uint32_t reg, uint32_t value)
 {
     uint32_t *p;
     if (pgx_i_filtered(reg)) {

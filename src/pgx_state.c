@@ -153,7 +153,50 @@ void pgx_i_factor(uint32_t f, int s, int d, int *colour, int *alpha)
 static bool of_target(uint32_t f) { return f == PGX_BF_DESTALPHA || f == PGX_BF_INVDESTALPHA || f == PGX_BF_DESTCOLOR || f == PGX_BF_INVDESTCOLOR; }
 static uint32_t mad(int ca, int cb, int cc, int cd, int aa, int ab, int ac, int ad) { return HI(C_MAD, ca, cb & 15, cb >> 4, cc, cd, A_MAD, aa, ab, ac, ad); }
 
+/* most frequent: nothing but the blend equation */
+static void plain_blend(uint32_t rop, uint32_t out, pgx_tex_t fg)
+{
+    const uint32_t hi = HI_END | HI_R0, ptr = CODE(0) | (fg != PGX_NOTEX ? CODE_PRELOAD(fg, 0, 0) : 0);
+    pgx_i.fg = fg;
+    pgx_i.prog[0].lo = out; pgx_i.prog[0].hi = hi;
+    pgx_i.prog_n = 1;
+    pgx_i.prog_ptr = ptr;
+    pgx_i.prog_const0 = 0;
+    pgx_i.rop = rop;
+    pgx_i.lost &= ~PGX_LOST_BLEND;
+    uint32_t *p = pgx_i_room(12), known = pgx_i.imem_known;
+    if (!p) { pgx_i.lost |= PGX_LOST_BLEND; return; }
+    pgx_i_keep(&p, PGX_REG_ROP, rop);
+    uint32_t at = 0;
+    const pgx_word *w = pgx_i.imem;
+    for (; known & 1u; known >>= 1, w++, at++) if (w->lo == out && w->hi == hi) goto loaded;
+    if (at < (uint32_t)pgx_i_dev.words && at == (uint32_t)pgx_i.imem_next) {
+        pgx_i_put(&p, PGX_REG_IMEM_ADDR, at);
+        pgx_i_put(&p, PGX_REG_IMEM_LOW, out);
+        pgx_i_put(&p, PGX_REG_IMEM_HIGH, hi);
+        pgx_i.imem[at] = pgx_i.prog[0];
+        pgx_i.imem_known |= 1u << at;
+        pgx_i.imem_next = (int)at + 1;
+    } else {
+        pgx_i_end(p);
+        at = (uint32_t)pgx_i_program(pgx_i.prog, 1);
+        p = pgx_i_room(4);
+        if (!p) return;
+    }
+loaded:
+    pgx_i_keep(&p, PGX_REG_CODEPTR, ptr | at);
+    if (pgx_i_dev.vg) pgx_i_keep(&p, PGX_REG_CODEPTR2, ptr | at);
+    pgx_i_end(p);
+}
+
+static void general_blend(uint32_t mode, pgx_tex_t dst_tex, pgx_tex_t fg, pgx_tex_t bg);
 void pgx_set_blend(uint32_t mode, pgx_tex_t dst_tex, pgx_tex_t fg, pgx_tex_t bg)
+{
+    if (mode & ~0xf0fu || pgx_i.overdraw || (bg != PGX_NOTEX && (mode >> 8 != PGX_BF_ZERO || of_target(mode & 15u)))) general_blend(mode, dst_tex, fg, bg);
+    else plain_blend(mode, LO_OUT | (uint32_t)(dst_tex > 0 ? dst_tex : 0) << 7, fg);
+}
+
+static void general_blend(uint32_t mode, pgx_tex_t dst_tex, pgx_tex_t fg, pgx_tex_t bg)
 {
     builder b;
     b.n = 0;
@@ -166,13 +209,6 @@ void pgx_set_blend(uint32_t mode, pgx_tex_t dst_tex, pgx_tex_t fg, pgx_tex_t bg)
         static const pgx_word shade = { LO_OUT, HI_END | 1u << 28 | 18u | 1u << 18 | 1u << 19 };         /* out = 0.125 */
         b.w[b.n++] = shade;
         rop = PGX_BL_ADD;
-        goto done;
-    }
-    if (!in_program && !(mode & ~0xf0fu)) {                     /* most frequent: nothing but the blend equation */
-        b.w[0].lo = out; b.w[0].hi = HI_END | HI_R0;
-        b.n = 1;
-        if (fg != PGX_NOTEX) code |= CODE_PRELOAD(fg, 0, 0);
-        rop = src | dst << 8;
         goto done;
     }
     /* what to read */
@@ -314,17 +350,24 @@ void pgx_enable_depth(int enable) { (void)enable; }
 
 void pgx_enable_gradient(int enable) { pgx_i.gradient = enable != 0; }
 
-static void gradient_part(uint32_t reg, uint32_t step, const float *v) { for (uint32_t c = 0; c < 4; c++) pgx_i_cmd(reg + step * c, (uint32_t)pgx_f2fx(v[c])); }
+static void gradient_part(uint32_t reg, uint32_t step, const float *v) 
+{
+    uint32_t *p = pgx_i_room(8);
+    if (!p) return;
+    for (uint32_t c = 0; c < 4; c++) pgx_i_put(&p, reg + step * c, pgx_i_fx(v[c]));
+    pgx_i_end(p);
+}
 
 void pgx_set_gradient(float r_init, float g_init, float b_init, float a_init, float r_dx, float r_dy, float g_dx, float g_dy, float b_dx, float b_dy, float a_dx, float a_dy)
 {
     const float g[3][4] = { { r_init, g_init, b_init, a_init }, { r_dx, g_dx, b_dx, a_dx }, { r_dy, g_dy, b_dy, a_dy } };
     uint32_t *p = pgx_i_room(24);
-    for (int i = 0; i < 12; i++) pgx_i.grad[i / 4][i % 4] = g[i / 4][i % 4];
-    pgx_i.lost &= ~PGX_LOST_GRAD;
+    const bool later = pgx_i.clip[0] > 0 || pgx_i.clip[1] > 0;  /* pgx_i_gradient() probably has to write another start */
+    for (int i = 0; i < 3; i++) for (int c = 0; c < 4; c++) pgx_i.grad[i][c] = g[i][c];
+    pgx_i.lost = (pgx_i.lost & ~PGX_LOST_GRAD) | (later ? PGX_LOST_GRAD_START : 0);
     if (!p) return;
     for (uint32_t c = 0; c < 4; c++) {
-        pgx_i_put(&p, PGX_REG_GRAD_START(c), pgx_i_fx(g[0][c]));
+        if (!later) pgx_i_put(&p, PGX_REG_GRAD_START(c), pgx_i_fx(g[0][c]));
         pgx_i_put(&p, PGX_REG_GRAD_DX(c), pgx_i_fx(g[1][c]));
         pgx_i_put(&p, PGX_REG_GRAD_DY(c), pgx_i_fx(g[2][c]));
     }
@@ -385,34 +428,36 @@ void pgx_i_draw(uint32_t cmd) { pgx_i_cmd(PGX_CMD_HOLD | PGX_REG_DRAW_CMD, cmd |
 
 void pgx_i_translate(float x, float y)
 {
-    uint32_t *p = pgx_i_room(6);
-    if (!p) return;
-    pgx_i_keep(&p, PGX_REG_MATRIX(2), pgx_i_bits(x + 0.0f));
-    pgx_i_keep(&p, PGX_REG_MATRIX(5), pgx_i_bits(y + 0.0f));
-    pgx_i_keep(&p, PGX_REG_MATMULT, PGX_MATMULT_TRANSLATE);
-    pgx_i_end(p);
+    uint32_t *p = pgx_i_room(8);
+    if (p) pgx_i_end(pgx_i_translate_words(p, x, y));
 }
 
 void pgx_i_matrix(const float m[9])
 {
-    uint32_t *p = pgx_i_room(20), b[9];
+    const uint32_t *b = (const uint32_t *)(const void *)m;
+    uint32_t t[9];
+#if !defined(__GNUC__)                  /* others may assume that floats are not read as integers */
+    for (int i = 0; i < 9; i++) t[i] = pgx_i_bits(m[i]);
+    b = t;
+#else
+    __asm("" : : "m"(*(const float (*)[9])m));
+    (void)t;
+#endif
+    if (!((b[0] ^ 0x3f800000u) | (b[4] ^ 0x3f800000u) | (b[8] ^ 0x3f800000u) | ((b[1] | b[3] | b[6] | b[7]) << 1))) { pgx_i_translate(m[2], m[5]); return; }
+    uint32_t *p = pgx_i_room(22), *s = &pgx_i.shadow[PGX_REG_MATRIX(0) / 4], reg = PGX_REG_MATRIX(0);
     if (!p) return;
-    for (int i = 0; i < 9; i++) b[i] = pgx_i_bits(m[i] + 0.0f);         /* + 0: no negative zero */
-    pgx_i_keep(&p, PGX_REG_MATRIX(2), b[2]);                    /* first, since it may change the others */
-    pgx_i_keep(&p, PGX_REG_MATRIX(5), b[5]);
-    if (!((b[0] ^ 0x3f800000u) | (b[4] ^ 0x3f800000u) | (b[8] ^ 0x3f800000u) | b[1] | b[3] | b[6] | b[7])) pgx_i_keep(&p, PGX_REG_MATMULT, PGX_MATMULT_TRANSLATE);
-    else {
-        /* MM00 is noted first, as it may change MATMULT; the others have no side effects */
-        pgx_i_keep(&p, PGX_REG_MATRIX(0), b[0]);
-        for (int i = 1; i < 9; i++) if (i != 2 && i != 5) {
-            uint32_t reg = PGX_REG_MATRIX(i), bit = 1u << (reg / 4 & 31), *known = &pgx_i.known[reg / 128];
-            if (*known & bit && pgx_i.shadow[reg / 4] == b[i]) continue;
-            *known |= bit;
-            pgx_i.shadow[reg / 4] = b[i];
-            pgx_i_put(&p, reg, b[i]);
-        }
-        pgx_i_keep(&p, PGX_REG_MATMULT, 0);
+    /* MM00 to MM21 are the bits 24 to 31 of one word, MM22 is bit 0 of the next one */
+    uint32_t known = pgx_i.known[PGX_REG_MATRIX(0) / 128] >> 24 | (pgx_i.known[PGX_REG_MATRIX(8) / 128] & 1u) << 8;
+    if (pgx_i_after_mm12(p)) { pgx_i_drop(PGX_REG_MATMULT); pgx_i_keep(&p, PGX_REG_MATMULT, 0); }
+    for (int i = 0; i < 9; i++, reg += 4, known >>= 1) {
+        const uint32_t v = b[i];
+        if (known & 1u && s[i] == v) continue;
+        s[i] = v;
+        pgx_i_put(&p, reg, v);
     }
+    pgx_i.known[PGX_REG_MATRIX(0) / 128] |= 0xff000000u;
+    pgx_i.known[PGX_REG_MATRIX(8) / 128] |= 1u;
+    pgx_i_keep(&p, PGX_REG_MATMULT, 0);                         /* last, since writing MM00 changes it */
     pgx_i_end(p);
 }
 
@@ -423,13 +468,30 @@ void pgx_i_rect(int x0, int y0, int x1, int y1)
     int cx = pgx_i_max(x0, 0), cy = pgx_i_max(y0, 0);
     if (cx >= x1 || cy >= y1) return;
     if (pgx_i.lost) pgx_i_restore(~PGX_LOST_GRAD);
-    if (pgx_i.gradient) pgx_i_gradient(x0, y0);
+    if (!pgx_i.gradient) {
+        uint32_t *p = pgx_i_room(6);
+        if (p) pgx_i_end(pgx_i_rect_words(p, cx, cy, x1, y1));
+        return;
+    }
+    pgx_i_gradient(x0, y0);
     uint32_t *p = pgx_i_room(6);
     if (!p) return;
-    p[0] = PGX_REG_STARTXY; p[1] = pgx_i_yx(cx, cy);
-    p[2] = PGX_REG_ENDXY; p[3] = pgx_i_yx(x1, y1);
-    p[4] = PGX_CMD_HOLD | PGX_REG_DRAW_CMD; p[5] = PGX_DRAW_RECT | (pgx_i.gradient ? PGX_DRAW_GRADIENT : 0);
-    pgx_i.cl->offset += 6;
+    pgx_i_put(&p, PGX_REG_STARTXY, pgx_i_yx(cx, cy));
+    pgx_i_put(&p, PGX_REG_ENDXY, pgx_i_yx(x1, y1));
+    pgx_i_put(&p, PGX_CMD_HOLD | PGX_REG_DRAW_CMD, PGX_DRAW_RECT | PGX_DRAW_GRADIENT);
+    pgx_i_end(p);
+}
+
+/* image without scaling: u = x + tx, v = y + ty */
+void pgx_i_image(float tx, float ty, int x0, int y0, int w, int h)
+{
+    if (w <= 0 || h <= 0) return;
+    const int x1 = pgx_i_end_of(x0, w), y1 = pgx_i_end_of(y0, h), cx = pgx_i_max(x0, 0), cy = pgx_i_max(y0, 0);
+    if (pgx_i.gradient) { pgx_i_translate(tx, ty); pgx_i_rect(x0, y0, x1, y1); return; }
+    if (cx >= x1 || cy >= y1) return;
+    if (pgx_i.lost) pgx_i_restore(~PGX_LOST_GRAD);
+    uint32_t *p = pgx_i_room(14);
+    if (p) pgx_i_end(pgx_i_rect_words(pgx_i_translate_words(p, tx, ty), cx, cy, x1, y1));
 }
 
 PGX_FAST void pgx_i_poly(const float *v, int n, uint32_t cmd)
