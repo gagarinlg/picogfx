@@ -2601,8 +2601,9 @@ static void ring_pieces(void)
     const bool start = shape.cap0 == PGX_VG_CAP_BUTT, end = shape.cap1 == PGX_VG_CAP_BUTT;
 
     if (shape.cap0 == PGX_VG_CAP_ROUND) ring_cap(shape.from, shape.cap0, false);
+    if (shape.closed) pgx_i_arc(shape.x, shape.y, shape.rx, shape.width, shape.from, shape.to, start, end, g.aa != 0);
     if (shape.cap1 == PGX_VG_CAP_ROUND) ring_cap(shape.to, shape.cap1, true);
-    if (shape.to > shape.from) pgx_i_arc(shape.x, shape.y, shape.rx, shape.width, shape.from, shape.to, start, end, g.aa != 0);
+    if (!shape.closed && shape.to > shape.from) pgx_i_arc(shape.x, shape.y, shape.rx, shape.width, shape.from, shape.to, start, end, g.aa != 0);
 }
 
 /* A conical gradient has its own matrix in each quadrant, so the ring is divided there. The original library takes the number of parts from
@@ -2908,7 +2909,9 @@ static uint32_t ring(float cx, float cy, float r, float a0, float a1, const pgx_
     if (!q) return pgx_v_error(PGX_VG_ERR_BAD_HANDLE);
     if (!(r > 0)) return pgx_v_error(PGX_VG_ERR_INVALID_ARGUMENTS);
 
-    const float width = pgx_v.width, box[4] = { cx - r, cy - r, cx + r, cy + r };
+    const float width = pgx_v.width;
+    r = pgx_i_maxf(r, 0.5f * width);                            /* the inner side does not pass the centre */
+    const float box[4] = { cx - r, cy - r, cx + r, cy + r };
     a1 = pgx_i_minf(a1, a0 + 360);
     const float span = a1 - a0;
     const bool simple = !(pgx_v.quality & PGX_VG_QUALITY_MAXIMUM) && cap0 != PGX_VG_CAP_SQUARE && cap1 != PGX_VG_CAP_SQUARE;
@@ -2928,8 +2931,6 @@ static uint32_t ring(float cx, float cy, float r, float a0, float a1, const pgx_
     }
 
     if (!(a1 > a0)) return 0;
-    r = pgx_i_maxf(r, 0.5f * width);                            /* the inner side does not pass the centre */
-
     const uint8_t seg[2] = { PGX_VG_PRIM_MOVE, span > 180 ? PGX_VG_PRIM_LCWARC : PGX_VG_PRIM_SCWARC };
     const float d[7] = { cx + r * pgx_cos(a0), cy + r * pgx_sin(a0), r, r, 0, cx + r * pgx_cos(a1), cy + r * pgx_sin(a1) };
     const pgx_v_shape s = { seg, 2, d, 7, 1, 1, 0, 0 };

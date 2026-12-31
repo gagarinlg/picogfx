@@ -7,10 +7,11 @@
 #include "../src/pgx_shader_blur.h"
 static void e_blur(void)
 {
-    pgx_image_t src = { SRCB, 64, 64, -1, PGX_RGBA8888 }, tmp = { SRCI, 64, 64, -1, PGX_L8 };
-    static uint32_t work[64 * 64] __attribute__((aligned(16))), out[64 * 64] __attribute__((aligned(16)));
-    (void)tmp;
-    pgx_image_t w = { (uintptr_t)work, 64, 64, -1, PGX_RGBA8888 }, o = { (uintptr_t)out, 64, 64, -1, PGX_RGBA8888 };
+    static pgx_buffer_t memory;
+    if (!memory.base_phys) memory = pgx_buffer_create(2 * 64 * 64 * 4);
+
+    pgx_image_t src = { SRCB, 64, 64, -1, PGX_RGBA8888 };
+    pgx_image_t w = { memory.base_phys, 64, 64, -1, PGX_RGBA8888 }, o = { memory.base_phys + 64 * 64 * 4, 64, 64, -1, PGX_RGBA8888 };
     pgx_set_blend_blit(PGX_BL_SRC);
     static const uint8_t level[4] = { 1, 2, 3, 5 };
     for (int i = 0; i < 4; i++) { pgx_image_blur(&o, &w, &src, level[i]); pgx_bind_src_tex(o.base, 64, 64, PGX_RGBA8888, -1, 0); pgx_blit((i & 1) * 64, (i >> 1) * 64); }
