@@ -84,6 +84,8 @@ static void a_ring_list(int sectors)
         nema_cl_bind_sectored_circular(own, sectors);
     else
         nema_cl_bind_circular(own);
+    nema_bind_dst_tex(FB, FBW, FBH, NEMA_RGBA8888, -1);
+    nema_set_clip(0, 0, FBW, FBH);
     nema_set_blend_fill(NEMA_BL_SRC);
     for (int i = 0; i < 400; i++)
         nema_fill_rect(i % 20 * 6, i / 20 * 6, 5, 5, 0xff000000u | (uint32_t)i * 1234567u);

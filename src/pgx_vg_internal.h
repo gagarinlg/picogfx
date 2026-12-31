@@ -50,6 +50,7 @@ typedef struct {
     bool            ready, own_stencil;
     pgx_buffer_t    stencil;
     int             w, h;
+    const pgx_buffer_t *lut;                    /* of the gradient that was prepared last */
     pgx_buffer_t    dist;                       /* 128 x 128, distance from the centre, for radial gradients without radial unit */
     pgx_buffer_t    cover;                      /* 256 x 1, coverage for each stencil value, without vector unit */
     bool            exact_thin;

@@ -59,13 +59,13 @@ int pgx_wait_idle(void)
 }
 
 /* ------------------------------------------------------------------ own drawing: everything it changes is marked as lost */
-static void bind_image(int unit, const pgx_image_t *i, uint32_t mode)
+void pgx_i_bind_image(int unit, const pgx_image_t *i, uint32_t mode)
 {
     const pgx_i_tex t = { (uint32_t)i->base, i->format, mode, i->w, i->h, i->stride < 0 ? pgx_stride_size(i->format, (pgx_tex_mode_t)mode, i->w) : i->stride };
     pgx_i_tex_regs(unit, &t);
 }
 
-static void cover(int w, int h)                         /* one rectangle over the whole target */
+void pgx_i_cover(int w, int h)                         /* one rectangle over the whole target */
 {
     pgx_i_clip(0, 0, w, h);
     pgx_i_cmd(PGX_REG_STARTXY, 0);
@@ -74,7 +74,7 @@ static void cover(int w, int h)                         /* one rectangle over th
 }
 #define LOST (PGX_LOST_BLEND | PGX_LOST_CONST | PGX_LOST_CLIP | PGX_LOST_TEX(0) | PGX_LOST_TEX(1))
 
-static bool usable(const pgx_image_t *d, const pgx_image_t *s)
+bool pgx_i_usable(const pgx_image_t *d, const pgx_image_t *s)
 {
     if (!pgx_i.cl) { pgx_i_error(PGX_ERR_NO_BOUND_CL); return false; }
     return d && s && d->w && d->h && s->w && s->h && d->w <= 0x7fff && d->h <= 0x7fff && s->w <= 2048 && s->h <= 2048 &&
@@ -86,24 +86,24 @@ static void copy(const pgx_image_t *dst, const pgx_image_t *src, uint32_t mode)
     static const pgx_word w = { LO_OUT, HI_END | HI_R0 };
     const float m[9] = { (float)src->w / (float)dst->w, 0, 0, 0, (float)src->h / (float)dst->h, 0, 0, 0, 1 };
     pgx_i.lost |= LOST;
-    bind_image(0, dst, 0);
-    bind_image(1, src, mode);
+    pgx_i_bind_image(0, dst, 0);
+    pgx_i_bind_image(1, src, mode);
     pgx_i_matrix(m);
     pgx_i_set(PGX_REG_ROP, 1);
     pgx_i_code(CODE(0) | CODE_PRELOAD(1, 0, 0) | (uint32_t)pgx_i_program(&w, 1));
-    cover(dst->w, dst->h);
+    pgx_i_cover(dst->w, dst->h);
 }
 
 int pgx_image_copy(const pgx_image_t *dst, const pgx_image_t *src)
 {
-    if (!usable(dst, src) || dst->w != src->w || dst->h != src->h) return -1;
+    if (!pgx_i_usable(dst, src) || dst->w != src->w || dst->h != src->h) return -1;
     copy(dst, src, 0);
     return 0;
 }
 
 int pgx_image_scale(const pgx_image_t *dst, const pgx_image_t *src)
 {
-    if (!usable(dst, src)) return -1;
+    if (!pgx_i_usable(dst, src)) return -1;
     copy(dst, src, PGX_FILTER_BL);
     return 0;
 }
@@ -119,19 +119,19 @@ static void blur_pass(const pgx_image_t *dst, const pgx_image_t *src, int dx, in
     c[2] = pgx_i_yx(-16 * dx, -16 * dy);
     c[3] = pgx_i_yx(16 * dx, 16 * dy);
     pgx_i.lost |= LOST;
-    bind_image(0, dst, 0);
-    bind_image(1, src, 0);
+    pgx_i_bind_image(0, dst, 0);
+    pgx_i_bind_image(1, src, 0);
     pgx_i_matrix(one);
     pgx_i_set(PGX_REG_ROP, 1);
     for (int i = 0; i < 4; i++) pgx_i_set(PGX_REG_CONST(i), c[i]);
     pgx_i_code(BLUR3D_CODEPTR | (uint32_t)pgx_i_program(w, BLUR3D_WORDS));
-    cover(dst->w, dst->h);
+    pgx_i_cover(dst->w, dst->h);
 }
 
 /* Repeated with the distances 1, 2, 4, ... this comes close to a Gaussian curve. */
 int pgx_image_blur(const pgx_image_t *dst, const pgx_image_t *tmp, const pgx_image_t *src, int level)
 {
-    if (!usable(dst, src) || !usable(tmp, dst) || !pgx_format_supported(tmp->format, PGX_USE_SOURCE)) return -1;
+    if (!pgx_i_usable(dst, src) || !pgx_i_usable(tmp, dst) || !pgx_format_supported(tmp->format, PGX_USE_SOURCE)) return -1;
     if (dst->w != src->w || dst->h != src->h || tmp->w != src->w || tmp->h != src->h || tmp->base == dst->base || tmp->base == src->base) return -1;
     if (level < 1 || level > 5) return -1;
     for (int i = 0; i < level; i++) {

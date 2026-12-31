@@ -12,6 +12,7 @@
 #endif
 
 #include "pgx_internal.h"
+#include "pgx_raw.h"
 
 #define E0 PGX_AA_E0
 #define E1 PGX_AA_E1
@@ -75,6 +76,46 @@ void pgx_raster_triangle_p2_f(float x2, float y2)
 {
     pgx_i.tri[4] = x2; pgx_i.tri[5] = y2;
     pgx_raster_triangle_f(pgx_i.tri[0], pgx_i.tri[1], pgx_i.tri[2], pgx_i.tri[3], x2, y2);
+}
+
+/* Corner i of a triangle goes into the registers of vertex 0, 1 or 2; the other two stay */
+static void next_triangle(int vertex, const float *corner, uint32_t cmd)
+{
+    uint32_t *p = pgx_i_room(6);
+    if (!p) return;
+    p = pgx_i_vertex(p, vertex, corner);
+    pgx_i_put(&p, PGX_CMD_HOLD | PGX_REG_DRAW_CMD, cmd);
+    pgx_i_end(p);
+}
+
+/* A strip replaces the vertices in turn, a fan only the last two. */
+static void draw_corners(const float *corners, int n, int stride, bool fan)
+{
+    if (n < 3) return;
+
+    float v[6];
+    for (int i = 0; i < 3; i++) {
+        v[2 * i] = corners[i * stride];
+        v[2 * i + 1] = corners[i * stride + 1];
+    }
+
+    const uint32_t edges = triangle_edges();
+    pgx_i_tri(v, edges);
+    for (int i = 3; i < n; i++) {
+        const float *corner = corners + i * stride;
+        const int vertex = fan ? 2 - (i & 1) : i % 3;
+        v[2 * vertex] = corner[0];
+        v[2 * vertex + 1] = corner[1];
+        if (pgx_i.gradient) pgx_i_tri(v, edges);
+        else next_triangle(vertex, corner, PGX_DRAW_TRIANGLE | edges | pgx_i.flags);
+    }
+}
+void pgx_raster_triangle_strip_f(const float *corners, int n, int stride) { draw_corners(corners, n, stride, false); }
+void pgx_raster_triangle_fan_f(const float *corners, int n, int stride) { draw_corners(corners, n, stride, true); }
+
+void pgx_raster_quad_f_(float x0, float y0, float x1, float y1, float x2, float y2, float x3, float y3)
+{
+    pgx_raster_quad_f(x0, y0, x1, y1, x2, y2, x3, y3);
 }
 
 #define FX(v) ((float)(v) * (1.0f / 65536.0f))
@@ -965,7 +1006,7 @@ static float hole_of_quad(const float *v)                       /* half the dist
 }
 
 /* Outline of a polygon with 3 or 4 corners. Two triangles for every edge, of which the sides along the outline are smooth. Like the original
-   it draws nothing if a quad is not convex; pgx_draw_polygon_aa() can do it. */
+   it draws nothing if a quad is not convex; pgx_vg_draw_path() can do that. */
 static void outline(const float *v, int n, float w, uint32_t rgba)
 {
     if (!(w > 0)) {

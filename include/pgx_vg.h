@@ -222,6 +222,14 @@ uint32_t pgx_vg_draw_circle(float cx, float cy, float r, pgx_matrix3x3_t m, PGX_
 uint32_t pgx_vg_draw_ring(float cx, float cy, float ring_radius, float angle_start, float angle_end, PGX_VG_PAINT_HANDLE paint);
 uint32_t pgx_vg_draw_ring_generic(float cx, float cy, float ring_radius, float angle_start, float angle_end, PGX_VG_PAINT_HANDLE paint, uint8_t has_caps) PGX_OLD("use pgx_vg_draw_ring");
 
+/* =============================================================== below the usual interface
+   Exported by the original library, but not declared in its headers */
+void pgx_vg_path_get_bbox(PGX_VG_PATH_HANDLE path, float *min_x, float *min_y, float *max_x, float *max_y);     /* without matrix and stroke, whole numbers */
+void pgx_vg_set_error(uint32_t error);                  /* add bits to those that pgx_vg_get_error() will return */
+void *pgx_vg_get_context(void);                         /* internal state of this thread; its layout may change with every version */
+const pgx_buffer_t *pgx_vg_get_lut(void);               /* colours of the gradient that was prepared last, or 0 */
+const pgx_buffer_t *pgx_vg_get_stencil(void);
+
 /* =============================================================== TSVG files */
 #define PGX_VG_TSVG_DISABLE_NONE    0x00000000U
 #define PGX_VG_TSVG_DISABLE_CAPS    0x00000001U

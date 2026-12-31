@@ -8,9 +8,13 @@ Every public name of picogfx gets a macro with the name it has in the vendor's i
 (pgx_ext.h and the list OWN) are left out."""
 import os, re
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..')
-HEADERS = ['pgx.h', 'pgx_font.h', 'pgx_vg.h']
-OWN = {'PGX_H', 'PGX_FONT_H', 'PGX_VG_H', 'PGX_NEMA_NAMES', 'PGX_BL_', 'PGX_VERSION_MAJOR', 'PGX_VERSION_MINOR',
-       'PGX_VERSION_PATCH', 'PGX_AA_ALL', 'PGX_A1', 'PGX_CL_ALIGNMENT_MASK'}
+HEADERS = ['pgx.h', 'pgx_font.h', 'pgx_vg.h', 'pgx_raw.h', 'pgx_filter.h']
+OWN = {'PGX_H', 'PGX_EQUALIZE_CALLS', 'PGX_RAW_H', 'PGX_FILTER_H', 'PGX_FONT_H', 'PGX_VG_H', 'PGX_NEMA_NAMES', 'PGX_BL_', 'PGX_VERSION_MAJOR', 'PGX_VERSION_MINOR',
+       'PGX_VERSION_PATCH', 'PGX_AA_ALL', 'PGX_A1', 'PGX_CL_ALIGNMENT_MASK',
+       # alternatives to functions of the original
+       'pgx_enable_anchored_gradient', 'pgx_hide_triangles', 'pgx_interpolate_texture', 'pgx_mat4x4_perspective_rh', 'pgx_set_blend_complete',
+       'pgx_string_indexed_size', 'pgx_stroke_rounded_rect_aa', 'pgx_vg_draw_path_perspective', 'pgx_vg_draw_tsvg_isolated',
+       'pgx_vg_paint_set_grad_conical_exact', 'pgx_vg_set_exact_thin_lines'}
 SPECIAL = {'pgx_color_var_t': ['color_var_t'], 'pgx_free': ['tsi_free'], 'pgx_malloc': ['tsi_malloc'], 'pgx_malloc_pool': ['tsi_malloc_pool'],
            'pgx_malloc_init': ['tsi_malloc_init'], 'pgx_malloc_init_pool': ['tsi_malloc_init_pool'],
            'pgx_malloc_init_pool_aligned': ['tsi_malloc_init_pool_aligned'], 'pgx_virt2phys': ['tsi_virt2phys'], 'pgx_phys2virt': ['tsi_phys2virt'],

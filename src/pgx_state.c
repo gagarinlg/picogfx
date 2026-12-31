@@ -389,12 +389,19 @@ void pgx_i_restore(uint32_t what)
 }
 
 /* ------------------------------------------------------------------ clip rectangle, edges, gradient */
-void pgx_set_clip(int32_t x, int32_t y, uint32_t w, uint32_t h)
+void pgx_i_clip_corners(int c[4], int32_t x, int32_t y, uint32_t w, uint32_t h)
 {
     int64_t x1 = (int64_t)x + w, y1 = (int64_t)y + h;
-    int c[4] = { pgx_i_max(x, 0), pgx_i_max(y, 0), x1 > 0x7fff ? 0x7fff : x1 < 0 ? 0 : (int)x1, y1 > 0x7fff ? 0x7fff : y1 < 0 ? 0 : (int)y1 };
-    if (c[0] > c[2]) c[0] = c[2];
-    if (c[1] > c[3]) c[1] = c[3];
+    c[2] = x1 > 0x7fff ? 0x7fff : x1 < 0 ? 0 : (int)x1;
+    c[3] = y1 > 0x7fff ? 0x7fff : y1 < 0 ? 0 : (int)y1;
+    c[0] = pgx_i_min(pgx_i_max(x, 0), c[2]);
+    c[1] = pgx_i_min(pgx_i_max(y, 0), c[3]);
+}
+
+void pgx_set_clip(int32_t x, int32_t y, uint32_t w, uint32_t h)
+{
+    int c[4];
+    pgx_i_clip_corners(c, x, y, w, h);
     for (int i = 0; i < 4; i++) pgx_i.clip[i] = c[i];
     pgx_i.lost &= ~PGX_LOST_CLIP;
     pgx_i_clip(c[0], c[1], c[2], c[3]);

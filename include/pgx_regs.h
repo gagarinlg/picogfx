@@ -15,6 +15,7 @@
 #define PGX_REG_IMEM_ADDR       0x0c4u                  /* 4.2 */
 #define PGX_REG_IMEM_LOW        0x0c8u
 #define PGX_REG_IMEM_HIGH       0x0ccu
+#define PGX_REG_BURST_SIZE      0x0d0u                  /* 4.7 */
 #define PGX_REG_CMDSTATUS       0x0e8u                  /* 4.5 */
 #define PGX_REG_CMDRINGSTOP     0x0ecu
 #define PGX_REG_CMDADDR         0x0f0u
@@ -33,7 +34,10 @@
 #define PGX_REG_VERTEX_Y(n)     (0x124u + 16u * (uint32_t)(n))
 #define PGX_REG_FAN_Y           0x128u                  /* 11.3 */
 #define PGX_REG_DRAW_COLOR      0x12cu
+#define PGX_REG_BYPASS(n)       (0x138u + 4u * (uint32_t)(n))
 #define PGX_REG_CLID            0x148u
+#define PGX_REG_CLIP2MIN        0x158u
+#define PGX_REG_CLIP2MAX        0x15cu
 #define PGX_REG_MATRIX(n)       (0x160u + 4u * (uint32_t)(n))     /* 6.4 */
 #define PGX_REG_DEPTH(n)        (0x184u + 4u * (uint32_t)(n))
 #define PGX_REG_GRAD_DX(c)      (0x1a0u + 8u * (c))     /* 7.4 */
@@ -43,10 +47,14 @@
 #define PGX_REG_DST_KEY         0x1d4u
 #define PGX_REG_ROP_COLOR       0x1d8u
 #define PGX_REG_CODEPTR2        0x1e0u                  /* 11.3; the depth function on cores with depth unit */
+#define PGX_REG_DEPTH_RANGE(n)  (0x1e4u + 4u * (uint32_t)(n))
 #define PGX_REG_ID              0x1ecu                  /* 4.6 */
 #define PGX_REG_CONFIG          0x1f0u
 #define PGX_REG_CONFIGH         0x1f4u
 #define PGX_REG_CONST(n)        (0x200u + 4u * (uint32_t)(n))     /* 4.2 */
+#define PGX_REG_DEBUG_STATUS    0x2f0u                  /* 4.7 */
+#define PGX_REG_DEBUG_ADDR      0x2f4u
+#define PGX_REG_DEBUG_DATA      0x2f8u
 #define PGX_REG_VERTEX_MATRIX(n) (0x360u + 4u * (uint32_t)(n))
 #define PGX_REG_VERTEX_MODE     0x388u
 #define PGX_REG_HOLD            0xff4u                  /* 4.7 */

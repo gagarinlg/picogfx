@@ -49,6 +49,35 @@ int pgx_image_scale(const pgx_image_t *dst, const pgx_image_t *src);            
    off, not rounded, so an area may become up to about one level darker per pass. */
 int pgx_image_blur(const pgx_image_t *dst, const pgx_image_t *tmp, const pgx_image_t *src, int level);
 
+/* What the functions of the original library with similar names should do (pgx_filter.h). All of them work on both variants and use one
+   pass for the whole image, dst and tmp must have the size of src, and the results are 0 or -1 as above. */
+int pgx_image_rgb_to_ycbcr(const pgx_image_t *dst, const pgx_image_t *src);             /* BT.601, 0..255; red = y, green = cb, blue = cr */
+int pgx_image_ycbcr_to_rgb(const pgx_image_t *dst, const pgx_image_t *src);
+
+/* Add the difference between a pixel and the mean value around it. strength: 0 to 1. dst must not be src */
+typedef enum pgx_sharpen_e {
+    PGX_SHARPEN_GAUSS   = 0,            /* of 3 x 3 pixels, those in the middle count more */
+    PGX_SHARPEN_LAPLACE = 1             /* of the four neighbours */
+} pgx_sharpen_t;
+int pgx_image_sharpen(const pgx_image_t *dst, const pgx_image_t *src, pgx_sharpen_t kind, float strength);
+
+/* Remove single wrong pixels: the middle one of three in a row, then of three in a column. tmp holds the first result; dst may be src */
+int pgx_image_median(const pgx_image_t *dst, const pgx_image_t *tmp, const pgx_image_t *src);
+/* Picture of a sensor (PGX_L8; blue, green over green, red) to colours, bilinear. Five passes. tmp needs 8 bits per channel */
+int pgx_image_debayer(const pgx_image_t *dst, const pgx_image_t *tmp, const pgx_image_t *src);
+
+/* Each pixel of dst shows the texel of src whose place is in map, which has the size of dst and 4 bytes per pixel in the format
+   PGX_RGBA8888: 16 * u + (16 * v << 16). mode: of the texture src, for example PGX_FILTER_BL */
+int pgx_image_warp(const pgx_image_t *dst, const pgx_image_t *src, const pgx_image_t *map, uint32_t mode);
+
+/* Replace every value of red, green and blue by another one: table[old] = new. The functions below fill the 256 values, and
+   pgx_table_store() brings them to a buffer of 256 bytes in the order that the GPU needs. dst may be src. */
+int  pgx_image_table(const pgx_image_t *dst, const pgx_image_t *src, const pgx_buffer_t *table);
+int  pgx_table_store(pgx_buffer_t *table, const uint8_t values[256]);             /* 0 = good, -1 = no memory or too small */
+void pgx_table_gamma(uint8_t values[256], float exponent);
+void pgx_table_contrast(uint8_t values[256], int low, int high);                        /* low..high becomes 0..255 */
+void pgx_table_equalize(uint8_t values[256], const int histogram[256]);                 /* number of pixels for each value */
+
 /* Bring a palette of up to 256 entries into the order that PGX_BLOP_LUT needs. entry_size: 2 or 4 bytes. dst has 256 entries and
    must not be src. Entries beyond count become 0. */
 void pgx_palette_swizzle(void *dst, const void *src, int count, int entry_size);

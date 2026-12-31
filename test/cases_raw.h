@@ -1,0 +1,339 @@
+/* SPDX-License-Identifier: MIT */
+/* Copyright (c) 2026 Malte Langermann */
+/* Functions that the original library exports without declaring them in a header: pgx_raw.h, pgx_filter.h. Included by cases.c. */
+#ifdef PGX_H
+#include "pgx_raw.h"
+#include "pgx_filter.h"
+#else
+uint32_t nema_readHwConfig(void);
+void nema_set_error(uint32_t error);
+void nema_set_clip_temp(int32_t x, int32_t y, uint32_t w, uint32_t h);
+void nema_set_clip_pop(void);
+void nema_set_matrix_all(const float m[9]);
+void nema_set_matrix_translate(float x, float y);
+void nema_set_matrix_scale(float x, float y, float w, float h, float src_x, float src_y, float src_w, float src_h);
+void nema_raster_triangle_strip_f(const float *corners, int n, int stride);
+void nema_raster_triangle_fan_f(const float *corners, int n, int stride);
+void nema_set_gradient_fx(int r, int g, int b, int a, int r_dx, int r_dy, int g_dx, int g_dy, int b_dx, int b_dy, int a_dx, int a_dy);
+void nema_load_frag_shader(const uint32_t *words, int count, uint32_t address);
+void nema_set_frag_ptr(uint32_t codeptr);
+void nema_blender_init(void);
+void nema_set_const_reg_single(uint32_t n, uint32_t part, float value);
+void nema_set_rop_blend_mode(uint32_t value);
+void nema_set_rop_const_color(uint32_t rgba);
+int  nema_rb_submit_cmdlist(const nema_cmdlist_t *cl, int words);
+void nema_rb_submit_cl_id(int id);
+void nema_blit_yuv420_planar(uintptr_t y_plane, uintptr_t u_plane, uintptr_t v_plane, int w, int h, int stride, int x, int y);
+void nema_blit_yuv422_planar(uintptr_t y_plane, uintptr_t u_plane, uintptr_t v_plane, int w, int h, int stride, int x, int y);
+void nema_blit_yuv444_planar(uintptr_t y_plane, uintptr_t u_plane, uintptr_t v_plane, int w, int h, int stride, int x, int y);
+void nema_blit_blur(const uint8_t kernel[9], int x, int y, int w, int h);
+void nema_blit_edge(const uint8_t kernel[9], int x, int y, int w, int h);
+void nema_blit_mean(int x, int y, int w, int h);
+void nema_blit_gauss(int x, int y, int w, int h);
+void nema_blit_sharpen_gauss(int x, int y, int w, int h, float strength);
+void nema_blit_sharpen_laplace(int x, int y, int w, int h, float strength);
+void nema_blit_median(int w, int h);
+void nema_blit_contrast_linear(int x, int y, int w, int h, int low, int high);
+void nema_blit_color_correction(const uint8_t m[9], int x, int y, int w, int h);
+void nema_blit_binary(int x, int y, int w, int h, float threshold);
+void nema_blit_rgb_to_ycbcr(int w, int h);
+void nema_blit_ycbcr_to_rgb(int w, int h);
+void nema_blit_hist_equalization(int w, int h, const int histogram[256]);
+void nema_blit_gamma(int w, int h, nema_buffer_t *table);
+void nema_blit_warp(uintptr_t map, int w, int h, nema_tex_format_t format, int stride, int x, int y);
+void nema_blit_bayer_L8_to_RGB(int w, int h);
+void nema_blit_debayer(int w, int h);
+void nema_blit_3L8_to_RGB(int w, int h);
+void nema_blit_RGB_to_3L8(int w, int h);
+#endif
+
+#define SPARE (FB + 0x1d000)            /* the rest of the test memory */
+
+/* ------------------------------------------------------------------ registers */
+static const float r_corners[] = { 10, 10, 60, 14, 14, 50, 64, 60, 20, 110, 70, 100, 110, 120, 120, 30 };
+
+static void r_strip(void)
+{
+    nema_set_blend_fill(NEMA_BL_SIMPLE);
+    nema_set_raster_color(HALF);
+    nema_raster_triangle_strip_f(r_corners, 7, 2);
+    nema_enable_aa(1, 1, 1, 1);
+    nema_set_raster_color(0x802020e0u);
+    nema_raster_triangle_fan_f(r_corners, 8, 2);
+    nema_enable_aa(0, 0, 0, 0);
+}
+
+static void r_matrix(void)
+{
+    static const float m[9] = { 0.7f, 0.4f, -3, -0.3f, 0.9f, 12, 0.002f, 0.001f, 1 };
+
+    srcb(NEMA_FILTER_BL | NEMA_TEX_REPEAT);
+    nema_set_blend_blit(NEMA_BL_SRC);
+    nema_set_matrix_translate(5, 7);
+    nema_raster_rect(5, 7, 50, 50);
+    nema_set_matrix_scale(64, 4, 60, 40, 8, 8, 30, 50);
+    nema_raster_rect(64, 4, 60, 40);
+    nema_set_matrix_all(m);
+    nema_raster_rect(4, 62, 120, 62);
+}
+
+static void r_gradient(void)
+{
+    nema_set_blend_fill(NEMA_BL_SRC);
+    nema_enable_gradient(1);
+    nema_set_gradient_fx(10 << 16, 200 << 16, 90 << 16, 255 << 16, 1 << 16, 1 << 15, -(1 << 16), 0, 0, 1 << 16, 0, 0);
+    nema_raster_rect(10, 10, 100, 100);
+    nema_enable_gradient(0);
+}
+
+static void r_program(void)
+{
+    srcb(0);
+    nema_set_blend_blit(NEMA_BL_SRC);
+    nema_blender_init();
+    nema_blit(4, 4);
+    nema_set_rop_const_color(0xff808080u);
+    nema_set_rop_blend_mode(NEMA_BF_ONE | NEMA_BF_ZERO << 8);
+    nema_blit(60, 60);
+}
+
+static void r_constants(void)
+{
+    srcb(0);
+    nema_set_blend_blit(NEMA_BL_SRC | NEMA_BLOP_MODULATE_RGB);
+    nema_set_const_color(0xff4080ffu);
+    nema_blit(0, 0);
+    nema_cl_add_cmd(0x200, 0xff80ff40u);
+    nema_blit(64, 64);
+    nema_cl_add_cmd(0x200, 0);
+}
+
+static void r_clip(void)
+{
+    nema_set_clip(10, 10, 100, 100);
+    nema_set_clip_temp(20, 30, 40, 50);
+    nema_fill_rect(0, 0, 128, 128, RED);
+    nema_set_clip_pop();
+    nema_fill_rect(70, 0, 128, 128, GREEN);
+}
+
+static void r_values(void)
+{
+    note_position = 0;
+    note(nema_readHwConfig());
+    nema_get_error();
+    nema_set_error(5);
+    note(nema_get_error());
+    note(nema_get_error());
+}
+
+static void r_ring(void)
+{
+    nema_cmdlist_t *list = nema_cl_get_bound();
+    static nema_cmdlist_t own;
+
+    if (!own.bo.base_virt)
+        own = nema_cl_create_sized(1024);
+    nema_cl_rewind(&own);
+    nema_cl_bind(&own);
+    nema_bind_dst_tex(FB, FBW, FBH, NEMA_RGBA8888, -1);
+    nema_set_clip(0, 0, FBW, FBH);
+    nema_set_blend_fill(NEMA_BL_SRC);
+    nema_fill_rect(20, 20, 60, 60, RED);
+    nema_buffer_flush(&own.bo);
+
+    const int id = nema_rb_submit_cmdlist(&own, own.offset);
+    nema_rb_submit_cl_id(id);
+    nema_cl_bind(list);
+}
+
+#ifdef TEST_VG
+void nema_vg_path_get_bbox(NEMA_VG_PATH_HANDLE path, float *x0, float *y0, float *x1, float *y1);
+
+static void r_vg(void)
+{
+    static const uint8_t s[] = { NEMA_VG_PRIM_MOVE, NEMA_VG_PRIM_BEZIER_CUBIC, NEMA_VG_PRIM_ARC, NEMA_VG_PRIM_LINE };
+    static const float d[] = { 20, 20, 90, -30, 140, 70, 60, 80, 25, 12, 20, 30, 100, 10, 20 };
+    float box[4] = { 0, 0, 0, 0 };
+
+    vstart();
+    note_position = 0;
+    SHAPE(s, d);
+    nema_vg_path_get_bbox(vp, &box[0], &box[1], &box[2], &box[3]);
+    for (int i = 0; i < 4; i++) note((uint32_t)(int)box[i]);
+}
+#endif
+
+/* ------------------------------------------------------------------ filters */
+/* The filters of the original library leave constants behind that spoil what is drawn later with vector paths. */
+#define DONE_FILTER nema_cl_add_cmd(0x200, 0)
+static void f_source(uint32_t mode) { nema_bind_tex(NEMA_TEX1, SRCB, 64, 64, NEMA_RGBA8888, -1, mode); }
+
+static void f_yuv(void)
+{
+    nema_blit_yuv420_planar(SRCI, SRC8, SRC4, 64, 60, 64, 0, 0);
+    nema_blit_yuv422_planar(SRCI, SRC8, SRC4, 64, 32, 64, 64, 0);
+    nema_blit_yuv444_planar(SRCI, SRC8, SRC5, 64, 64, -1, 30, 64);
+    DONE_FILTER;
+}
+
+static void f_kernels(void)
+{
+    static const uint8_t blur[9] = { 60, 50, 90, 120, 140, 80, 70, 60, 80 }, edge[9] = { 255, 200, 100, 0, 0, 0, 255, 200, 100 };
+
+    f_source(0);
+    nema_blit_blur(blur, 0, 0, 62, 62);
+    f_source(0);
+    nema_blit_edge(edge, 64, 0, 62, 62);
+    f_source(0);
+    nema_blit_mean(0, 64, 62, 62);
+    f_source(0);
+    nema_blit_gauss(64, 64, 62, 62);
+    DONE_FILTER;
+}
+
+static void f_colours(void)
+{
+    static const uint8_t m[9] = { 200, 180, 210, 20, 30, 5, 10, 15, 25 };
+
+    f_source(0);
+    nema_blit_contrast_linear(0, 0, 64, 64, 30, 220);
+    f_source(0);
+    nema_blit_color_correction(m, 64, 0, 64, 64);
+    nema_bind_tex(NEMA_TEX1, SRCI, 64, 64, NEMA_L8, -1, 0);
+    nema_blit_binary(32, 64, 64, 64, 100);
+    DONE_FILTER;
+}
+
+static void f_wrong(void)
+{
+    f_source(0);
+    nema_blit_rgb_to_ycbcr(60, 60);
+    nema_set_clip(64, 0, 64, 128);
+    nema_bind_dst_tex(FB + 64 * 4, 64, FBH, NEMA_RGBA8888, FBW * 4);
+    nema_set_clip(0, 0, 64, FBH);
+    f_source(0);
+    nema_blit_ycbcr_to_rgb(60, 60);
+    nema_bind_dst_tex(FB + 64 * FBW * 4, 64, 64, NEMA_RGBA8888, FBW * 4);
+    f_source(0);
+    nema_blit_sharpen_laplace(4, 4, 50, 50, 1);
+    nema_blit_sharpen_gauss(4, 4, 50, 50, 1);
+    nema_bind_dst_tex(FB + (64 * FBW + 64) * 4, 64, 64, NEMA_RGBA8888, FBW * 4);
+    f_source(0);
+    nema_blit_median(60, 60);
+    nema_bind_dst_tex(FB, FBW, FBH, NEMA_RGBA8888, -1);
+    DONE_FILTER;
+}
+
+static void f_table(void)
+{
+    static int histogram[256];
+    static nema_buffer_t table;
+
+    for (int i = 0; i < 256; i++) histogram[i] = i * i / 255;
+    if (!table.base_virt)
+        table = nema_buffer_create(4096);
+    f_source(0);
+    nema_blit_hist_equalization(64, 64, histogram);
+    nema_bind_dst_tex(FB + 64 * 4, 64, FBH, NEMA_RGBA8888, FBW * 4);
+    nema_set_clip(0, 0, 64, FBH);
+    f_source(0);
+    nema_blit_gamma(64, 64, &table);
+    nema_bind_dst_tex(FB, FBW, FBH, NEMA_RGBA8888, -1);
+    DONE_FILTER;
+}
+
+static void f_warp(void)
+{
+    uint32_t *map = (uint32_t *)(test_mem + (SPARE - FB));
+
+    for (int y = 0; y < 100; y++)
+        for (int x = 0; x < 100; x++) map[y * 100 + x] = (uint32_t)(x * 10 + (y * y >> 5)) | (uint32_t)(y * 10 + (x * (100 - x) >> 5)) << 16;
+    f_source(NEMA_FILTER_BL);
+    nema_blit_warp(SPARE, 100, 100, NEMA_RGBA8888, -1, 10, 10);
+    DONE_FILTER;
+}
+
+static void f_sensor(void)
+{
+    nema_bind_tex(NEMA_TEX3, SRCI, 64, 64, NEMA_L8, -1, 0);
+    nema_blit_bayer_L8_to_RGB(32, 32);
+    nema_bind_dst_tex(FB + 64 * FBW * 4, 64, 64, NEMA_RGBA8888, FBW * 4);
+    nema_set_clip(0, 0, 64, 64);
+    f_source(0);
+    nema_set_raster_color(0);                   /* the program adds it, also in the original library */
+    nema_blit_debayer(60, 60);
+    nema_bind_dst_tex(FB, FBW, FBH, NEMA_RGBA8888, -1);
+    DONE_FILTER;
+}
+
+static void f_planes(void)
+{
+    nema_bind_tex(NEMA_TEX0, SRCB, 64, 64, NEMA_RGBA8888, -1, 0);
+    for (uint32_t i = 0; i < 3; i++) nema_bind_tex((nema_tex_t)(NEMA_TEX1 + i), SPARE + i * 0x1000, 64, 64, NEMA_L8, -1, 0);
+    nema_blit_RGB_to_3L8(64, 64);
+
+    /* back again, with the colours in another order */
+    static const uint32_t plane[4] = { 1, 2, 0, 0 };
+    for (uint32_t i = 0; i < 4; i++)
+        if (i != 2) nema_bind_tex((nema_tex_t)(NEMA_TEX0 + i), SPARE + plane[i] * 0x1000, 64, 64, NEMA_L8, -1, 0);
+    nema_bind_tex(NEMA_TEX2, FB + 20 * FBW * 4, 64, 64, NEMA_RGBA8888, FBW * 4, 0);
+    nema_blit_3L8_to_RGB(64, 64);
+    DONE_FILTER;
+}
+
+/* ------------------------------------------------------------------ the functions of pgx_ext.h that replace the wrong ones */
+#ifdef PGX_H
+static pgx_image_t part(int x, int y) { return (pgx_image_t){ FB + (uint32_t)(y * FBW + x) * 4, 64, 64, FBW * 4, PGX_RGBA8888 }; }
+
+static void e_filters(void)
+{
+    const pgx_image_t src = { SRCB, 64, 64, -1, PGX_RGBA8888 }, tmp = { SPARE, 64, 64, -1, PGX_RGBA8888 };
+    pgx_image_t place[4];
+
+    for (int i = 0; i < 4; i++) place[i] = part((i & 1) * 64, (i >> 1) * 64);
+    pgx_image_rgb_to_ycbcr(&tmp, &src);
+    pgx_image_ycbcr_to_rgb(&place[0], &tmp);
+    pgx_image_sharpen(&place[1], &src, PGX_SHARPEN_GAUSS, 1);
+    pgx_image_sharpen(&place[2], &src, PGX_SHARPEN_LAPLACE, 0.5f);
+    pgx_image_median(&place[3], &tmp, &src);
+}
+
+static void e_debayer(void)
+{
+    static const uint8_t channel[4] = { 2, 1, 1, 0 };           /* blue, green over green, red */
+    const uint8_t *rgba = test_mem + (SRCB - FB);
+    uint8_t *sensor = test_mem + (SPARE - FB);
+
+    for (int y = 0; y < 64; y++)
+        for (int x = 0; x < 64; x++) sensor[y * 64 + x] = rgba[(y * 64 + x) * 4 + channel[(y & 1) * 2 + (x & 1)]];
+
+    const pgx_image_t src = { SPARE, 64, 64, -1, PGX_L8 }, tmp = { SPARE + 0x1000, 64, 64, -1, PGX_RGBA8888 }, dst = part(32, 32);
+    pgx_image_debayer(&dst, &tmp, &src);
+}
+
+static void e_tables(void)
+{
+    static pgx_buffer_t table[3];
+    static int histogram[256];
+    const pgx_image_t src = { SRCB, 64, 64, -1, PGX_RGBA8888 };
+    uint8_t values[256];
+
+    for (int i = 0; i < 256; i++) histogram[i] = i * i / 255;
+    for (int i = 0; i < 3; i++) {
+        const pgx_image_t dst = part((i & 1) * 64, (i >> 1) * 64);
+
+        if (!table[i].base_virt)
+            table[i] = pgx_buffer_create(256);
+        if (i == 0) pgx_table_gamma(values, 2.2f);
+        else if (i == 1) pgx_table_contrast(values, 60, 180);
+        else pgx_table_equalize(values, histogram);
+        pgx_table_store(&table[i], values);
+        pgx_image_table(&dst, &src, &table[i]);
+    }
+}
+#else
+#define e_filters e_none
+#define e_debayer e_none
+#define e_tables e_none
+#endif

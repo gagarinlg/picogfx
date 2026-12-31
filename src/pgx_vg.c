@@ -23,6 +23,7 @@ PGX_THREAD_LOCAL pgx_v_context pgx_v;
 #define ZERO    4               /* operand C = C0, which is 0 during all of this */
 
 uint32_t pgx_v_error(uint32_t e) { pgx_v.error |= e; return e; }
+void pgx_vg_set_error(uint32_t error) { pgx_v_error(error); }
 uint32_t pgx_vg_get_error(void) { uint32_t e = pgx_v.error; pgx_v.error = 0; return e; }
 
 /* ------------------------------------------------------------------ matrices, row by row */
@@ -112,26 +113,68 @@ typedef struct {
     void (*quad)(point a, point p);
     void (*cubic)(point a, point b, point p);
     void (*close)(void);
+    void (*extreme)(point p);   /* only for the box around a path: arcs give their outermost points instead of curves */
 } sink;
 
 static PGX_THREAD_LOCAL bool of_an_arc;      /* the curve that is drawn */
+
+/* The outermost points of an ellipse that lie on the arc from angle a0 over da. The curves that replace the arc reach a little further. */
+static PGX_RARE void arc_extremes(const sink *k, const pgx_v_shape *s, point c, float rx, float ry, float co, float si, float a0, float da)
+{
+    const float angle[2] = { atan2f(-si * ry, co * rx), atan2f(co * ry, si * rx) };
+    const point reach[2] = {
+        { pgx_i_sqrt(rx * rx * (co * co) + ry * ry * (si * si)), 0 },
+        { 0, pgx_i_sqrt(rx * rx * (si * si) + ry * ry * (co * co)) },
+    };
+    const float full = 2 * PGX_PI;
+
+    for (int i = 0; i < 4; i++) {
+        const float sign = i & 2 ? -1.0f : 1.0f;
+        float turn = angle[i & 1] + (i & 2 ? PGX_PI : 0) - a0;
+        if (da < 0) turn = -turn;
+        while (turn < 0) turn += full;
+        while (turn >= full) turn -= full;
+        if (turn > fabsf(da)) continue;
+        k->extreme((point){ (c.x + sign * reach[i & 1].x) * s->sx + s->ox, (c.y + sign * reach[i & 1].y) * s->sy + s->oy });
+    }
+}
 
 /* Elliptical arc as cubic curves (the construction of the SVG specification, appendix B.2.4) */
 static PGX_RARE void arc(const sink *k, const pgx_v_shape *s, point p, const float *d, point e, bool large, bool sweep)
 {
 #define OUT(X, Y) (point){ (X) * s->sx + s->ox, (Y) * s->sy + s->oy }
     const float turned = d[2] * (PGX_PI / 180);
-    float rx = fabsf(d[0]), ry = fabsf(d[1]), co = pgx_i_cos_r(turned), si = pgx_i_sin_r(turned);
+    float rx = fabsf(d[0]), ry = fabsf(d[1]), co = cosf(turned), si = sinf(turned);      /* not exact at 90 degrees, on purpose */
     if (rx < 1e-6f || ry < 1e-6f || (p.x == e.x && p.y == e.y)) { k->line(OUT(e.x, e.y)); return; }
-    float hx = 0.5f * (p.x - e.x), hy = 0.5f * (p.y - e.y), x = (co * hx + si * hy) / rx, y = (co * hy - si * hx) / ry;       /* on the unit circle */
-    float l = x * x + y * y, f = 0;
-    if (l > 1) { l = pgx_i_sqrt(l); rx *= l; ry *= l; x /= l; y /= l; }
-    else f = pgx_i_sqrt(pgx_i_maxf(0, 1 / l - 1)) * (large != sweep ? 1.0f : -1.0f);
-    float cx = f * y, cy = -f * x;                                              /* centre, seen from the middle of the chord */
-    float a0 = atan2f(y - cy, x - cx), da = atan2f(-y - cy, -x - cx) - a0;
-    if (sweep && da < 0) da += 6.2831853f;
-    if (!sweep && da > 0) da -= 6.2831853f;
-    float mx = 0.5f * (p.x + e.x), my = 0.5f * (p.y + e.y);
+
+    /* Both ends in a space where the ellipse is a circle with the radius 1. With half circles, which are common, the last bit of these
+       divisions decides whether the centre lies beside the line between the ends, so they have to be done like this. */
+    const point t0 = { co * p.x + si * p.y, co * p.y - si * p.x }, t1 = { co * e.x + si * e.y, co * e.y - si * e.x };
+    point u0 = { t0.x / rx, t0.y / ry }, u1 = { t1.x / rx, t1.y / ry };
+    float dx = u0.x - u1.x, dy = u0.y - u1.y, side = 1 / (dx * dx + dy * dy) - 0.25f;
+    if (side < 0) {                                             /* too far away from each other: the smallest ellipse that reaches both */
+        const float grow = 0.5f * pgx_i_len(dx, dy);
+        rx *= grow;
+        ry *= grow;
+        u0 = (point){ t0.x / rx, t0.y / ry };
+        u1 = (point){ t1.x / rx, t1.y / ry };
+        dx = u0.x - u1.x;
+        dy = u0.y - u1.y;
+        side = 0;
+    }
+    side = pgx_i_sqrt(side) * (large != sweep ? 1.0f : -1.0f);
+
+    const point middle = { 0.5f * (u0.x + u1.x) + side * dy, 0.5f * (u0.y + u1.y) - side * dx };
+    float a0 = atan2f(u0.y - middle.y, u0.x - middle.x), da = atan2f(u1.y - middle.y, u1.x - middle.x) - a0;
+    if (sweep && da < 0) da += 2 * PGX_PI;
+    if (!sweep && da > 0) da -= 2 * PGX_PI;
+    if (k->extreme) {
+        const point centre = { co * rx * middle.x - si * ry * middle.y, si * rx * middle.x + co * ry * middle.y };
+        arc_extremes(k, s, centre, rx, ry, co, si, a0, da);
+        k->line(OUT(e.x, e.y));
+        return;
+    }
+
     const float turn = da < 0 ? -0.5f * PGX_PI : 0.5f * PGX_PI;
     float c0 = pgx_i_cos_r(a0), s0 = pgx_i_sin_r(a0);
 
@@ -142,9 +185,10 @@ static PGX_RARE void arc(const sink *k, const pgx_v_shape *s, point p, const flo
         rest = last ? 0 : rest - turn;
         a0 += step;
         const float c1 = pgx_i_cos_r(a0), s1 = pgx_i_sin_r(a0);
-        const float u[6] = { cx + c0 - t * s0, cy + s0 + t * c0, cx + c1 + t * s1, cy + s1 - t * c1, cx + c1, cy + s1 };
+        const float u[6] = { middle.x + (c0 - t * s0), middle.y + (s0 + t * c0), middle.x + (c1 + t * s1), middle.y + (s1 - t * c1),
+                             middle.x + c1, middle.y + s1 };
         point q[3];
-        for (int i = 0; i < 3; i++) q[i] = OUT(mx + co * rx * u[2 * i] - si * ry * u[2 * i + 1], my + si * rx * u[2 * i] + co * ry * u[2 * i + 1]);
+        for (int i = 0; i < 3; i++) q[i] = OUT(co * rx * u[2 * i] - si * ry * u[2 * i + 1], si * rx * u[2 * i] + co * ry * u[2 * i + 1]);
         if (last) q[2] = OUT(e.x, e.y);
         of_an_arc = true;
         k->cubic(q[0], q[1], q[2]);
@@ -162,8 +206,7 @@ static bool walk(const pgx_v_shape *s, const sink *k)
     const float *d = s->data;
     size_t left = s->nd;
     point p = { 0, 0 }, start = p, c = p;       /* end of the last segment, start of this part, last control point */
-    int last = 0;
-    bool open = false;
+    bool open = false, curve = false;           /* curve: the last segment was one. Of which kind makes no difference to the original */
 #define OUT(q) (point){ (q).x * s->sx + s->ox, (q).y * s->sy + s->oy }
 #define PT(i)  (point){ d[i] + r.x, d[(i) + 1] + r.y }
     for (size_t i = 0; i < s->ns; i++) {
@@ -172,8 +215,19 @@ static bool walk(const pgx_v_shape *s, const sink *k)
         point r = { 0, 0 }, a, b, e;
         if (s->seg[i] & PGX_VG_REL) r = p;
         size_t used = need[g];
-        if (g == PGX_VG_PRIM_CLOSE) { if (open) k->close(); open = false; p = start; last = 0; continue; }
-        if (g == PGX_VG_PRIM_MOVE) { start = p = PT(0); k->move(OUT(p)); open = true; last = 0; d += 2; left -= 2; continue; }
+        /* Like in the original a new part begins only with a MOVE that is not the last segment. Without one,
+           closing is just a line back to the start. */
+        const int next = i + 1 < s->ns ? s->seg[i + 1] & PGX_VG_PRIM_MASK : PGX_VG_PRIM_MOVE;
+        const bool goes_on = next == PGX_VG_PRIM_MOVE ? i + 2 == s->ns : next != PGX_VG_PRIM_CLOSE;
+        if (g == PGX_VG_PRIM_CLOSE) {
+            if (open && goes_on) k->line(OUT(start));
+            else if (open) k->close();
+            open = open && goes_on;
+            p = start;
+            curve = false;
+            continue;
+        }
+        if (g == PGX_VG_PRIM_MOVE) { start = p = PT(0); k->move(OUT(p)); open = true; curve = false; d += 2; left -= 2; continue; }
         if (!open) { start = p; k->move(OUT(p)); open = true; }
         switch (g) {
         case PGX_VG_PRIM_LINE:  p = PT(0); k->line(OUT(p)); break;
@@ -181,13 +235,13 @@ static bool walk(const pgx_v_shape *s, const sink *k)
         case PGX_VG_PRIM_VLINE: p.y = d[0] + r.y; k->line(OUT(p)); break;
         case PGX_VG_PRIM_BEZIER_QUAD: case PGX_VG_PRIM_BEZIER_SQUAD:
             if (g == PGX_VG_PRIM_BEZIER_QUAD) { a = PT(0); e = PT(2); }
-            else { a = p; if (last == PGX_VG_PRIM_BEZIER_QUAD) { a.x = 2 * p.x - c.x; a.y = 2 * p.y - c.y; } e = PT(0); }
+            else { a = p; if (curve) { a.x = 2 * p.x - c.x; a.y = 2 * p.y - c.y; } e = PT(0); }
             k->quad(OUT(a), OUT(e));
             c = a; p = e; g = PGX_VG_PRIM_BEZIER_QUAD;
             break;
         case PGX_VG_PRIM_BEZIER_CUBIC: case PGX_VG_PRIM_BEZIER_SCUBIC:
             if (g == PGX_VG_PRIM_BEZIER_CUBIC) { a = PT(0); b = PT(2); e = PT(4); }
-            else { a = p; if (last == PGX_VG_PRIM_BEZIER_CUBIC) { a.x = 2 * p.x - c.x; a.y = 2 * p.y - c.y; } b = PT(0); e = PT(2); }
+            else { a = p; if (curve) { a.x = 2 * p.x - c.x; a.y = 2 * p.y - c.y; } b = PT(0); e = PT(2); }
             k->cubic(OUT(a), OUT(b), OUT(e));
             c = b; p = e; g = PGX_VG_PRIM_BEZIER_CUBIC;
             break;
@@ -201,10 +255,15 @@ static bool walk(const pgx_v_shape *s, const sink *k)
             size_t n = (size_t)d[0] / 2;
             used = 1 + 2 * n;
             for (size_t j = 0; j < n; j++) { p = PT(1 + 2 * j); if (s->seg[i] & PGX_VG_REL) r = p; k->line(OUT(p)); }
-            if (g == PGX_VG_PRIM_POLYGON) { k->close(); open = false; p = start; }
+            if (g == PGX_VG_PRIM_POLYGON) {
+                p = start;
+                if (goes_on) k->line(OUT(p));
+                else k->close();
+                open = goes_on;
+            }
             break; }
         }
-        last = g;
+        curve = g == PGX_VG_PRIM_BEZIER_QUAD || g == PGX_VG_PRIM_BEZIER_CUBIC;
         d += used; left -= used;
     }
 #undef OUT
@@ -286,7 +345,7 @@ static void box_close(void) { }
 
 bool pgx_v_bounds(const pgx_v_shape *s, float box[4])
 {
-    static const sink k = { box_point, box_point, box_quad, box_cubic, box_close };
+    static const sink k = { box_point, box_point, box_quad, box_cubic, box_close, box_point };
     static const uint8_t pairs[12] = { 0, 1, 1, 9, 9, 2, 3, 9, 9, 9, 9, 9 };
     size_t n = 0, i = 0;
     if (s->sx == 1 && s->sy == 1 && s->ox == 0 && s->oy == 0) {
@@ -806,6 +865,7 @@ static bool table_buffer(pgx_v_grad *q)
         q->changed = true;
     }
     q->bo = *bo;
+    pgx_v.lut = bo;
 
     return true;
 }
@@ -1621,7 +1681,7 @@ static void vertex_matrix(const float *m)
 
 void pgx_v_add_fill(const pgx_v_shape *s, const float *m)
 {
-    static const sink k = { fill_move, fill_line, fill_quad, fill_cubic, fill_close };
+    static const sink k = { fill_move, fill_line, fill_quad, fill_cubic, fill_close, 0 };
     start_adding();
     take_matrix(m);
     if (g.quick) vertex_matrix(m);
@@ -2324,7 +2384,7 @@ static void stroke_frame(const float *box, const float *m, float width, float *r
 
 static void stroke(const pgx_v_shape *s, const float *m, float width)
 {
-    static const sink k = { stroke_move, stroke_line, stroke_quad, stroke_cubic, stroke_close };
+    static const sink k = { stroke_move, stroke_line, stroke_quad, stroke_cubic, stroke_close, 0 };
     const bool was_placed = pen.placed;
     take_matrix(m);
     g.quick = pgx_i_dev.vg && g.flat && !g.cut;
@@ -2437,7 +2497,7 @@ static void thin_close(void)
 
 static void add_thin(const pgx_v_shape *s, const float *m)
 {
-    static const sink k = { thin_move, thin_line, thin_quad, thin_cubic, thin_close };
+    static const sink k = { thin_move, thin_line, thin_quad, thin_cubic, thin_close, 0 };
     if (pgx_i_dev.vg && !pgx_v.dashes && !g.cut && affine(m)) {
         take_matrix(m);
         if (!thin_quads()) vertex_matrix(m);
@@ -3170,6 +3230,9 @@ void pgx_vg_handle_large_coords(uint8_t enable, uint8_t alloc) { (void)enable; (
 uint32_t pgx_vg_bind_clip_coords_buffer(void *segs, uint32_t ns, void *data, uint32_t nd) { return segs && data && ns && nd ? 0 : pgx_v_error(PGX_VG_ERR_INVALID_ARGUMENTS); }
 uint32_t pgx_vg_bind_clip_coords_buf(void *segs, uint32_t ns, void *data, uint32_t nd) { return pgx_vg_bind_clip_coords_buffer(segs, ns, data, nd); }
 void pgx_vg_unbind_clip_coords_buf(void) { }
+void *pgx_vg_get_context(void) { return &pgx_v; }
+const pgx_buffer_t *pgx_vg_get_lut(void) { return pgx_v.lut; }
+const pgx_buffer_t *pgx_vg_get_stencil(void) { return &pgx_v.stencil; }
 void pgx_vg_get_coord_limits(float *a, float *b) { if (a) *a = -1e9f; if (b) *b = 1e9f; }
 
 /* ------------------------------------------------------------------ objects */
@@ -3207,6 +3270,22 @@ void pgx_vg_path_set_matrix(PGX_VG_PATH_HANDLE path, pgx_matrix3x3_t m)
     if (!p) { pgx_v_error(PGX_VG_ERR_BAD_HANDLE); return; }
     pgx_i_copy9(p->m, m ? &m[0][0] : identity);
 }
+void pgx_vg_path_get_bbox(PGX_VG_PATH_HANDLE path, float *min_x, float *min_y, float *max_x, float *max_y)
+{
+    const pgx_v_path *p = path;
+    if (!p) { pgx_v_error(PGX_VG_ERR_BAD_HANDLE); return; }
+
+    if (!p->s.ns) {                                             /* an empty rectangle */
+        *min_x = *min_y = 65535;
+        *max_x = *max_y = -65535;
+        return;
+    }
+    *min_x = (float)pgx_i_floor(p->box[0]);
+    *min_y = (float)pgx_i_floor(p->box[1]);
+    *max_x = (float)pgx_i_ceil(p->box[2]);
+    *max_y = (float)pgx_i_ceil(p->box[3]);
+}
+
 uint32_t pgx_vg_verify_path(PGX_VG_PATH_HANDLE path)
 {
     const pgx_v_path *p = path;
@@ -3280,7 +3359,10 @@ void pgx_vg_grad_destroy(PGX_VG_GRAD_HANDLE grad)
 {
     pgx_v_grad *q = grad;
     if (!q) return;
-    for (int i = 0; i < 4; i++) if (q->bos[i].base_virt) pgx_buffer_destroy(&q->bos[i]);
+    for (int i = 0; i < 4; i++) {
+        if (pgx_v.lut == &q->bos[i]) pgx_v.lut = 0;
+        if (q->bos[i].base_virt) pgx_buffer_destroy(&q->bos[i]);
+    }
     pgx_host_free(q);
 }
 static void set_stops(pgx_v_grad *q, int n, const float *stops, const pgx_color_var_t *colors, bool accurate)

@@ -7,6 +7,7 @@
 #endif
 
 #include "pgx_internal.h"
+#include "pgx_raw.h"
 
 /* State of a thread that has done nothing yet */
 #define START { .fg = -1, .clip = { 0, 0, 0x7fff, 0x7fff }, .prog = { { LO_OUT, HI_END | HI_R0 } }, .prog_n = 1, .prog_ptr = CODE(0), .rop = 1 }
@@ -173,7 +174,8 @@ static void flush(const pgx_buffer_t *bo, int from, int words)
     pgx_buffer_flush(&b);
 }
 
-static int32_t submit(uint32_t address, int words, int irq)
+/* The next entry of the ring: the commands a and b, then the number of the job, then an interrupt if wanted */
+static int32_t enqueue(uint32_t reg_a, uint32_t a, uint32_t reg_b, uint32_t b, int irq)
 {
     pgx_ringbuffer_t *rb = pgx_i_dev.rb;
     if (!rb) { pgx_i_error(PGX_ERR_NO_INIT); return -1; }
@@ -192,8 +194,10 @@ static int32_t submit(uint32_t address, int words, int irq)
     }
 
     uint32_t *p = (uint32_t *)rb->bo.base_virt + rb->offset;
-    p[1] = address;
-    p[3] = (uint32_t)words;
+    if (p[0] != reg_a) p[0] = reg_a;
+    p[1] = a;
+    if (p[2] != reg_b) p[2] = reg_b;
+    p[3] = b;
     p[5] = (uint32_t)id;
     p[7] = irq ? 1 : 0;
     const uint32_t stop = p[9] | 4u;
@@ -206,6 +210,26 @@ static int32_t submit(uint32_t address, int words, int irq)
     prepare_entry(rb);
     pgx_mutex_unlock(PGX_MUTEX_RB);
     return id;
+}
+
+static int32_t submit(uint32_t address, int words, int irq) { return enqueue(PGX_REG_CMDADDR, address, PGX_CMD_CALL | PGX_REG_CMDSIZE, (uint32_t)words, irq); }
+
+/* ------------------------------------------------------------------ the ring for direct use */
+void pgx_rb_reset(void)
+{
+    if (!pgx_i_dev.rb) { pgx_i_error(PGX_ERR_NO_INIT); return; }
+    start_ring(pgx_i_dev.rb, 1, 0);
+}
+
+void pgx_rb_inline_cmd(uint32_t reg, uint32_t value) { enqueue(reg, value, PGX_CMD_NOP, 0, 0); }
+void pgx_rb_force_flush(void) { enqueue(PGX_CMD_NOP, 0, PGX_CMD_NOP, 0, 0); }
+void pgx_rb_submit_cl_id(int id) { enqueue(PGX_REG_CLID, (uint32_t)id, PGX_CMD_NOP, 0, 1); }
+
+int pgx_rb_submit_cmdlist2(uintptr_t address, int words) { return words > 0 ? submit((uint32_t)address, words, 0) : -1; }
+int pgx_rb_submit_cmdlist(const pgx_cmdlist_t *cl, int words)
+{
+    if (!cl || !cl->bo.base_virt) { pgx_i_error(PGX_ERR_INVALID_CL); return -1; }
+    return pgx_rb_submit_cmdlist2(cl->bo.base_phys, words);
 }
 
 /* ------------------------------------------------------------------ creating command lists */

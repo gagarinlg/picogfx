@@ -4,7 +4,7 @@
 #ifndef PGX_INTERNAL_H
 #define PGX_INTERNAL_H
 #undef PGX_NEMA_NAMES                   /* inside the library everything has its own name */
-#include "pgx.h"
+#include "pgx_ext.h"
 #include "pgx_regs.h"
 #include <math.h>
 #include <string.h>
@@ -89,6 +89,7 @@ uint32_t *pgx_i_more(int words);
 void      pgx_i_poly(const float *v, int n, uint32_t cmd);      /* n corners and DRAW_CMD, nothing else */
 void      pgx_i_strip(const float *v, int odd, uint32_t cmd);   /* the next quad of a strip */
 void      pgx_i_clip(int x0, int y0, int x1, int y1);
+void      pgx_i_clip_corners(int c[4], int32_t x, int32_t y, uint32_t w, uint32_t h);    /* what the registers can hold of a rectangle */
 void      pgx_i_cmd(uint32_t reg, uint32_t value);              /* always written */
 void      pgx_i_set_any(uint32_t reg, uint32_t value);          /* pgx_i_set(): left out if the register holds the value already */
 int       pgx_i_done(int32_t id);
@@ -108,6 +109,9 @@ void      pgx_i_gradient_regs(void);
 void      pgx_i_gradient(int x, int y);                         /* x, y: first pixel of what comes next */
 bool      pgx_i_compose(float x, float y);                      /* a shape of several parts begins, x, y: its upper left corner */
 static inline void pgx_i_composed(bool begun) { if (begun) pgx_i.composed = false; }     /* what pgx_i_compose() returned */
+void      pgx_i_bind_image(int unit, const pgx_image_t *i, uint32_t mode);     /* own drawing: the caller marks as lost what it changes */
+void      pgx_i_cover(int w, int h);                            /* one rectangle over the whole target */
+bool      pgx_i_usable(const pgx_image_t *d, const pgx_image_t *s);
 void      pgx_i_rect(int x0, int y0, int x1, int y1);           /* x1, y1 exclusive */
 void      pgx_i_image(float tx, float ty, int x0, int y0, int w, int h);
 void      pgx_i_quad(const float *v, uint32_t aa);              /* 8 values */
