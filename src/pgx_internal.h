@@ -88,6 +88,7 @@ void      pgx_i_restore(uint32_t what);                         /* give back sta
 void      pgx_i_tex_regs(int unit, const pgx_i_tex *t);
 void      pgx_i_draw(uint32_t cmd);                             /* restore, gradient, DRAW_CMD */
 void      pgx_i_matrix(const float m[9]);
+void      pgx_i_translate(float x, float y);
 void      pgx_i_rect(int x0, int y0, int x1, int y1);           /* x1, y1 exclusive */
 void      pgx_i_quad(const float *v, uint32_t aa);              /* 8 values */
 void      pgx_i_tri(const float *v, uint32_t aa);               /* 6 values */

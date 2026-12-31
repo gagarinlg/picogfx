@@ -21,9 +21,14 @@ void pgx_raster_line(int x0, int y0, int x1, int y1)
         return;
     }
     if (pgx_i.lost) pgx_i_restore(~PGX_LOST_GRAD);
-    const int v[4] = { x0, y0, x1, y1 };
-    for (int i = 0; i < 4; i++) pgx_i_cmd(i & 1 ? PGX_REG_VERTEX_Y(i / 2) : PGX_REG_VERTEX_X(i / 2), (uint32_t)pgx_clamp(v[i], -32768, 32767) << 16);
-    pgx_i_draw(PGX_DRAW_LINE);
+    uint32_t *p = pgx_i_room(10);
+    if (!p) return;
+    pgx_i_put(&p, PGX_REG_VERTEX_X(0), (uint32_t)pgx_clamp(x0, -32768, 32767) << 16);
+    pgx_i_put(&p, PGX_REG_VERTEX_Y(0), (uint32_t)pgx_clamp(y0, -32768, 32767) << 16);
+    pgx_i_put(&p, PGX_REG_VERTEX_X(1), (uint32_t)pgx_clamp(x1, -32768, 32767) << 16);
+    pgx_i_put(&p, PGX_REG_VERTEX_Y(1), (uint32_t)pgx_clamp(y1, -32768, 32767) << 16);
+    pgx_i_put(&p, PGX_CMD_HOLD | PGX_REG_DRAW_CMD, PGX_DRAW_LINE | (pgx_i.gradient ? PGX_DRAW_GRADIENT : 0));
+    pgx_i_end(p);
 }
 
 void pgx_raster_rect(int x, int y, int w, int h) { if (w > 0 && h > 0) pgx_i_rect(x, y, x + w, y + h); }

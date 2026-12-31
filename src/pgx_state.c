@@ -163,6 +163,13 @@ void pgx_set_blend(uint32_t mode, pgx_tex_t dst_tex, pgx_tex_t fg, pgx_tex_t bg)
         rop = PGX_BL_ADD;
         goto done;
     }
+    if (!in_program && !(mode & ~0xf0fu)) {                     /* most frequent: nothing but the blend equation */
+        b.w[0].lo = out; b.w[0].hi = HI_END | HI_R0;
+        b.n = 1;
+        if (fg != PGX_NOTEX) code |= CODE_PRELOAD(fg, 0, 0);
+        rop = src | dst << 8;
+        goto done;
+    }
     /* what to read */
     int index = mode & PGX_BLOP_LUT ? 2 : 0;
     if (fg != PGX_NOTEX) { code |= CODE_PRELOAD(fg, 0, index); preload = true; }
@@ -356,6 +363,16 @@ void pgx_clear_dirty_region_imm(void) { pgx_reg_write(PGX_REG_DIRTY_MIN, 0); }
 
 /* ------------------------------------------------------------------ primitives */
 void pgx_i_draw(uint32_t cmd) { pgx_i_cmd(PGX_CMD_HOLD | PGX_REG_DRAW_CMD, cmd | (pgx_i.gradient ? PGX_DRAW_GRADIENT : 0)); }
+
+void pgx_i_translate(float x, float y)
+{
+    uint32_t *p = pgx_i_room(6);
+    if (!p) return;
+    pgx_i_keep(&p, PGX_REG_MATRIX(2), pgx_i_bits(x + 0.0f));
+    pgx_i_keep(&p, PGX_REG_MATRIX(5), pgx_i_bits(y + 0.0f));
+    pgx_i_keep(&p, PGX_REG_MATMULT, PGX_MATMULT_TRANSLATE);
+    pgx_i_end(p);
+}
 
 void pgx_i_matrix(const float m[9])
 {

@@ -8,7 +8,7 @@ static void affine(float a, float b, float c, float d, float e, float f) { const
 
 void pgx_blit_subrect(int dst_x, int dst_y, int w, int h, int src_x, int src_y)
 {
-    affine(1, 0, (float)(src_x - dst_x), 0, 1, (float)(src_y - dst_y));
+    pgx_i_translate((float)(src_x - dst_x), (float)(src_y - dst_y));
     pgx_raster_rect(dst_x, dst_y, w, h);
 }
 void pgx_blit_rect(int x, int y, int w, int h) { pgx_blit_subrect(x, y, w, h, 0, 0); }
@@ -16,7 +16,7 @@ void pgx_blit(int x, int y) { pgx_blit_subrect(x, y, source()->w, source()->h, 0
 
 void pgx_blit_rounded(int x, int y, int r)
 {
-    affine(1, 0, (float)-x, 0, 1, (float)-y);
+    pgx_i_translate((float)-x, (float)-y);
     pgx_raster_rounded_rect(x, y, source()->w, source()->h, r);
 }
 
