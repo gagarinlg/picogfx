@@ -280,16 +280,21 @@ static inline void forget(uint32_t reg) { pgx_i.known[reg / 128] &= ~(1u << (reg
 /* Note what the registers hold after a write. Some writes have side effects (measured): CODEPTR sets CODEPTR2 as well. MM02 may set
    the rest of the matrix except MM12 to identity and switch to translation only; it depends on the write before it. MM00 may
    switch back. What may have changed counts as unknown, so nothing relies on this. */
-static void note(uint32_t reg, uint32_t value)
+static inline void note(uint32_t reg, uint32_t value)
 {
     pgx_i.shadow[reg / 4] = value;
     pgx_i.known[reg / 128] |= 1u << (reg / 4 & 31);
     if (reg != PGX_REG_CODEPTR && reg != PGX_REG_MATRIX(0) && reg != PGX_REG_MATRIX(2)) return;
+    if (reg == PGX_REG_CODEPTR) {
+        pgx_i.shadow[PGX_REG_CODEPTR2 / 4] = value;
+        pgx_i.known[PGX_REG_CODEPTR2 / 128] |= 1u << (PGX_REG_CODEPTR2 / 4 & 31);
+        return;
+    }
     bool translate = (pgx_i.shadow[PGX_REG_MATMULT / 4] & PGX_MATMULT_TRANSLATE) != 0;
-    if (reg == PGX_REG_CODEPTR) note(PGX_REG_CODEPTR2, value);
     if (reg == PGX_REG_MATRIX(0) && translate) forget(PGX_REG_MATMULT);
     if (reg == PGX_REG_MATRIX(2)) {
-        for (uint32_t i = 0; i < 9; i++) if (i != 2 && i != 5) forget(PGX_REG_MATRIX(i));
+        pgx_i.known[PGX_REG_MATRIX(0) / 128] &= ~(0xdbu << (PGX_REG_MATRIX(0) / 4 & 31));      /* MM00 to MM21 except MM02 and MM12; in one word with */
+        forget(PGX_REG_MATRIX(8));                              /* bits 24 to 31, MM22 follows in the next one */
         if (!translate) forget(PGX_REG_MATMULT);
     }
 }

@@ -142,6 +142,7 @@ void pgx_i_factor(uint32_t f, int s, int d, int *colour, int *alpha)
     }
 }
 
+static bool of_target(uint32_t f) { return f == PGX_BF_DESTALPHA || f == PGX_BF_INVDESTALPHA || f == PGX_BF_DESTCOLOR || f == PGX_BF_INVDESTCOLOR; }
 static uint32_t mad(int ca, int cb, int cc, int cd, int aa, int ab, int ac, int ad) { return HI(C_MAD, ca, cb & 15, cb >> 4, cc, cd, A_MAD, aa, ab, ac, ad); }
 
 void pgx_set_blend(uint32_t mode, pgx_tex_t dst_tex, pgx_tex_t fg, pgx_tex_t bg)
@@ -149,7 +150,7 @@ void pgx_set_blend(uint32_t mode, pgx_tex_t dst_tex, pgx_tex_t fg, pgx_tex_t bg)
     builder b;
     b.n = 0;
     uint32_t src = mode & 15u, dst = mode >> 8 & 15u, code = CODE(0), rop, out = LO_OUT | (uint32_t)(dst_tex > 0 ? dst_tex : 0) << 7;
-    bool in_program = bg != PGX_NOTEX || (mode & PGX_BLOP_NO_USE_ROPBL && dst != PGX_BF_ZERO);
+    bool in_program = (bg != PGX_NOTEX && (dst != PGX_BF_ZERO || of_target(src))) || (mode & PGX_BLOP_NO_USE_ROPBL && dst != PGX_BF_ZERO);
     bool preload = false, zero = false;
     pgx_i.fg = fg;
 
@@ -201,7 +202,7 @@ void pgx_set_blend(uint32_t mode, pgx_tex_t dst_tex, pgx_tex_t fg, pgx_tex_t bg)
         hi[n++] = HI(C_MAD, 0, 0, 1, ZERO, 0, A_COPY, 0, 0, 0, 0);
         zero = true;
     }
-    bool independent = n > 0;           /* hi[0] does not use the background */
+    bool independent = n > 0 || (src != PGX_BF_ONE && !of_target(src));          /* hi[0] does not use the background */
     if (in_program) {
         int fc, fa, s = 0;
         if (src != PGX_BF_ONE) {

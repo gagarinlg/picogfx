@@ -92,6 +92,47 @@ static int next_cut(const side *s, int p, int end)
     return pgx_i_min(q, end);
 }
 
+/* The same with the curves of the vector unit: triangles between the centre and each piece of the outline, which touch but do not overlap */
+static void curved_shape(float x0, float y0, float x1, float y1, float r, int smooth)
+{
+    float q = r * 0.44771525f, cx = 0.5f * (x0 + x1) + 0.137f, cy = 0.5f * (y0 + y1) + 0.219f;       /* centre on no edge between two pieces and pixels */
+    uint32_t aa = smooth ? E0 : 0;
+    if (pgx_i.lost) pgx_i_restore(~PGX_LOST_GRAD);
+    pgx_i_set(PGX_REG_VERTEX_MODE, 1);
+    pgx_i_set(PGX_REG_FAN_X, pgx_i_fx(cx));
+    pgx_i_set(PGX_REG_FAN_Y, pgx_i_fx(cy));
+    const float c[4][8] = { { x1 - r, y0, x1 - q, y0, x1, y0 + q, x1, y0 + r }, { x1, y1 - r, x1, y1 - q, x1 - q, y1, x1 - r, y1 },
+                            { x0 + r, y1, x0 + q, y1, x0, y1 - q, x0, y1 - r }, { x0, y0 + r, x0, y0 + q, x0 + q, y0, x0 + r, y0 } };
+    for (int i = 0; i < 4; i++) {
+        const float *a = c[i], *b = c[(i + 1) & 3], e[4] = { a[6], a[7], b[0], b[1] };
+        pgx_i_poly(a, 4, PGX_DRAW_FAN_CUBIC | aa);
+        if (fabsf(e[0] - e[2]) + fabsf(e[1] - e[3]) > 0.001f) pgx_i_poly(e, 2, PGX_DRAW_FAN_EDGE | aa);
+    }
+}
+
+/* Rounded rectangle from four quarter discs around the centres of the arcs and three rectangles. false = edges could run through
+   centres of pixels, where neither neighbour would draw. */
+static bool rounded_parts(float x0, float y0, float x1, float y1, float r, int smooth)
+{
+    const float c[4] = { x0 + r, y0 + r, x1 - r, y1 - r };
+    for (int i = 0; i < 4; i++) if (fabsf(c[i] - (float)pgx_i_floor(c[i]) - 0.5f) < 0.01f) return false;
+    if (pgx_i.lost) pgx_i_restore(~PGX_LOST_GRAD);
+    pgx_i_set(PGX_REG_VERTEX_MODE, 1);
+    for (int i = 0; i < 4; i++) {                               /* clockwise on the screen, from the top left */
+        float cx = c[i == 0 || i == 3 ? 0 : 2], cy = c[i < 2 ? 1 : 3], u = i == 0 || i == 3 ? -r : r, v = i < 2 ? -r : r, k = 0.55228475f;
+        const float p[8] = { cx + u, cy, cx + u, cy + k * v, cx + k * u, cy + v, cx, cy + v };
+        pgx_i_cmd(PGX_REG_FAN_X, pgx_i_fx(cx));
+        pgx_i_cmd(PGX_REG_FAN_Y, pgx_i_fx(cy));
+        pgx_i_poly(p, 4, PGX_DRAW_FAN_CUBIC | (smooth ? E0 : 0));
+    }
+    if (c[2] > c[0]) {
+        quad(c[0], y0, c[2], y0, c[2], c[1], c[0], c[1], smooth ? E0 : 0);
+        quad(c[0], c[3], c[2], c[3], c[2], y1, c[0], y1, smooth ? E2 : 0);
+    }
+    if (c[3] > c[1]) quad(x0, c[1], x1, c[1], x1, c[3], x0, c[3], smooth ? E1 | E3 : 0);
+    return true;
+}
+
 void pgx_i_round_shape(float x0, float y0, float x1, float y1, float r, int smooth)
 {
     float w = x1 - x0, h = y1 - y0;
@@ -99,6 +140,11 @@ void pgx_i_round_shape(float x0, float y0, float x1, float y1, float r, int smoo
     r = pgx_i_maxf(0, pgx_i_minf(r, 0.5f * pgx_i_minf(w, h)));
     int step = pgx_i_max(1, (int)(0.85f * sqrtf(r)));
     const side sx = { x0, x1, r, x0 + r, x1 - r, step, pgx_i_ceil(x0 + r), pgx_i_floor(x1 - r) }, sy = { y0, y1, r, y0 + r, y1 - r, step, pgx_i_ceil(y0 + r), pgx_i_floor(y1 - r) };
+    if (pgx_i_dev.vg && r >= 3 && !pgx_i.gradient) {
+        if (w - 2 * r > 0.01f || h - 2 * r > 0.01f) { if (rounded_parts(x0, y0, x1, y1, r, smooth)) return; }
+        /* Large circles: strips cost the CPU more, but the GPU much less than the thin triangles into which it divides the curves */
+        if (r < 24) { curved_shape(x0, y0, x1, y1, r, smooth); return; }
+    }
     float d = r * 0.29289322f;                                  /* 1 - 1 / sqrt(2) */
     int xl = pgx_i_ceil(x0 + d), xr = pgx_i_floor(x1 - d), yt = pgx_i_ceil(y0 + d), yb = pgx_i_floor(y1 - d);
     uint32_t aa = smooth ? E0 : 0;

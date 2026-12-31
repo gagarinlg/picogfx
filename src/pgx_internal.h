@@ -120,14 +120,21 @@ static inline uint32_t *pgx_i_room(int words)
 static inline int pgx_i_floor(float f) { int i = (int)f; return i - ((float)i > f); }
 static inline int pgx_i_ceil(float f) { int i = (int)f; return i + ((float)i < f); }
 static inline int pgx_i_round(float f) { return pgx_i_floor(f + 0.5f); }
-/* pgx_f2fx() for coordinates */
+/* pgx_f2fx() for coordinates; only values exactly between two steps may be rounded differently */
 static inline uint32_t pgx_i_fx(float f)
 {
+#if defined(__GNUC__) && defined(__ARM_FEATURE_DIRECTED_ROUNDING) && defined(__ARM_FP)
+    f *= 65536.0f;
+    __asm("vcvta.s32.f32 %0, %0" : "+t"(f));                    /* saturates */
+    return pgx_i_bits(f);
+#else
     if (!(f > -32767.0f && f < 32767.0f)) return (uint32_t)pgx_f2fx(f);
-    return (uint32_t)pgx_i_floor(f * 65536.0f + 0.5f);
+    return (uint32_t)(int32_t)(f * 65536.0f + (f < 0 ? -0.5f : 0.5f));
+#endif
 }
 static inline int pgx_i_min(int a, int b) { return a < b ? a : b; }
 static inline int pgx_i_max(int a, int b) { return a > b ? a : b; }
+static inline float pgx_i_len(float x, float y) { return sqrtf(x * x + y * y); }
 static inline float pgx_i_minf(float a, float b) { return a < b ? a : b; }
 static inline float pgx_i_maxf(float a, float b) { return a > b ? a : b; }
 #endif
