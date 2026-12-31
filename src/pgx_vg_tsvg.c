@@ -4,7 +4,7 @@
    which gives the place of every field in the table; strings and vectors begin with their length. */
 #if defined(__GNUC__) && !defined(__clang__)
 /* whatever the project is built with; and no calls of memcpy() and memset(), which may be slow, in place of loops */
-#pragma GCC optimize ("O3", "no-tree-loop-distribute-patterns", "align-functions=16")
+#pragma GCC optimize ("O3", "no-tree-loop-distribute-patterns", "align-functions=16", "fp-contract=off")
 #endif
 
 #include "pgx_vg_internal.h"
@@ -121,7 +121,7 @@ static void stroke_style(bytes t)
     }
 }
 
-static void draw(bytes s, const float *outer, const pgx_v_paint *q)
+static void draw(bytes s, const float *outer, pgx_v_paint *q, bool apart)
 {
     float m[9];
     bytes p = target(s, 0), d = target(s, 4), x = target(s, 5);
@@ -158,7 +158,26 @@ static void draw(bytes s, const float *outer, const pgx_v_paint *q)
     if (x && target(x, 3)) {
         matrix(x, 4, outer, m);
         pgx_vg_set_font_size(number(x, 2, 12));
-        pgx_v_text(q, (const char *)target(x, 3) + 4, number(x, 0, 0), number(x, 1, 0) - (float)pgx_vg_get_ascender_pt() + pgx_v.font->ascender * pgx_v.font_scale, m);
+        const char *string = (const char *)target(x, 3) + 4;
+        if (!apart && q->type == PGX_VG_PAINT_GRAD_LINEAR) {
+            /* The original library does not use the end of the gradient for text, but the size of the text. */
+            float width, height;
+            pgx_vg_string_get_bbox(string, &width, &height, 0, false);
+            q->g[2] = q->g[0] + width;
+            q->g[3] = q->g[1] + height;
+        }
+
+        /* In the original library the paint of a text does not move with the text, only with the whole file. */
+        float global[9];
+        const bool had_global = pgx_v.has_global;
+        pgx_i_copy9(global, pgx_v.global);
+        pgx_i_copy9(pgx_v.global, apart ? m : outer);
+        pgx_v.has_global = true;
+        q->locked = false;
+        if (!apart && pgx_v.rule != PGX_VG_STROKE) pgx_v.rule = PGX_VG_FILL_NON_ZERO;       /* whatever the file says */
+        pgx_v_text(q, string, number(x, 0, 0), number(x, 1, 0) - (float)pgx_vg_get_ascender_pt() + pgx_v.font->ascender * pgx_v.font_scale, m);
+        pgx_i_copy9(pgx_v.global, global);
+        pgx_v.has_global = had_global;
     }
 }
 
@@ -180,7 +199,7 @@ static void draw_file(const void *buffer, bool apart)
         pgx_v_paint q;
         if (fill && paint(fill, &q)) {
             pgx_v.rule = byte(s, 3, 0) ? PGX_VG_FILL_NON_ZERO : PGX_VG_FILL_EVEN_ODD;
-            draw(s, outer, &q);
+            draw(s, outer, &q, apart);
         }
 
         if (line && number(line, 3, 1) > 0 && paint(line, &q)) {
@@ -189,7 +208,7 @@ static void draw_file(const void *buffer, bool apart)
             pgx_v.width = number(line, 3, 1);
             if (apart && !style) default_style();
             stroke_style(style);
-            draw(s, outer, &q);
+            draw(s, outer, &q, apart);
         }
     }
 

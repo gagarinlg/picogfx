@@ -187,6 +187,7 @@ static void draw_line(const line_t *l, const char *s, float x, float y, float sp
     const float widest = area * height > 1e-6f ? GAP / (area * height) : 1e30f;
     const float narrowest = area > 1e-6f ? 1.5f * pgx_i_sqrt(m[1] * m[1] + m[4] * m[4]) / area : 1e30f;
     const bool lines = pgx_v.rule == PGX_VG_STROKE;
+    const bool single = lines || (q->locked && q->type != PGX_VG_PAINT_COLOR);      /* the paint moves with every letter */
     const uint32_t old = pgx_v.error;
     bool any = false;
 
@@ -205,7 +206,7 @@ static void draw_line(const line_t *l, const char *s, float x, float y, float sp
             if (!count) {
                 for (int i = 0; i < 4; i++) box[i] = b[i];
             } else {
-                if (lines || b[0] - box[2] < narrowest || b[0] - box[2] > widest) break;
+                if (single || b[0] - box[2] < narrowest || b[0] - box[2] > widest) break;
                 box[1] = pgx_i_minf(box[1], b[1]);
                 box[2] = b[2];
                 box[3] = pgx_i_maxf(box[3], b[3]);
@@ -228,15 +229,19 @@ static void draw_line(const line_t *l, const char *s, float x, float y, float sp
             one.shape = shape(n, 1, 0, 0);
             one.shape.sy = 1;
             if (lines) {
+                /* The corners of letters are never round in the original library, and pointed only with the vector unit. */
+                const uint8_t join = pgx_v.join;
+                if (join != PGX_VG_JOIN_MITER || !pgx_i_dev.vg) pgx_v.join = PGX_VG_JOIN_BEVEL;
                 pgx_v.lettering = true;
                 pgx_v_draw(&one.shape, one.box, one.m, q, PGX_VG_STROKE);
                 pgx_v.lettering = false;
+                pgx_v.join = join;
             } else {
                 pgx_v_aim(one.box, one.m);
                 pgx_v_add_fill(&one.shape, one.m);
             }
         }
-        if (open) pgx_v_end(pgx_v.rule, q, m, 1);
+        if (open) pgx_v_end(pgx_v.rule, q, single ? one.m : m, 1);
         any |= open;
     }
 
