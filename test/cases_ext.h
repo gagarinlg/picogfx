@@ -53,6 +53,11 @@ static void e_shader(void)
     pgx_set_blend_blit(PGX_BL_SRC_OVER | PGX_BLOP_MODULATE_RGB); pgx_set_const_color(0xff80ff80u); pgx_blit(64, 0);
     pgx_set_shader(blur3d_code, BLUR3D_WORDS, BLUR3D_CODEPTR, c, PGX_TEX1, PGX_BL_ADD); pgx_blit(30, 60); pgx_fill_rounded_rect_aa(70, 70, 40, 40, 10, RED);
 }
+static void e_clear565(void)
+{
+    nema_bind_dst_tex(FB, 256, FBH, NEMA_RGB565, FBW * 4); nema_clear(0xff4080c0u); nema_set_clip(20, 20, 60, 60); nema_clear(0xffe0a010u); nema_set_clip(121, 30, 40, 41); nema_clear(0xff20ff40u);
+    nema_set_clip(0, 0, FBW, FBH); nema_set_blend_fill(NEMA_BL_SRC); nema_fill_rect(90, 90, 20, 20, 0xff0000ffu); nema_bind_dst_tex(FB, FBW, FBH, NEMA_RGBA8888, -1);
+}
 static uint32_t pal[256] __attribute__((aligned(16)));
 static void e_palette(void)
 {
@@ -73,4 +78,5 @@ static void e_none(void) { }
 #define e_mesh e_none
 #define e_shader e_none
 #define e_palette e_none
+#define e_clear565 e_none
 #endif

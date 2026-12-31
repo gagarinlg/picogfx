@@ -71,7 +71,7 @@ static void quad(float x0, float y0, float x1, float y1, float x2, float y2, flo
 
 /* Rectangle x0, y0, x1, y1 with corner radius r; a circle if the sides are 2 r. It is cut at whole pixels: strips over the full
    width between the 45 degree points, strips above and below them, and four small triangles at the corners. */
-typedef struct { float lo, hi, r, a, b; } side;                 /* of one direction: outer edges, radius, centres of the arcs */
+typedef struct { float lo, hi, r, a, b; int step, ca, fb; } side;        /* of one direction: outer edges, radius, centres of the arcs; pixels per cut */
 
 /* distance of the arc from the outer edge at position p along the edge */
 static float inset(const side *s, float p)
@@ -85,7 +85,7 @@ static float inset(const side *s, float p)
 /* next cut after p, at most end */
 static int next_cut(const side *s, int p, int end)
 {
-    int n = pgx_i_max(1, (int)(0.85f * sqrtf(s->r))), a = pgx_i_ceil(s->a), b = pgx_i_floor(s->b), q;
+    int n = s->step, a = s->ca, b = s->fb, q;
     if (p < a) q = pgx_i_min(p + n, a);
     else if (p < b) q = b;
     else q = p + n;
@@ -97,7 +97,8 @@ void pgx_i_round_shape(float x0, float y0, float x1, float y1, float r, int smoo
     float w = x1 - x0, h = y1 - y0;
     if (!(w > 0 && h > 0)) return;
     r = pgx_i_maxf(0, pgx_i_minf(r, 0.5f * pgx_i_minf(w, h)));
-    const side sx = { x0, x1, r, x0 + r, x1 - r }, sy = { y0, y1, r, y0 + r, y1 - r };
+    int step = pgx_i_max(1, (int)(0.85f * sqrtf(r)));
+    const side sx = { x0, x1, r, x0 + r, x1 - r, step, pgx_i_ceil(x0 + r), pgx_i_floor(x1 - r) }, sy = { y0, y1, r, y0 + r, y1 - r, step, pgx_i_ceil(y0 + r), pgx_i_floor(y1 - r) };
     float d = r * 0.29289322f;                                  /* 1 - 1 / sqrt(2) */
     int xl = pgx_i_ceil(x0 + d), xr = pgx_i_floor(x1 - d), yt = pgx_i_ceil(y0 + d), yb = pgx_i_floor(y1 - d);
     uint32_t aa = smooth ? E0 : 0;
@@ -118,16 +119,18 @@ void pgx_i_round_shape(float x0, float y0, float x1, float y1, float r, int smoo
         }
         return;
     }
-    for (int p = xl; p < xr; ) {                                /* above and below */
+    float a = inset(&sx, (float)xl), b;
+    for (int p = xl; p < xr; a = b) {                           /* above and below */
         int q = next_cut(&sx, p, xr);
-        float a = inset(&sx, (float)p), b = inset(&sx, (float)q);
+        b = inset(&sx, (float)q);
         quad((float)p, y0 + a, (float)q, y0 + b, (float)q, (float)yt, (float)p, (float)yt, aa);
         quad((float)q, y1 - b, (float)p, y1 - a, (float)p, (float)yb, (float)q, (float)yb, aa);
         p = q;
     }
-    for (int p = yt; p < yb; ) {                                /* from left to right */
+    a = inset(&sy, (float)yt);
+    for (int p = yt; p < yb; a = b) {                           /* from left to right */
         int q = next_cut(&sy, p, yb);
-        float a = inset(&sy, (float)p), b = inset(&sy, (float)q);
+        b = inset(&sy, (float)q);
         quad(x0 + a, (float)p, x1 - a, (float)p, x1 - b, (float)q, x0 + b, (float)q, smooth ? E1 | E3 : 0);
         p = q;
     }
@@ -155,10 +158,10 @@ static void arc(float x, float y, float r, float w, float from, float to, int sm
     float k = 1.0f + 0.5f * (1.0f - pgx_cos(0.5f * span / (float)n));
     ro *= k; ri *= k;
     float c0 = pgx_cos(from), s0 = pgx_sin(from);
-    const float cf = c0, sf = s0;
+    const float cf = c0, sf = s0, cd = pgx_cos(span / (float)n), sd = pgx_sin(span / (float)n);
+    const float ce = span >= 360.0f ? cf : pgx_cos(to), se = span >= 360.0f ? sf : pgx_sin(to);
     for (int i = 1; i <= n; i++) {
-        bool close = i == n && span >= 360.0f;
-        float a = i == n ? to : from + span * (float)i / (float)n, c1 = close ? cf : pgx_cos(a), s1 = close ? sf : pgx_sin(a);
+        float c1 = i == n ? ce : c0 * cd - s0 * sd, s1 = i == n ? se : s0 * cd + c0 * sd;
         uint32_t aa = (smooth ? E0 | E2 : 0) | (i == 1 && first ? E3 : 0) | (i == n && last ? E1 : 0);
         if (ri > 0.01f) quad(x + ro * c0, y + ro * s0, x + ro * c1, y + ro * s1, x + ri * c1, y + ri * s1, x + ri * c0, y + ri * s0, aa);
         else {
@@ -237,7 +240,21 @@ void pgx_clear(uint32_t rgba8888)
     pgx_i_set(PGX_REG_ROP, 1);
     pgx_i_code(CODE(pgx_i_program(&fill, 1)));
     pgx_set_raster_color(rgba8888);
-    pgx_i_rect(0, 0, pgx_i.tex[0].w > 0 ? pgx_i.tex[0].w : 0x7fff, pgx_i.tex[0].h > 0 ? pgx_i.tex[0].h : 0x7fff);
+    const pgx_i_tex *t = &pgx_i.tex[0];
+    if (t->format == PGX_RGB565 && t->w > 0 && t->h > 0 && !((t->base | (uint32_t)t->stride | 2u * (uint32_t)pgx_i.clip[0]) & 3) && (t->w <= pgx_i.clip[2] ? !(t->w & 1) : !(pgx_i.clip[2] & 1))) {
+        /* The GPU fills one pixel per cycle whatever its size, so two pixels are written as one of 32 bits */
+        uint32_t c = (rgba8888 >> 3 & 31) << 11 | (rgba8888 >> 10 & 63) << 5 | (rgba8888 >> 19 & 31);
+        pgx_i_tex d = { t->base, PGX_RGBA8888, 0, t->w / 2, t->h, t->stride };
+        pgx_i_tex_regs(0, &d);
+        pgx_i_set(PGX_REG_DRAW_COLOR, c << 16 | c);
+        pgx_i_set(PGX_REG_CLIPMIN, pgx_i_yx(pgx_i.clip[0] / 2, pgx_i.clip[1]));
+        pgx_i_set(PGX_REG_CLIPMAX, pgx_i_yx(pgx_i.clip[2] / 2, pgx_i.clip[3]));
+        pgx_i_rect(0, 0, d.w, d.h);
+        pgx_i_tex_regs(0, t);
+        pgx_i_set(PGX_REG_DRAW_COLOR, rgba8888);
+        pgx_i_set(PGX_REG_CLIPMIN, pgx_i_yx(pgx_i.clip[0], pgx_i.clip[1]));
+        pgx_i_set(PGX_REG_CLIPMAX, pgx_i_yx(pgx_i.clip[2], pgx_i.clip[3]));
+    } else pgx_i_rect(0, 0, t->w > 0 ? t->w : 0x7fff, t->h > 0 ? t->h : 0x7fff);
     pgx_i.gradient = gradient;
     pgx_i.lost = still | PGX_LOST_BLEND;
 }

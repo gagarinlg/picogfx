@@ -73,7 +73,8 @@ extern pgx_i_device pgx_i_dev;
 
 void      pgx_i_error(uint32_t e);
 void      pgx_i_forget(void);                                   /* the contents of the registers are unknown from here on */
-uint32_t *pgx_i_room(int words);                                /* contiguous space, not yet taken; 0 = list full */
+uint32_t *pgx_i_more(int words);
+void      pgx_i_poly(const float *v, int n, uint32_t cmd);      /* n corners and DRAW_CMD, nothing else */
 void      pgx_i_cmd(uint32_t reg, uint32_t value);              /* always written */
 void      pgx_i_set(uint32_t reg, uint32_t value);              /* left out if the register holds the value already */
 int       pgx_i_done(int32_t id);
@@ -109,9 +110,22 @@ void     *pgx_i_alloc(size_t n);                                /* zeroed */
 
 static inline uint32_t pgx_i_bits(float f) { union { float f; uint32_t u; } v; v.f = f; return v.u; }
 static inline uint32_t pgx_i_yx(int x, int y) { return ((uint32_t)y & 0xffffu) << 16 | ((uint32_t)x & 0xffffu); }
+#define PGX_CL_TAIL 4                   /* words a grown list needs for the jump to its next piece */
+/* contiguous space, not yet taken; 0 = list full */
+static inline uint32_t *pgx_i_room(int words)
+{
+    const pgx_cmdlist_t *cl = pgx_i.cl;
+    return cl && cl->offset + words + PGX_CL_TAIL <= cl->size ? (uint32_t *)cl->bo.base_virt + cl->offset : pgx_i_more(words);
+}
 static inline int pgx_i_floor(float f) { int i = (int)f; return i - ((float)i > f); }
 static inline int pgx_i_ceil(float f) { int i = (int)f; return i + ((float)i < f); }
 static inline int pgx_i_round(float f) { return pgx_i_floor(f + 0.5f); }
+/* pgx_f2fx() for coordinates */
+static inline uint32_t pgx_i_fx(float f)
+{
+    if (!(f > -32767.0f && f < 32767.0f)) return (uint32_t)pgx_f2fx(f);
+    return (uint32_t)pgx_i_floor(f * 65536.0f + 0.5f);
+}
 static inline int pgx_i_min(int a, int b) { return a < b ? a : b; }
 static inline int pgx_i_max(int a, int b) { return a > b ? a : b; }
 static inline float pgx_i_minf(float a, float b) { return a < b ? a : b; }

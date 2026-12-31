@@ -215,7 +215,7 @@ void pgx_i_forget(void)
 }
 
 /* A grown list consists of pieces that end with a jump to the next one. The jump needs the length of its target, which is known later. */
-#define TAIL 4
+#define TAIL PGX_CL_TAIL
 
 static bool expand(void)
 {
@@ -239,7 +239,7 @@ static bool expand(void)
     return true;
 }
 
-PGX_FAST uint32_t *pgx_i_room(int words)
+PGX_FAST uint32_t *pgx_i_more(int words)
 {
     pgx_cmdlist_t *cl = pgx_i.cl;
     if (!cl) { pgx_i_error(PGX_ERR_NO_BOUND_CL); return 0; }
@@ -284,6 +284,7 @@ static void note(uint32_t reg, uint32_t value)
 {
     pgx_i.shadow[reg / 4] = value;
     pgx_i.known[reg / 128] |= 1u << (reg / 4 & 31);
+    if (reg != PGX_REG_CODEPTR && reg != PGX_REG_MATRIX(0) && reg != PGX_REG_MATRIX(2)) return;
     bool translate = (pgx_i.shadow[PGX_REG_MATMULT / 4] & PGX_MATMULT_TRANSLATE) != 0;
     if (reg == PGX_REG_CODEPTR) note(PGX_REG_CODEPTR2, value);
     if (reg == PGX_REG_MATRIX(0) && translate) forget(PGX_REG_MATMULT);

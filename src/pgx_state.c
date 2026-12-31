@@ -357,9 +357,24 @@ void pgx_i_rect(int x0, int y0, int x1, int y1)
     if (cx >= x1 || cy >= y1) return;
     if (pgx_i.lost) pgx_i_restore(~PGX_LOST_GRAD);
     if (pgx_i.gradient) gradient_origin(x0, y0);
-    pgx_i_cmd(PGX_REG_STARTXY, pgx_i_yx(cx, cy));
-    pgx_i_cmd(PGX_REG_ENDXY, pgx_i_yx(x1, y1));
-    pgx_i_draw(PGX_DRAW_RECT);
+    uint32_t *p = pgx_i_room(6);
+    if (!p) return;
+    p[0] = PGX_REG_STARTXY; p[1] = pgx_i_yx(cx, cy);
+    p[2] = PGX_REG_ENDXY; p[3] = pgx_i_yx(x1, y1);
+    p[4] = PGX_CMD_HOLD | PGX_REG_DRAW_CMD; p[5] = PGX_DRAW_RECT | (pgx_i.gradient ? PGX_DRAW_GRADIENT : 0);
+    pgx_i.cl->offset += 6;
+}
+
+PGX_FAST void pgx_i_poly(const float *v, int n, uint32_t cmd)
+{
+    uint32_t *p = pgx_i_room(4 * n + 2);
+    if (!p) return;
+    pgx_i.cl->offset += 4 * n + 2;
+    for (int i = 0; i < n; i++, p += 4, v += 2) {
+        p[0] = PGX_REG_VERTEX_X(i); p[1] = pgx_i_fx(v[0]);
+        p[2] = PGX_REG_VERTEX_Y(i); p[3] = pgx_i_fx(v[1]);
+    }
+    p[0] = PGX_CMD_HOLD | PGX_REG_DRAW_CMD; p[1] = cmd;
 }
 
 static void polygon(const float *v, int n, uint32_t cmd)
@@ -370,11 +385,7 @@ static void polygon(const float *v, int n, uint32_t cmd)
         for (int i = 1; i < n; i++) if (v[2 * i + 1] < v[2 * top + 1] || (v[2 * i + 1] == v[2 * top + 1] && v[2 * i] < v[2 * top])) top = i;
         gradient_origin(pgx_i_floor(v[2 * top]), pgx_i_floor(v[2 * top + 1]));
     }
-    for (int i = 0; i < n; i++) {
-        pgx_i_cmd(PGX_REG_VERTEX_X(i), (uint32_t)pgx_f2fx(v[2 * i]));
-        pgx_i_cmd(PGX_REG_VERTEX_Y(i), (uint32_t)pgx_f2fx(v[2 * i + 1]));
-    }
-    pgx_i_draw(cmd);
+    pgx_i_poly(v, n, cmd | (pgx_i.gradient ? PGX_DRAW_GRADIENT : 0));
 }
 
 void pgx_i_quad(const float *v, uint32_t aa) { polygon(v, 4, PGX_DRAW_QUAD | aa); }

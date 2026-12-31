@@ -253,7 +253,7 @@ const test_case test_cases[] = {
     T(b_compose, 1), T(b_compose_simple, 1), T(b_compose_mod, 1), T(b_compose_src, 1), T(b_fill_compose, 1), T(b_fill_stencil, 1),
     T(t_lh, 1), T(t_lv, 1), T(t_ch, 24), T(t_cv, 24), T(t_ih, 8), T(t_iv, 8), T(t_sh, 4), T(t_sv, 4), T(t_fade, 4), T(t_zoom, 4),
     T(c_text, 1), T(c_text1, 1), T(c_text4, 1), T(c_text_wrap, 1), T(c_text_align, 1),
-    T(e_blur, -3), T(e_copy, -3), T(e_shadow, -3), T(e_patch, -3), T(e_grad, -3), T(e_mesh, -3), T(e_shader, -3), T(e_palette, -3),
+    T(e_blur, -3), T(e_copy, -3), T(e_shadow, -3), T(e_patch, -3), T(e_grad, -3), T(e_mesh, -3), T(e_shader, -3), T(e_palette, -3), T(e_clear565, -3),
 #ifdef TEST_VG
 #include "cases_vg.inc"
 #endif

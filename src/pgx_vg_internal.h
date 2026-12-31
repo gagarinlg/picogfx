@@ -9,7 +9,7 @@ typedef struct {
     float           pos[PGX_VG_PAINT_MAX_GRAD_STOPS];
     pgx_color_var_t col[PGX_VG_PAINT_MAX_GRAD_STOPS];
     pgx_buffer_t    bo;                         /* size colours, then 256 colours in the order for lookups by index */
-    int             size, want;                 /* size of the buffer; wanted size */
+    int             cap, want, size;            /* entries that fit into the buffer; wanted number; entries in use */
     bool            changed;                    /* the colours in bo are out of date */
     uint32_t        epoch;                      /* pgx_i.epoch when they were drawn */
 } pgx_v_grad;

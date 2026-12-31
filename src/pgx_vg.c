@@ -80,9 +80,9 @@ static void arc(const sink *k, const pgx_v_shape *s, point p, const float *d, po
     float mx = 0.5f * (p.x + e.x), my = 0.5f * (p.y + e.y);
     int n = pgx_i_max(1, pgx_i_ceil(fabsf(da) / 1.58f));
     float st = da / (float)n, t = 4.0f / 3.0f * tanf(st / 4);
-    float c0 = cosf(a0), s0 = sinf(a0);
+    float c0 = pgx_cos_r(a0), s0 = pgx_sin_r(a0);
     for (int i = 1; i <= n; i++) {
-        float a = a0 + st * (float)i, c1 = cosf(a), s1 = sinf(a);
+        float a = a0 + st * (float)i, c1 = pgx_cos_r(a), s1 = pgx_sin_r(a);
         const float u[6] = { cx + c0 - t * s0, cy + s0 + t * c0, cx + c1 + t * s1, cy + s1 - t * c1, cx + c1, cy + s1 };
         point q[3];
         for (int j = 0; j < 3; j++) q[j] = OUT(mx + co * rx * u[2 * j] - si * ry * u[2 * j + 1], my + si * rx * u[2 * j] + co * ry * u[2 * j + 1]);
@@ -187,11 +187,7 @@ static PGX_THREAD_LOCAL struct {
 
 static int chords(float dx, float dy, float k) { return pgx_i_min(200, pgx_i_max(1, pgx_i_ceil(sqrtf(k * hypotf(dx, dy) / (8 * g.tol))))); }
 
-static void set_vertex(int i, float x, float y)
-{
-    pgx_i_cmd(PGX_REG_VERTEX_X(i), (uint32_t)pgx_f2fx(x));
-    pgx_i_cmd(PGX_REG_VERTEX_Y(i), (uint32_t)pgx_f2fx(y));
-}
+#define POLY(n, cmd, ...) do { const float v_[2 * (n)] = { __VA_ARGS__ }; pgx_i_poly(v_, n, cmd); } while (0)
 
 /* Fill: the area between an edge and the centre of the fan, added or subtracted according to its direction */
 static void edge(point a, point b)
@@ -199,16 +195,11 @@ static void edge(point a, point b)
     float s = (a.x - g.fan[0]) * (b.y - g.fan[1]) - (a.y - g.fan[1]) * (b.x - g.fan[0]);
     if (fabsf(s) < 1e-5f) return;
     if (pgx_i_dev.vg) {
-        set_vertex(0, a.x, a.y);
-        set_vertex(1, b.x, b.y);
-        pgx_i_cmd(PGX_CMD_HOLD | PGX_REG_DRAW_CMD, PGX_DRAW_FAN_EDGE | (g.aa ? PGX_AA_E0 : 0));
+        POLY(2, PGX_DRAW_FAN_EDGE | (g.aa ? PGX_AA_E0 : 0), a.x, a.y, b.x, b.y);
         return;
     }
     pgx_i_set(PGX_REG_CODEPTR, g.step[s < 0]);
-    set_vertex(0, g.fan[0], g.fan[1]);
-    set_vertex(1, a.x, a.y);
-    set_vertex(2, b.x, b.y);
-    pgx_i_cmd(PGX_CMD_HOLD | PGX_REG_DRAW_CMD, PGX_DRAW_TRIANGLE | (g.aa ? PGX_AA_E1 : 0));
+    POLY(3, PGX_DRAW_TRIANGLE | (g.aa ? PGX_AA_E1 : 0), g.fan[0], g.fan[1], a.x, a.y, b.x, b.y);
 }
 
 static point clamped(point p)
@@ -250,8 +241,7 @@ static void fill_quad(point a, point e)
 {
     point p = g.p, b = apply(g.m, a.x, a.y), q = apply(g.m, e.x, e.y);
     if (g.curves) {
-        set_vertex(0, p.x, p.y); set_vertex(1, b.x, b.y); set_vertex(2, q.x, q.y);
-        pgx_i_cmd(PGX_CMD_HOLD | PGX_REG_DRAW_CMD, PGX_DRAW_FAN_QUADRATIC | (g.aa ? PGX_AA_E0 : 0));
+        POLY(3, PGX_DRAW_FAN_QUADRATIC | (g.aa ? PGX_AA_E0 : 0), p.x, p.y, b.x, b.y, q.x, q.y);
     } else {
         int n = chords(p.x - 2 * b.x + q.x, p.y - 2 * b.y + q.y, 2);
         for (int i = 1; i <= n; i++) {
@@ -267,8 +257,7 @@ static void fill_cubic(point a, point b, point e)
 {
     point p = g.p, c = apply(g.m, a.x, a.y), d = apply(g.m, b.x, b.y), q = apply(g.m, e.x, e.y);
     if (g.curves) {
-        set_vertex(0, p.x, p.y); set_vertex(1, c.x, c.y); set_vertex(2, d.x, d.y); set_vertex(3, q.x, q.y);
-        pgx_i_cmd(PGX_CMD_HOLD | PGX_REG_DRAW_CMD, PGX_DRAW_FAN_CUBIC | (g.aa ? PGX_AA_E0 : 0));
+        POLY(4, PGX_DRAW_FAN_CUBIC | (g.aa ? PGX_AA_E0 : 0), p.x, p.y, c.x, c.y, d.x, d.y, q.x, q.y);
     } else {
         int n = pgx_i_max(chords(p.x - 2 * c.x + d.x, p.y - 2 * c.y + d.y, 6), chords(c.x - 2 * d.x + q.x, c.y - 2 * d.y + q.y, 6));
         for (int i = 1; i <= n; i++) {
@@ -284,17 +273,22 @@ static void fill_cubic(point a, point b, point e)
 /* ------------------------------------------------------------------ gradients */
 /* Colour table: size x 1 pixels, drawn by the GPU in the order of the command list. So a gradient may be changed while the GPU
    still draws with its old colours. */
-static bool table(pgx_v_grad *q)
+/* length: pixels from the first to the last colour on the screen. More entries than that would only cost time, as each pixel then has to
+   be fetched from another place in memory. */
+static bool table(pgx_v_grad *q, float length)
 {
     if (!q->n) { pgx_v_error(PGX_VG_ERR_INVALID_GRAD_STOPS); return false; }
-    if (q->size != q->want) {
+    if (q->cap != q->want) {
         if (q->bo.base_virt) pgx_buffer_destroy(&q->bo);
         q->bo = pgx_buffer_create(4 * q->want + 1024);
-        q->size = q->bo.base_virt ? q->want : 0;
-        if (!q->size) { pgx_v_error(PGX_VG_ERR_BAD_BUFFER); return false; }
+        q->cap = q->bo.base_virt ? q->want : 0;
+        if (!q->cap) { pgx_v_error(PGX_VG_ERR_BAD_BUFFER); return false; }
         q->changed = true;
     }
-    if (!q->changed && q->epoch == pgx_i.epoch) return true;    /* every list draws its own table, as an older one may never be run */
+    int size = q->cap;
+    while (size > 32 && !(size & 1) && (float)size * 0.5f >= length) size /= 2;
+    if (!q->changed && q->epoch == pgx_i.epoch && q->size == size) return true;    /* every list draws its own table, as an older one may never be run */
+    q->size = size;
     static const pgx_word out = { LO_OUT, HI_END | HI_R0 };
     float n = (float)q->size;
     pgx_i_tex t = { (uint32_t)q->bo.base_phys, PGX_RGBA8888, 0, 1, q->size, 4 };
@@ -592,17 +586,16 @@ static void draw_sectors(const pgx_v_paint *q, const float *m)
     for (int i = 0; i <= N; i++) {
         /* inner borders a little beside round angles, so that no centre of a pixel lies exactly on one and gets lost */
         float w = 2 * half * (float)i + (i % N ? 0.013f : 0);
-        point b = apply(base, q->g[0] + r * cosf(w), q->g[1] + r * sinf(w));
+        point b = apply(base, q->g[0] + r * pgx_cos_r(w), q->g[1] + r * pgx_sin_r(w));
         if (i) {
             float x0 = pgx_i_minf(c.x, pgx_i_minf(a.x, b.x)), x1 = pgx_i_maxf(c.x, pgx_i_maxf(a.x, b.x)), y0 = pgx_i_minf(c.y, pgx_i_minf(a.y, b.y)), y1 = pgx_i_maxf(c.y, pgx_i_maxf(a.y, b.y));
             if (x0 < (float)g.box[2] && x1 > (float)g.box[0] && y0 < (float)g.box[3] && y1 > (float)g.box[1]) {
-                float mid = half * (float)(2 * i - 1), co = cosf(mid), si = sinf(mid), k = n / (2 * N) / tanf(half), v = n * ((float)i - 0.5f) / N;
+                float mid = half * (float)(2 * i - 1), co = pgx_cos_r(mid), si = pgx_sin_r(mid), k = n / (2 * N) / tanf(half), v = n * ((float)i - 0.5f) / N;
                 float t[9] = { 0.5f * co, 0.5f * si, 0, v * co - k * si, v * si + k * co, 0, co, si, 0 };          /* (0.5, v + k * tan) */
                 for (int j = 0; j < 9; j += 3) t[j + 2] = -(t[j] * q->g[0] + t[j + 1] * q->g[1]);
                 pgx_v_mul(t, inv, t);
                 pgx_i_matrix(t);
-                set_vertex(0, c.x, c.y); set_vertex(1, a.x, a.y); set_vertex(2, b.x, b.y);
-                pgx_i_cmd(PGX_CMD_HOLD | PGX_REG_DRAW_CMD, PGX_DRAW_TRIANGLE);
+                POLY(3, PGX_DRAW_TRIANGLE, c.x, c.y, a.x, a.y, b.x, b.y);
             }
         }
         a = b;
@@ -676,26 +669,44 @@ static bool visible(const float *box, const float *m, float grow)
     return true;
 }
 
-static bool ready_paint(const pgx_v_paint *q)
+static bool ready_paint(const pgx_v_paint *q, const float *m)
 {
     if (!q) { pgx_v_error(PGX_VG_ERR_BAD_HANDLE); return false; }
     if (q->type == PGX_VG_PAINT_COLOR || q->type == PGX_VG_PAINT_TEXTURE) return true;
     if (!q->grad) { pgx_v_error(PGX_VG_ERR_BAD_HANDLE); return false; }
-    if (!table(q->grad)) return false;
+    float t[9], length = 1e9f;
+    if (q->locked) memcpy(t, m, sizeof t); else pgx_v_total(0, t);
+    if (affine(t)) {
+        if (q->type == PGX_VG_PAINT_GRAD_LINEAR) length = hypotf(q->g[2] - q->g[0], q->g[3] - q->g[1]) * largest_scale(t);
+        else if (q->type == PGX_VG_PAINT_GRAD_RADIAL && pgx_i_dev.radial) length = pgx_i_maxf(q->g[2], q->g[3]) * largest_scale(t);
+    }
+    if (!table(q->grad, length)) return false;
     return q->type != PGX_VG_PAINT_GRAD_RADIAL || pgx_i_dev.radial || distances();
 }
 
 bool pgx_v_begin(const float *box, const float *m, float grow, const pgx_v_paint *q)
 {
     if (enter()) return false;
-    if (!visible(box, m, grow) || !ready_paint(q)) { leave(); return false; }
+    if (!visible(box, m, grow) || !ready_paint(q, m)) { leave(); return false; }
     static const pgx_word value = { 0x000c0182u, 0x90280011u };                 /* TEX3[pixel] = colour */
     pgx_i_tex s = stencil(PGX_L8);
     pgx_i_tex_regs(3, &s);
     pgx_i_code(CODE(pgx_i_program(&value, 1)));
     pgx_i_set(PGX_REG_ROP, 1);
     pgx_i_set(PGX_REG_DRAW_COLOR, 0x80808080u);
-    draw_box();
+    if (s.base & 3) { draw_box(); return true; }
+    /* four bytes at once, as the GPU fills one pixel per cycle whatever its size */
+    s.format = PGX_RGBA8888; s.w /= 4;
+    pgx_i_tex_regs(3, &s);
+    pgx_i_set(PGX_REG_CLIPMIN, 0);
+    pgx_i_set(PGX_REG_CLIPMAX, pgx_i_yx(s.w, s.h));
+    pgx_i_cmd(PGX_REG_STARTXY, pgx_i_yx(g.box[0] / 4, g.box[1]));
+    pgx_i_cmd(PGX_REG_ENDXY, pgx_i_yx((g.box[2] + 3) / 4, g.box[3]));
+    pgx_i_cmd(PGX_CMD_HOLD | PGX_REG_DRAW_CMD, PGX_DRAW_RECT);
+    pgx_i_set(PGX_REG_CLIPMIN, pgx_i_yx(pgx_i.clip[0], pgx_i.clip[1]));
+    pgx_i_set(PGX_REG_CLIPMAX, pgx_i_yx(pgx_i.clip[2], pgx_i.clip[3]));
+    s.format = PGX_L8; s.w = pgx_v.w;
+    pgx_i_tex_regs(3, &s);
     return true;
 }
 
@@ -714,8 +725,8 @@ static void start_adding(bool stroke)
             int a = pgx_i_program(fill, 2);
             g.step[0] = c | CODE(a);
             g.step[1] = c | CODE(a + 1);
-            pgx_i_set(PGX_REG_FAN_X, (uint32_t)pgx_f2fx(g.fan[0]));
-            pgx_i_set(PGX_REG_FAN_Y, (uint32_t)pgx_f2fx(g.fan[1]));
+            pgx_i_set(PGX_REG_FAN_X, (uint32_t)pgx_i_fx(g.fan[0]));
+            pgx_i_set(PGX_REG_FAN_Y, (uint32_t)pgx_i_fx(g.fan[1]));
         }
         pgx_i_set(PGX_REG_CODEPTR, g.step[0]);
         pgx_i_set(PGX_REG_CODEPTR2, g.step[1]);
@@ -797,8 +808,7 @@ static void piece(const point *v, int n, uint32_t inner)
     }
     if (x1 < (float)g.box[0] || y1 < (float)g.box[1] || x0 > (float)g.box[2] || y0 > (float)g.box[3]) return;
     if (!far) {
-        for (int i = 0; i < n; i++) set_vertex(i, q[2 * i], q[2 * i + 1]);
-        pgx_i_cmd(PGX_CMD_HOLD | PGX_REG_DRAW_CMD, (n == 4 ? PGX_DRAW_QUAD : PGX_DRAW_TRIANGLE) | (n == 3 && smooth & PGX_AA_E2 ? smooth | PGX_AA_E3 : n == 3 ? smooth & ~PGX_AA_E3 : smooth));
+        pgx_i_poly(q, n, (n == 4 ? PGX_DRAW_QUAD : PGX_DRAW_TRIANGLE) | (n == 3 && smooth & PGX_AA_E2 ? smooth | PGX_AA_E3 : n == 3 ? smooth & ~PGX_AA_E3 : smooth));
         return;
     }
     for (int i = 0; i < n; i++) f[i] = (smooth & edges[i]) != 0;
@@ -818,27 +828,27 @@ static void piece(const point *v, int n, uint32_t inner)
         if (n < 3) return;
     }
     for (int i = 1; i + 1 < n; i++) {
-        set_vertex(0, q[0], q[1]); set_vertex(1, q[2 * i], q[2 * i + 1]); set_vertex(2, q[2 * i + 2], q[2 * i + 3]);
         uint32_t aa = (f[i] ? PGX_AA_E1 : 0) | (i == 1 && f[0] ? PGX_AA_E0 : 0) | (i + 2 == n && f[n - 1] ? PGX_AA_E2 | PGX_AA_E3 : 0);
-        pgx_i_cmd(PGX_CMD_HOLD | PGX_REG_DRAW_CMD, PGX_DRAW_TRIANGLE | aa);
+        POLY(3, PGX_DRAW_TRIANGLE | aa, q[0], q[1], q[2 * i], q[2 * i + 1], q[2 * i + 2], q[2 * i + 3]);
     }
 }
 
 static void round_part(point c, float a, float da)
 {
     int n = pgx_i_max(1, pgx_i_ceil(fabsf(da) / pen.round));
+    float st = da / (float)n, cd = pgx_cos_r(st), sd = pgx_sin_r(st), back = pen.over > 0 ? 0.05f * st : 0, x = pen.h * pgx_cos_r(a), y = pen.h * pgx_sin_r(a);
     point v[4];
     v[0] = c;
-    v[1] = (point){ c.x + pen.h * cosf(a), c.y + pen.h * sinf(a) };
+    v[1] = (point){ c.x + x, c.y + y };
     for (int i = 0; i < n; i += 2) {                            /* two steps in one quad */
         int k = pgx_i_min(2, n - i);
         for (int j = 1; j <= k; j++) {
-            float w = a + da * (float)(i + j) / (float)n;
-            v[1 + j] = (point){ c.x + pen.h * cosf(w), c.y + pen.h * sinf(w) };
+            float t = x * cd - y * sd;
+            y = y * cd + x * sd; x = t;
+            v[1 + j] = (point){ c.x + x, c.y + y };
         }
         piece(v, 2 + k, PGX_AA_E0 | (k == 2 ? PGX_AA_E3 : PGX_AA_E2 | PGX_AA_E3));
-        float back = a + da * ((float)(i + k) / (float)n - (pen.over > 0 ? 0.05f / (float)n : 0));                 /* overlap */
-        v[1] = (point){ c.x + pen.h * cosf(back), c.y + pen.h * sinf(back) };
+        v[1] = (point){ c.x + x + y * back, c.y + y - x * back };             /* overlap */
     }
 }
 
@@ -1057,7 +1067,7 @@ static bool start_direct(const float *box, const float *m, float grow, const pgx
 {
     painting p;
     if (enter()) return false;
-    if (!visible(box, m, grow) || !ready_paint(q) || !paint(q, m, 1, &p)) { leave(); return false; }
+    if (!visible(box, m, grow) || !ready_paint(q, m) || !paint(q, m, 1, &p)) { leave(); return false; }
     if (p.lerp) p.rop = (uint32_t)(p.fs | p.fd << 8);           /* the ROP mixes edges with the target whatever the mode */
     constants(p.color);
     if (!p.texel) pgx_i_set(PGX_REG_DRAW_COLOR, p.color);
@@ -1117,8 +1127,7 @@ static uint32_t draw_direct(const point *v, int n, point c, const float *m, cons
             point o = apply(m, c.x, c.y), a = apply(m, v[n - 1].x, v[n - 1].y);
             for (int i = 0; i < n; i++) {
                 point b = apply(m, v[i].x, v[i].y);
-                set_vertex(0, o.x, o.y); set_vertex(1, a.x, a.y); set_vertex(2, b.x, b.y);
-                pgx_i_cmd(PGX_CMD_HOLD | PGX_REG_DRAW_CMD, PGX_DRAW_TRIANGLE | (g.aa & PGX_AA_E1));
+                POLY(3, PGX_DRAW_TRIANGLE | (g.aa & PGX_AA_E1), o.x, o.y, a.x, a.y, b.x, b.y);
                 a = b;
             }
         }
@@ -1193,8 +1202,8 @@ uint32_t pgx_vg_draw_rounded_rect(float x, float y, float w, float h, float rx, 
         int n = pgx_i_min(MAX, pgx_i_max(1, pgx_i_ceil(1.5707963f / (r > 0.1f ? 2 * acosf(1 - 0.05f / r) : 1.6f)))), k = 0;
         for (int c = 0; c < 4; c++) for (int i = 0; i <= n; i++) {
             float a = 1.5707963f * ((float)c + (float)i / (float)n);
-            v[k].x = (c == 0 || c == 3 ? x + w - rx : x + rx) + rx * cosf(a);
-            v[k++].y = (c < 2 ? y + h - ry : y + ry) + ry * sinf(a);
+            v[k].x = (c == 0 || c == 3 ? x + w - rx : x + rx) + rx * pgx_cos_r(a);
+            v[k++].y = (c < 2 ? y + h - ry : y + ry) + ry * pgx_sin_r(a);
         }
         return draw_direct(v, k, (point){ x + 0.5f * w, y + 0.5f * h }, t, q);
     }
