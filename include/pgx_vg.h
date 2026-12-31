@@ -205,7 +205,9 @@ void pgx_vg_grad_set(PGX_VG_GRAD_HANDLE grad, int stops_count, float *stops, pgx
 void pgx_vg_grad_set_accurate(PGX_VG_GRAD_HANDLE grad, int stops_count, const float *stops, const pgx_color_var_t *colors);
 
 /* =============================================================== drawing. All return an error code, 0 = good */
+/* Everything here uses the first two rows of a matrix only, like the original library. pgx_vg_draw_path_perspective() uses the third one too. */
 uint32_t pgx_vg_draw_path(PGX_VG_PATH_HANDLE path, PGX_VG_PAINT_HANDLE paint);
+uint32_t pgx_vg_draw_path_perspective(PGX_VG_PATH_HANDLE path, PGX_VG_PAINT_HANDLE paint);
 uint32_t pgx_vg_draw_line(float x1, float y1, float x2, float y2, pgx_matrix3x3_t m, PGX_VG_PAINT_HANDLE paint);
 uint32_t pgx_vg_draw_rect(float x, float y, float width, float height, pgx_matrix3x3_t m, PGX_VG_PAINT_HANDLE paint);
 uint32_t pgx_vg_draw_rounded_rect(float x, float y, float width, float height, float rx, float ry, pgx_matrix3x3_t m, PGX_VG_PAINT_HANDLE paint);

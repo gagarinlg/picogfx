@@ -70,8 +70,16 @@ static void e_palette(void)
     pgx_set_blend_fill(PGX_BL_SRC); pgx_fill_rect(70, 4, 50, 10, e == PGX_CHECK_GOOD && s.draws == 3 ? GREEN : RED);
     pgx_fill_rect(70, 20, 50, 10, !pgx_format_supported(PGX_L1, PGX_USE_TARGET) && pgx_format_supported(PGX_RGB565, 3) ? GREEN : RED);
 }
+static void e_persp(void)
+{
+    quad();
+    vm[2][0] = 0.004f; vm[2][1] = 0.002f;
+    nema_vg_path_set_matrix(vp, vm);
+    test_vg_error |= pgx_vg_draw_path_perspective(vp, vq);
+}
 #else
 static void e_none(void) { }
+#define e_persp e_none
 #define e_blur e_none
 #define e_copy e_none
 #define e_shadow e_none

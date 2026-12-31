@@ -675,6 +675,7 @@
 #define nema_vg_grad_set                         pgx_vg_grad_set
 #define nema_vg_grad_set_accurate                pgx_vg_grad_set_accurate
 #define nema_vg_draw_path                        pgx_vg_draw_path
+#define nema_vg_draw_path_perspective            pgx_vg_draw_path_perspective
 #define nema_vg_draw_line                        pgx_vg_draw_line
 #define nema_vg_draw_rect                        pgx_vg_draw_rect
 #define nema_vg_draw_rounded_rect                pgx_vg_draw_rounded_rect

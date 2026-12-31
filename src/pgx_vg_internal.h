@@ -51,6 +51,7 @@ typedef struct {
     pgx_buffer_t    cover;                      /* 256 x 1, coverage for each stencil value, without vector unit */
     bool            exact_thin;
     bool            has_global;
+    bool            perspective;        /* use the last row of the matrices */
     float           global[9];
     uint8_t         rule, quality, cap0, cap1, join;
     float           width, miter;

@@ -50,6 +50,11 @@ void pgx_v_total(const float *m, float *r)
     if (!m) m = identity;
     if (pgx_v.has_global) pgx_v_mul(pgx_v.global, m, r);
     else pgx_i_copy9(r, m);
+
+    if (!pgx_v.perspective) {                                   /* the original library leaves it out */
+        r[6] = r[7] = 0;
+        r[8] = 1;
+    }
 }
 
 static bool inverse(const float *m, float *r)
@@ -2178,6 +2183,15 @@ uint32_t pgx_vg_draw_path(PGX_VG_PATH_HANDLE path, PGX_VG_PAINT_HANDLE paint_)
     if (!p->s.ns) return 0;
     pgx_v_total(p->m, m);
     return pgx_v_draw(&p->s, p->box, m, paint_, pgx_v.rule);
+}
+
+uint32_t pgx_vg_draw_path_perspective(PGX_VG_PATH_HANDLE path, PGX_VG_PAINT_HANDLE paint)
+{
+    pgx_v.perspective = true;
+    const uint32_t error = pgx_vg_draw_path(path, paint);
+    pgx_v.perspective = false;
+
+    return error;
 }
 
 uint32_t pgx_vg_draw_line(float x1, float y1, float x2, float y2, pgx_matrix3x3_t m, PGX_VG_PAINT_HANDLE q)
