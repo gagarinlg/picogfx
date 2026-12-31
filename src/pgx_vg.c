@@ -1561,10 +1561,19 @@ static bool visible(const float *box, const float *m, float grow)
     if (g.box[0] >= g.box[2] || g.box[1] >= g.box[3]) { pgx_v_error(PGX_VG_ERR_DRAW_OUT_OF_BOUNDS); return false; }
     if (w != pgx_i.clip[2] || h != pgx_i.clip[3]) { pgx_i_clip(g.clip[0], g.clip[1], w, h); g.lost |= PGX_LOST_CLIP; }
     g.inside = r[0] >= (float)g.box[0] && r[1] >= (float)g.box[1] && r[2] <= (float)g.box[2] && r[3] <= (float)g.box[3];
-    g.cut = r[0] < -GUARD || r[1] < -GUARD || r[2] > GUARD || r[3] > GUARD;
+    /* The limits of the original library, unless the target is too large for them */
+    const bool same = g.box[2] < 1526 && g.box[3] < 1526;
+    const float least = same ? -506.5f : -GUARD, most = same ? 1530.5f : GUARD;
+    if (pgx_i_dev.vg) g.cut = r[0] < least || r[1] < least || r[2] > most || r[3] > most;
+    else g.cut = r[0] < -GUARD || r[1] < -GUARD || r[2] > GUARD || r[3] > GUARD;
     g.near = g.inside || (!g.cut && (r[2] - r[0]) * (r[3] - r[1]) < 2.0f * (float)(g.box[2] - g.box[0]) * (float)(g.box[3] - g.box[1]) + 1000);
     if (g.cut) g.turned = false;
-    if (g.cut || !g.inside) for (int i = 0; i < 4; i++) g.guard[i] = (float)g.box[i] + (i < 2 ? -4.0f : 4.0f);
+    if (g.cut || !g.inside) {
+        for (int i = 0; i < 4; i++) {
+            if (g.cut && same) g.guard[i] = i < 2 ? least : most;
+            else g.guard[i] = (float)g.box[i] + (i < 2 ? -4.0f : 4.0f);
+        }
+    }
     pgx_v_aim(box, m);
     g.aa = pgx_v.quality & PGX_VG_QUALITY_NON_AA ? 0 : PGX_AA_ALL;
     int f = pgx_v.quality & 3;
