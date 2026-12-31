@@ -72,12 +72,18 @@ float pgx_v_scale(const float *m) { return pgx_i_sqrt(fabsf(m[0] * m[4] - m[1] *
 
 /* Is a line thin, that is, not wider than a pixel? The original library asks for the larger of both scales, and it lowers the alpha
    only if they are the same. Without vector unit the width before the matrix must not be more than 1 either. */
-bool pgx_v_thin(const float *m, float width, float *alpha)
+static bool thin_line_width(const float *m, float width, float *alpha)
 {
     const float x = pgx_i_sqrt(m[0] * m[0] + m[1] * m[1]), y = pgx_i_sqrt(m[3] * m[3] + m[4] * m[4]), scale = pgx_i_maxf(x, y);
     *alpha = fabsf(x - y) <= 1e-5f * scale ? scale * width : 1;
 
-    return scale * width <= 1 && (pgx_i_dev.vg || width <= 1);
+    return scale * width <= 1;
+}
+
+/* Paths wider than one pixel before the matrix are never thin without vector unit, outlines of shapes are. */
+bool pgx_v_thin(const float *m, float width, float *alpha)
+{
+    return thin_line_width(m, width, alpha) && (pgx_i_dev.vg || width <= 1);
 }
 
 typedef struct { float x, y; } point;
@@ -115,17 +121,23 @@ static PGX_RARE void arc(const sink *k, const pgx_v_shape *s, point p, const flo
     if (sweep && da < 0) da += 6.2831853f;
     if (!sweep && da > 0) da -= 6.2831853f;
     float mx = 0.5f * (p.x + e.x), my = 0.5f * (p.y + e.y);
-    int n = pgx_i_max(1, pgx_i_ceil(fabsf(da) / 1.58f));
-    float st = da / (float)n, t = 4.0f / 3.0f * tanf(st / 4);
+    const float turn = da < 0 ? -0.5f * PGX_PI : 0.5f * PGX_PI;
     float c0 = pgx_i_cos_r(a0), s0 = pgx_i_sin_r(a0);
-    for (int i = 1; i <= n; i++) {
-        float a = a0 + st * (float)i, c1 = pgx_i_cos_r(a), s1 = pgx_i_sin_r(a);
+
+    /* quarters from the start and the rest, like the original library */
+    for (float rest = da; rest != 0;) {
+        const bool last = fabsf(rest) <= fabsf(turn) * 1.00001f;
+        const float step = last ? rest : turn, t = 4.0f / 3.0f * tanf(step / 4);
+        rest = last ? 0 : rest - turn;
+        a0 += step;
+        const float c1 = pgx_i_cos_r(a0), s1 = pgx_i_sin_r(a0);
         const float u[6] = { cx + c0 - t * s0, cy + s0 + t * c0, cx + c1 + t * s1, cy + s1 - t * c1, cx + c1, cy + s1 };
         point q[3];
-        for (int j = 0; j < 3; j++) q[j] = OUT(mx + co * rx * u[2 * j] - si * ry * u[2 * j + 1], my + si * rx * u[2 * j] + co * ry * u[2 * j + 1]);
-        if (i == n) q[2] = OUT(e.x, e.y);
+        for (int i = 0; i < 3; i++) q[i] = OUT(mx + co * rx * u[2 * i] - si * ry * u[2 * i + 1], my + si * rx * u[2 * i] + co * ry * u[2 * i + 1]);
+        if (last) q[2] = OUT(e.x, e.y);
         k->cubic(q[0], q[1], q[2]);
-        c0 = c1; s0 = s1;
+        c0 = c1;
+        s0 = s1;
     }
 #undef OUT
 }
@@ -1804,6 +1816,8 @@ static bool joint(const segment_t *a, const segment_t *b, bool right, point *p)
     return right ? crossing(ar, al, br, bl, p) : crossing(al, ar, bl, br, p);
 }
 
+PGX_INLINE point in_target(point p) { return pen.placed ? p : moved(p); }
+
 /* A circle around the point where two lines meet. Without the vector unit it is calculated from the corners in the target. */
 static void round_join(const segment_t *a, const segment_t *b)
 {
@@ -1817,8 +1831,8 @@ static void round_join(const segment_t *a, const segment_t *b)
         return;
     }
 
-    const point l = moved(left_of(b->a, b->n)), r = moved(right_of(b->a, b->n));
-    if (!crossing(moved(left_of(a->b, a->n)), moved(right_of(a->b, a->n)), l, r, &p)) return;
+    const point l = in_target(left_of(b->a, b->n)), r = in_target(right_of(b->a, b->n));
+    if (!crossing(in_target(left_of(a->b, a->n)), in_target(right_of(a->b, a->n)), l, r, &p)) return;
 
     pgx_i_disc(p.x, p.y, 0.5f * near_length(l.x - r.x, l.y - r.y), false);
 }
@@ -1879,8 +1893,8 @@ static void round_cap(point l, point r, bool forward)
 {
     const float co = 0.980785191f, si = forward ? 0.195117891f : -0.195117891f;
     if (!g.quick) {
-        l = moved(l);
-        r = moved(r);
+        l = in_target(l);
+        r = in_target(r);
     }
 
     const point c = { (l.x + r.x) * 0.5f, (l.y + r.y) * 0.5f };
@@ -2729,7 +2743,7 @@ static bool strokes_directly(const float *m, const pgx_v_paint *q, const float *
 {
     if (pgx_v.exact_thin || !paints_directly(m, q, box)) return false;
 
-    *thin = pgx_v_thin(m, pgx_v.width, alpha);
+    *thin = thin_line_width(m, pgx_v.width, alpha);
     if (!*thin) *alpha = 1;
 
     const bool clear = q->type == PGX_VG_PAINT_COLOR && q->color >> 24 != 255;
@@ -2909,25 +2923,16 @@ static uint32_t ring(float cx, float cy, float r, float a0, float a1, const pgx_
         shape.width = width;
         shape.cap0 = (uint8_t)cap0;
         shape.cap1 = (uint8_t)cap1;
-        if (!pgx_v_thin(t, width, &alpha) || q->type != PGX_VG_PAINT_COLOR) alpha = 1;
+        if (!pgx_v_thin(t, width, &alpha) || q->type != PGX_VG_PAINT_COLOR || pgx_v.rule != PGX_VG_STROKE) alpha = 1;    /* like there */
         return draw_shape(box, t, width + 1, q, alpha);
     }
 
     if (!(a1 > a0)) return 0;
+    r = pgx_i_maxf(r, 0.5f * width);                            /* the inner side does not pass the centre */
 
-    /* arcs of 90 degrees and the rest */
-    static const uint8_t seg[7] = { PGX_VG_PRIM_MOVE, PGX_VG_PRIM_SCWARC, PGX_VG_PRIM_SCWARC, PGX_VG_PRIM_SCWARC, PGX_VG_PRIM_SCWARC, PGX_VG_PRIM_SCWARC };
-    float d[2 + 5 * 5] = { cx + r * pgx_cos(a0), cy + r * pgx_sin(a0) };
-    size_t n = 0;
-    for (float a = a0; n < 5 && a1 - a > 1e-3f; n++) {
-        a = pgx_i_minf(a + 90, a1);
-        float *w = d + 2 + 5 * n;
-        w[0] = w[1] = r;
-        w[2] = 0;
-        w[3] = cx + r * pgx_cos(a);
-        w[4] = cy + r * pgx_sin(a);
-    }
-    const pgx_v_shape s = { seg, n + 1, d, 2 + 5 * n, 1, 1, 0, 0 };
+    const uint8_t seg[2] = { PGX_VG_PRIM_MOVE, span > 180 ? PGX_VG_PRIM_LCWARC : PGX_VG_PRIM_SCWARC };
+    const float d[7] = { cx + r * pgx_cos(a0), cy + r * pgx_sin(a0), r, r, 0, cx + r * pgx_cos(a1), cy + r * pgx_sin(a1) };
+    const pgx_v_shape s = { seg, 2, d, 7, 1, 1, 0, 0 };
 
     const uint8_t old0 = pgx_v.cap0, old1 = pgx_v.cap1;
     const size_t dashes = pgx_v.dashes;
