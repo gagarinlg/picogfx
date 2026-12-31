@@ -412,18 +412,18 @@ static void slices(corner_t centre, const corner_t *d, int n, uint32_t sides)
 
 /* Filled circle in horizontal strips. At the top and at the bottom, where the strips would be less than half a pixel high, one triangle takes
    the rest. */
-static void disc(float x, float y, float r, bool smooth)
+static void disc(float x, float y, float r, bool smooth, bool fine)
 {
     if (!(fabsf(r) > 0)) return;
 
-    const int q = steps(r);
+    const int q = fine ? 8 : steps(r);
     const step_t step = step_of(q);
     float dx[24], dy[24];
     int last = 0;
     dx[0] = r; dy[0] = 0;
     while (last + 1 < q) {
         const float a = dx[last], b = dy[last], c = a * step.c - b * step.s, d = b * step.c + a * step.s;
-        if (!(d - b >= 0.5f)) break;
+        if (!fine && !(d - b >= 0.5f)) break;
         last++;
         dx[last] = c; dy[last] = d;
     }
@@ -441,17 +441,19 @@ static void disc(float x, float y, float r, bool smooth)
     triangle(top, tip);
 }
 
+void pgx_i_disc(float x, float y, float r, bool fine) { disc(x, y, r, true, fine); }
+
 void pgx_raster_circle(float x, float y, float r)
 {
     const bool composed = pgx_i_compose(x - r, y - r);
-    disc(x, y, r, 0);
+    disc(x, y, r, false, false);
     pgx_i_composed(composed);
 }
 
 void pgx_raster_circle_aa(float x, float y, float r)
 {
     const bool composed = pgx_i_compose(x - r, y - r);
-    disc(x, y, r, 1);
+    disc(x, y, r, true, false);
     pgx_i_composed(composed);
 }
 
@@ -593,7 +595,7 @@ static void ring(float x, float y, float r, float w, bool smooth)
     const float half = 0.5f * pgx_i_maxf(w, 1);
     r = pgx_i_maxf(r, 1);
     const bool composed = pgx_i_compose(x - r - half, y - r - half);
-    if (r - half <= 0.5f) disc(x, y, r + half, smooth);
+    if (r - half <= 0.5f) disc(x, y, r + half, smooth, false);
     else {
         /* an eighth is calculated, the others are its mirror images */
         const int q = steps(r);

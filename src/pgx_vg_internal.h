@@ -90,6 +90,7 @@ uint32_t pgx_v_draw(const pgx_v_shape *s, const float *box, const float *m, cons
 bool     pgx_v_bounds(const pgx_v_shape *s, float box[4]);      /* false = faulty data */
 void     pgx_v_mul(const float *a, const float *b, float *r);   /* r = a * b; r may be one of them */
 void     pgx_v_total(const float *m, float *r);                 /* global matrix * m; m = 0: identity */
+bool     pgx_v_thin(const float *m, float width, float *alpha);
 float    pgx_v_scale(const float *m);                           /* how much m enlarges, in the mean */
 float    pgx_v_stroke_grow(float width);                        /* how far a stroke reaches beyond the path */
 void     pgx_v_paint_init(pgx_v_paint *q);

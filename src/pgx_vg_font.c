@@ -187,9 +187,9 @@ static void draw_line(const line *l, const char *s, float x, float y, float spac
         run(l->end, &at, y, space, x + limit, m, box, gap + 2 * grow, 0);
         if (box[0] > box[2]) break;
 
-        if (!pgx_v_begin(box, m, grow, q, PGX_VG_FILL_NON_ZERO)) continue;
+        if (!pgx_v_begin(box, m, grow, q, width > 0 ? PGX_VG_STROKE : PGX_VG_FILL_NON_ZERO)) continue;
         run(at.s, &from, y, space, x + limit, m, 0, 0, width);
-        pgx_v_end(PGX_VG_FILL_NON_ZERO, q, m, alpha);
+        pgx_v_end(width > 0 ? PGX_VG_STROKE : PGX_VG_FILL_NON_ZERO, q, m, alpha);
         any = true;
     }
     if (any && !(old & PGX_VG_ERR_DRAW_OUT_OF_BOUNDS)) pgx_v.error &= ~(uint32_t)PGX_VG_ERR_DRAW_OUT_OF_BOUNDS;      /* only a part of the line */

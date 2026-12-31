@@ -244,6 +244,8 @@ PGX_INLINE uint32_t *pgx_i_rect_words(uint32_t *p, int x0, int y0, int x1, int y
 void pgx_i_copy(void *to, const void *from, size_t bytes);
 void pgx_i_clear(void *to, size_t bytes);
 
+void pgx_i_disc(float x, float y, float r, bool fine);         /* smooth circle; fine: with small steps even if it is small */
+
 /* a matrix; d and s may be the same */
 PGX_INLINE void pgx_i_copy9(float *d, const float *s)
 {
