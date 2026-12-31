@@ -30,7 +30,7 @@ void pgx_blit_subrect_fit(int dst_x, int dst_y, int dst_w, int dst_h, int src_x,
 {
     if (dst_w <= 0 || dst_h <= 0) return;
     float a = (float)src_w / (float)dst_w, e = (float)src_h / (float)dst_h;
-    affine(a, 0, (float)src_x - a * (float)dst_x, 0, e, (float)src_y - e * (float)dst_y);
+    pgx_i_scaling(a, (float)src_x - a * (float)dst_x, e, (float)src_y - e * (float)dst_y);
     pgx_raster_rect(dst_x, dst_y, dst_w, dst_h);
 }
 void pgx_blit_rect_fit(int x, int y, int w, int h) { pgx_blit_subrect_fit(x, y, w, h, 0, 0, source()->w, source()->h); }

@@ -200,6 +200,7 @@ static PGX_THREAD_LOCAL struct {
     int      box[4];            /* pixels to be painted */
     int      clip[4];           /* the user's clip rectangle inside target and stencil */
     bool     inside;            /* the whole shape is visible */
+    bool     near;              /* not much of it is hidden, and nothing has to be cut: pieces need not be tested one by one */
     bool     cut;               /* coordinates have to be cut at guard */
     float    guard[4];
     float    m[9];              /* of the shape being added */
@@ -789,6 +790,7 @@ static bool paint_program(const painting *q, uint8_t rule, int how)
     } else put(&p, how == 2 ? LO_IDLE : LO_NOT_EMPTY(K), HI(q->scale ? C_MAD : 0, T, K, 1, ZERO, 0, A_MUL, 0, T, K, 0));
 done:
     if (p.n > pgx_i_dev.words) return false;
+    if (how == 1 && p.n == 2) pgx_i_busy(p.w, p.n);
     run_program(&p, code, 0);
     pgx_i_set(PGX_REG_ROP, q->lerp ? 1u : q->rop);
     return true;
@@ -904,13 +906,13 @@ static void convert(uint8_t rule, const pgx_img_obj_t *mask)
         run_program(&p, mask ? CODE_PRELOAD(1, 0, 0) : 0, 0);
     } else {
         if (g.inverting || (rule == PGX_VG_FILL_NON_ZERO && coverages())) {
-            if (mask) put(&p, LO_READ_R(1, 1, 3), 0);
             if (!g.inverting) {
                 bind_coverages();
                 put(&p, LO_READ_R(2, 0, 2), 0);
-                put(&p, LO_IDLE, HI(C_B, 0, 2, 1, 0, 0, 0, 0, 0, 0, 0));              /* r0 = coverage */
             }
-            put(&p, LO_IDLE, mask ? HI(C_MAD, 0, 3, 1, ZERO, 0, 0, 0, 0, 0, 0) : HI_R0);
+            const uint32_t coverage = HI(C_B, 0, 2, 1, 0, 0, 0, 0, 0, 0, 0);          /* r0 = alpha of the table */
+            if (mask) put(&p, LO_READ_R(1, 1, 3), g.inverting ? 0 : coverage);
+            put(&p, LO_IDLE, mask ? HI(C_MAD, 0, 3, 1, ZERO, 0, 0, 0, 0, 0, 0) : g.inverting ? HI_R0 : coverage);
             run_program(&p, CODE_PRELOAD(3, 1, 0), 0);
         } else {
             coverage_words(&p, rule, mask != 0, false, false);
@@ -971,6 +973,7 @@ static bool visible(const float *box, const float *m, float grow)
     if (w != pgx_i.clip[2] || h != pgx_i.clip[3]) { pgx_i_clip(g.clip[0], g.clip[1], w, h); g.lost |= PGX_LOST_CLIP; }
     g.inside = bb[0] >= (float)g.box[0] && bb[1] >= (float)g.box[1] && bb[2] <= (float)g.box[2] && bb[3] <= (float)g.box[3];
     g.cut = bb[0] < -GUARD || bb[1] < -GUARD || bb[2] > GUARD || bb[3] > GUARD;
+    g.near = g.inside || (!g.cut && (bb[2] - bb[0]) * (bb[3] - bb[1]) < 2.0f * (float)(g.box[2] - g.box[0]) * (float)(g.box[3] - g.box[1]) + 1000);
     if (g.cut) g.turned = false;
     if (g.cut || !g.inside) for (int i = 0; i < 4; i++) g.guard[i] = (float)g.box[i] + (i < 2 ? -4.0f : 4.0f);
     /* The centre of the fan must not lie on an edge, whose smoothing would be lost; hence the odd fractions. */
@@ -1124,7 +1127,18 @@ void pgx_v_end(uint8_t rule, const pgx_v_paint *q, const float *m, float alpha)
     if (paint(q, m, alpha, &p)) {
         constants(p.color);
         if (!p.texel) pgx_i_set(PGX_REG_DRAW_COLOR, p.fill);
-        if (how == 2 && !p.lookup && coverages()) { how = 3; bind_coverages(); }
+        if (how == 2 && coverages()) {
+            if (!p.lookup) {
+                bind_coverages();
+                how = 3;
+            } else if (rule == PGX_VG_FILL_NON_ZERO) {          /* the paint needs texture 2 itself; two short programs are faster than one that calculates */
+                convert(rule, 0);
+                bind_stencil(PGX_A8);
+                paint(q, m, alpha, &p);
+                constants(p.color);
+                how = 1;
+            }
+        }
         if (!paint_program(&p, rule, how)) {                    /* too long: in two passes */
             convert(rule, 0);
             bind_stencil(PGX_A8);
@@ -1166,7 +1180,7 @@ static void piece(const point *v, int n, uint32_t inner)
 enum { SEEN, FAR, HIDDEN };
 static int where(const float *q, int n)
 {
-    if (g.inside) return SEEN;
+    if (g.near) return SEEN;
     float x0 = q[0], y0 = q[1], x1 = q[0], y1 = q[1];
     for (int i = 1; i < n; i++) {
         const float x = q[2 * i], y = q[2 * i + 1];
@@ -1304,13 +1318,13 @@ static void pen_line(point q, bool smooth)                     /* smooth: the st
         if (smooth && co > 1.9f && pen.h * fabsf(cr) < co * 0.4f * pgx_i_minf(l, pen.l)) {
             const float k = 1 / co;
             na = pen.nb = (point){ (pen.nb.x + n.x) * k, (pen.nb.y + n.y) * k };         /* both chords end at the same slanted edge */
-            if (pen.linked && pen.begin == SHARED && g.inside && g.flat) {
+            if (pen.linked && pen.begin == SHARED && g.near && g.flat) {
                 /* the inner part of a curve, for which chord() has nothing to decide */
                 const float *m = g.m, x = m[0] * pen.b.x + m[1] * pen.b.y + m[2], y = m[3] * pen.b.x + m[4] * pen.b.y + m[5], ex = m[0] * na.x + m[1] * na.y, ey = m[3] * na.x + m[4] * na.y;
-                const float v[4] = { x + ex, y + ey, x - ex, y - ey };
-                pen.er = (point){ v[0], v[1] }; pen.el = (point){ v[2], v[3] };
+                pen.er = (point){ x + ex, y + ey }; pen.el = (point){ x - ex, y - ey };
                 pen.odd = !pen.odd;
-                pgx_i_strip(v, pen.odd, PGX_DRAW_QUAD | (g.aa & (PGX_AA_E0 | PGX_AA_E2)));
+                uint32_t *p = pgx_i_room(10);
+                if (p) pgx_i_end(pgx_i_strip_words(p, pen.odd, x + ex, y + ey, x - ex, y - ey, PGX_DRAW_QUAD | (g.aa & (PGX_AA_E0 | PGX_AA_E2))));
             } else pen_flush(SHARED);
             begin = SHARED;
         } else {
@@ -1643,7 +1657,7 @@ static void rounded_piece(rounded *r, bool last)
         pgx_i_copy(v, r->q, sizeof r->q);
         place(v, 4, (r->cmd & PGX_AA_ALL) | r->first | (last ? g.aa & PGX_AA_E1 : 0));
         r->first = 0;
-        r->linked = g.inside;
+        r->linked = g.near;
         r->odd = false;
     }
     r->begun = true;

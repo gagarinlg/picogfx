@@ -301,6 +301,7 @@ static void general_blend(uint32_t mode, pgx_tex_t dst_tex, pgx_tex_t fg, pgx_te
         for (int i = 1; i < b.n; i++) b.w[i - 1] = b.w[i];
         b.n--;
     }
+    if (spare == 0 && !(mode & (PGX_BLOP_STENCIL_XY | PGX_BLOP_STENCIL_TXTY))) pgx_i_busy(b.w, b.n);
     b.w[b.n - 1].hi |= HI_END;
     rop |= mode & (PGX_BLOP_DST_CKEY | PGX_BLOP_DST_CKEY_NEG);
 done:
@@ -489,6 +490,30 @@ void pgx_i_matrix(const float m[9])
     pgx_i.known[PGX_REG_MATRIX(0) / 128] |= 0xff000000u;
     pgx_i.known[PGX_REG_MATRIX(8) / 128] |= 1u;
     pgx_i_keep(&p, PGX_REG_MATMULT, 0);                         /* last, since writing MM00 changes it */
+    pgx_i_end(p);
+}
+
+/* the same for a scaling without rotation, which is frequent: u = a x + c, v = e y + f */
+void pgx_i_scaling(float a, float c, float e, float f)
+{
+    enum { STAYS = 0xca };                                      /* MM01, MM10, MM20, MM21 */
+    const uint32_t known = pgx_i.known[PGX_REG_MATRIX(0) / 128] >> 24, A = pgx_i_bits(a), C = pgx_i_bits(c), E = pgx_i_bits(e), F = pgx_i_bits(f);
+    uint32_t *p = pgx_i_room(12), *s = &pgx_i.shadow[PGX_REG_MATRIX(0) / 4];
+    if (!p) return;
+
+    if ((known & STAYS) != STAYS || !(pgx_i.known[PGX_REG_MATRIX(8) / 128] & 1u) || s[1] | s[3] || pgx_i.bent || (a == 1 && e == 1)) {
+        const float m[9] = { a, 0, c, 0, e, f, 0, 0, 1 };
+        pgx_i_matrix(m);
+        return;
+    }
+
+    if (pgx_i_after_mm12(p)) { pgx_i_drop(PGX_REG_MATMULT); pgx_i_keep(&p, PGX_REG_MATMULT, 0); }
+    if (!(known & 1u) || s[0] != A)       { s[0] = A; pgx_i_put(&p, PGX_REG_MATRIX(0), A); }
+    if (!(known >> 2 & 1u) || s[2] != C)  { s[2] = C; pgx_i_put(&p, PGX_REG_MATRIX(2), C); }
+    if (!(known >> 4 & 1u) || s[4] != E)  { s[4] = E; pgx_i_put(&p, PGX_REG_MATRIX(4), E); }
+    if (!(known >> 5 & 1u) || s[5] != F)  { s[5] = F; pgx_i_put(&p, PGX_REG_MATRIX(5), F); }
+    pgx_i.known[PGX_REG_MATRIX(0) / 128] |= 0x35000000u;
+    pgx_i_keep(&p, PGX_REG_MATMULT, 0);
     pgx_i_end(p);
 }
 

@@ -100,6 +100,7 @@ void      pgx_i_restore(uint32_t what);                         /* give back sta
 void      pgx_i_tex_regs(int unit, const pgx_i_tex *t);
 void      pgx_i_draw(uint32_t cmd);                             /* restore, gradient, DRAW_CMD */
 void      pgx_i_matrix(const float m[9]);
+void      pgx_i_scaling(float a, float c, float e, float f);
 void      pgx_i_translate(float x, float y);
 void      pgx_i_gradient(int x, int y);                         /* x, y: first pixel of what comes next */
 bool      pgx_i_compose(float x, float y);                      /* a shape of several parts begins, x, y: its upper left corner */
@@ -275,6 +276,13 @@ PGX_INLINE uint32_t *pgx_i_strip_words(uint32_t *p, bool odd, float ax, float ay
     p[9] = cmd;
 
     return p + 10;
+}
+/* Measured: a program of three words is faster if its first word, which only reads, also calculates something; one of two words only with
+   the vector unit. The result goes to r3, which must be free. */
+#define PGX_I_BUSY 0x0f000001u          /* r3.a = r0.a */
+PGX_INLINE void pgx_i_busy(pgx_word *w, int n)
+{
+    if (w->hi == 0 && (n == 3 || (n == 2 && pgx_i_dev.vg))) w->hi = PGX_I_BUSY;
 }
 static inline int pgx_i_min(int a, int b) { return a < b ? a : b; }
 static inline int pgx_i_max(int a, int b) { return a > b ? a : b; }
