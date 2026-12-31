@@ -63,9 +63,12 @@ uint32_t pgx_premultiply_rgba(uint32_t c)
 /* ------------------------------------------------------------------ textures */
 void pgx_i_tex_regs(int unit, const pgx_i_tex *t)
 {
-    pgx_i_set(PGX_REG_TEX_BASE(unit), t->base);
-    pgx_i_set(PGX_REG_TEX_FSTRIDE(unit), t->format << 24 | (t->mode & 0xffu) << 16 | ((uint32_t)t->stride & 0xffffu));
-    pgx_i_set(PGX_REG_TEX_RESXY(unit), pgx_i_yx(t->w, t->h));
+    const uint32_t v[3] = { t->base, t->format << 24 | (t->mode & 0xffu) << 16 | ((uint32_t)t->stride & 0xffffu), pgx_i_yx(t->w, t->h) };
+    uint32_t *p = pgx_i_room(6), *s = &pgx_i.shadow[4 * unit], reg = PGX_REG_TEX_BASE(unit), known = pgx_i.known[0] >> 4 * unit;
+    if (!p) return;
+    for (int i = 0; i < 3; i++) if (!(known >> i & 1u) || s[i] != v[i]) { s[i] = v[i]; pgx_i_put(&p, reg + 4u * (uint32_t)i, v[i]); }
+    pgx_i.known[0] |= 7u << 4 * unit;
+    pgx_i_end(p);
 }
 
 void pgx_bind_tex(pgx_tex_t texid, uintptr_t addr_gpu, uint32_t width, uint32_t height, pgx_tex_format_t format, int32_t stride, pgx_tex_mode_t wrap_mode)
@@ -241,6 +244,15 @@ done:
 
 void pgx_debug_overdraws(uint32_t enable) { pgx_i.overdraw = enable != 0; }
 
+void pgx_i_clip(int x0, int y0, int x1, int y1)
+{
+    uint32_t *p = pgx_i_room(4);
+    if (!p) return;
+    pgx_i_keep(&p, PGX_REG_CLIPMIN, pgx_i_yx(x0, y0));
+    pgx_i_keep(&p, PGX_REG_CLIPMAX, pgx_i_yx(x1, y1));
+    pgx_i_end(p);
+}
+
 /* The library's own drawing (vector graphics, filters, transitions) changes state that belongs to the user. It marks what it
    changed in "lost", and the next drawing function writes it again. */
 void pgx_i_restore(uint32_t what)
@@ -255,12 +267,14 @@ void pgx_i_restore(uint32_t what)
         pgx_i_set(PGX_REG_ROP_COLOR, pgx_i.rop_color);
     }
     if (what & PGX_LOST_CLIP) {
-        pgx_i_set(PGX_REG_CLIPMIN, pgx_i_yx(pgx_i.clip[0], pgx_i.clip[1]));
-        pgx_i_set(PGX_REG_CLIPMAX, pgx_i_yx(pgx_i.clip[2], pgx_i.clip[3]));
+        pgx_i_clip(pgx_i.clip[0], pgx_i.clip[1], pgx_i.clip[2], pgx_i.clip[3]);
     }
     if (what & PGX_LOST_BLEND) {
-        pgx_i_set(PGX_REG_ROP, pgx_i.rop);
-        if (pgx_i.prog_const0) pgx_i_set(PGX_REG_CONST(0), pgx_i.prog_const0 == 2 ? pgx_i.constant[0] : 0);
+        uint32_t *p = pgx_i_room(4);
+        if (!p) return;
+        pgx_i_keep(&p, PGX_REG_ROP, pgx_i.rop);
+        if (pgx_i.prog_const0) pgx_i_keep(&p, PGX_REG_CONST(0), pgx_i.prog_const0 == 2 ? pgx_i.constant[0] : 0);
+        pgx_i_end(p);
         pgx_i_code(pgx_i.prog_ptr | (uint32_t)pgx_i_program(pgx_i.prog, pgx_i.prog_n));
     }
 }
@@ -272,10 +286,9 @@ void pgx_set_clip(int32_t x, int32_t y, uint32_t w, uint32_t h)
     int c[4] = { pgx_i_max(x, 0), pgx_i_max(y, 0), x1 > 0x7fff ? 0x7fff : x1 < 0 ? 0 : (int)x1, y1 > 0x7fff ? 0x7fff : y1 < 0 ? 0 : (int)y1 };
     if (c[0] > c[2]) c[0] = c[2];
     if (c[1] > c[3]) c[1] = c[3];
-    memcpy(pgx_i.clip, c, sizeof c);
+    for (int i = 0; i < 4; i++) pgx_i.clip[i] = c[i];
     pgx_i.lost &= ~PGX_LOST_CLIP;
-    pgx_i_set(PGX_REG_CLIPMIN, pgx_i_yx(c[0], c[1]));
-    pgx_i_set(PGX_REG_CLIPMAX, pgx_i_yx(c[2], c[3]));
+    pgx_i_clip(c[0], c[1], c[2], c[3]);
 }
 
 uint32_t pgx_enable_aa_flags(uint32_t aa) { uint32_t old = pgx_i.aa; pgx_i.aa = aa & PGX_AA_ALL; return old; }
@@ -293,13 +306,16 @@ static void gradient_start(const float *start) { for (int c = 0; c < 4; c++) pgx
 void pgx_set_gradient(float r_init, float g_init, float b_init, float a_init, float r_dx, float r_dy, float g_dx, float g_dy, float b_dx, float b_dy, float a_dx, float a_dy)
 {
     const float g[3][4] = { { r_init, g_init, b_init, a_init }, { r_dx, g_dx, b_dx, a_dx }, { r_dy, g_dy, b_dy, a_dy } };
-    memcpy(pgx_i.grad, g, sizeof g);
+    uint32_t *p = pgx_i_room(24);
+    for (int i = 0; i < 12; i++) pgx_i.grad[i / 4][i % 4] = g[i / 4][i % 4];
     pgx_i.lost &= ~PGX_LOST_GRAD;
-    gradient_start(g[0]);
-    for (int c = 0; c < 4; c++) {
-        pgx_i_cmd(PGX_REG_GRAD_DX(c), (uint32_t)pgx_f2fx(g[1][c]));
-        pgx_i_cmd(PGX_REG_GRAD_DY(c), (uint32_t)pgx_f2fx(g[2][c]));
+    if (!p) return;
+    for (uint32_t c = 0; c < 4; c++) {
+        pgx_i_put(&p, PGX_REG_GRAD_START(c), pgx_i_fx(g[0][c]));
+        pgx_i_put(&p, PGX_REG_GRAD_DX(c), pgx_i_fx(g[1][c]));
+        pgx_i_put(&p, PGX_REG_GRAD_DY(c), pgx_i_fx(g[2][c]));
     }
+    pgx_i_end(p);
 }
 
 /* The core counts from the first corner that is left after clipping (7.4). x, y: first pixel of the whole shape. */
@@ -343,11 +359,25 @@ void pgx_i_draw(uint32_t cmd) { pgx_i_cmd(PGX_CMD_HOLD | PGX_REG_DRAW_CMD, cmd |
 
 void pgx_i_matrix(const float m[9])
 {
-    pgx_i_set(PGX_REG_MATRIX(2), pgx_i_bits(m[2]));             /* first, since it may change the others */
-    pgx_i_set(PGX_REG_MATRIX(5), pgx_i_bits(m[5]));
-    if (m[0] == 1 && m[1] == 0 && m[3] == 0 && m[4] == 1 && m[6] == 0 && m[7] == 0 && m[8] == 1) { pgx_i_set(PGX_REG_MATMULT, PGX_MATMULT_TRANSLATE); return; }
-    for (int i = 0; i < 9; i++) if (i != 2 && i != 5) pgx_i_set(PGX_REG_MATRIX(i), pgx_i_bits(m[i]));
-    pgx_i_set(PGX_REG_MATMULT, 0);
+    uint32_t *p = pgx_i_room(20), b[9];
+    if (!p) return;
+    for (int i = 0; i < 9; i++) b[i] = pgx_i_bits(m[i] + 0.0f);         /* + 0: no negative zero */
+    pgx_i_keep(&p, PGX_REG_MATRIX(2), b[2]);                    /* first, since it may change the others */
+    pgx_i_keep(&p, PGX_REG_MATRIX(5), b[5]);
+    if (!((b[0] ^ 0x3f800000u) | (b[4] ^ 0x3f800000u) | (b[8] ^ 0x3f800000u) | b[1] | b[3] | b[6] | b[7])) pgx_i_keep(&p, PGX_REG_MATMULT, PGX_MATMULT_TRANSLATE);
+    else {
+        /* MM00 is noted first, as it may change MATMULT; the others have no side effects */
+        pgx_i_keep(&p, PGX_REG_MATRIX(0), b[0]);
+        for (int i = 1; i < 9; i++) if (i != 2 && i != 5) {
+            uint32_t reg = PGX_REG_MATRIX(i), bit = 1u << (reg / 4 & 31), *known = &pgx_i.known[reg / 128];
+            if (*known & bit && pgx_i.shadow[reg / 4] == b[i]) continue;
+            *known |= bit;
+            pgx_i.shadow[reg / 4] = b[i];
+            pgx_i_put(&p, reg, b[i]);
+        }
+        pgx_i_keep(&p, PGX_REG_MATMULT, 0);
+    }
+    pgx_i_end(p);
 }
 
 void pgx_i_rect(int x0, int y0, int x1, int y1)
@@ -368,14 +398,25 @@ void pgx_i_rect(int x0, int y0, int x1, int y1)
 
 PGX_FAST void pgx_i_poly(const float *v, int n, uint32_t cmd)
 {
-    uint32_t *p = pgx_i_room(4 * n + 2);
+    uint32_t *p = pgx_i_room(18);
     if (!p) return;
-    pgx_i.cl->offset += 4 * n + 2;
-    for (int i = 0; i < n; i++, p += 4, v += 2) {
-        p[0] = PGX_REG_VERTEX_X(i); p[1] = pgx_i_fx(v[0]);
-        p[2] = PGX_REG_VERTEX_Y(i); p[3] = pgx_i_fx(v[1]);
-    }
+    p = pgx_i_vertex(pgx_i_vertex(p, 0, v), 1, v + 2);
+    if (n > 2) p = pgx_i_vertex(p, 2, v + 4);
+    if (n > 3) p = pgx_i_vertex(p, 3, v + 6);
     p[0] = PGX_CMD_HOLD | PGX_REG_DRAW_CMD; p[1] = cmd;
+    pgx_i_end(p + 2);
+}
+
+/* The next quad of a strip that began with pgx_i_poly(): two new corners, the other two stay in the registers. The first quad
+   ends at corners 1 and 2; these are replaced after 0 and 3, and so on in turn. v: the new end, on the side of corners 0 and 1 first. */
+PGX_FAST void pgx_i_strip(const float *v, int odd, uint32_t cmd)
+{
+    uint32_t *p = pgx_i_room(10);
+    if (!p) return;
+    if (odd) p = pgx_i_vertex(pgx_i_vertex(p, 0, v), 3, v + 2);
+    else p = pgx_i_vertex(pgx_i_vertex(p, 1, v), 2, v + 2);
+    p[0] = PGX_CMD_HOLD | PGX_REG_DRAW_CMD; p[1] = cmd;
+    pgx_i_end(p + 2);
 }
 
 static void polygon(const float *v, int n, uint32_t cmd)

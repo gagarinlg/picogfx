@@ -98,6 +98,9 @@ void     pgx_vg_stroke_set_width(float width);          /* below one pixel: one 
 void     pgx_vg_stroke_set_cap_style(uint8_t start_cap_style, uint8_t end_cap_style);
 void     pgx_vg_stroke_set_join_style(uint8_t join_style);
 void     pgx_vg_stroke_set_miter_limit(float miter_limit);
+/* Strokes thinner than a pixel are drawn straight to the target, so where translucent pieces meet or cross, pixels are mixed twice.
+   With 1 they go through the stencil: every pixel is mixed once, at about ten times the cost. */
+void     pgx_vg_set_exact_thin_lines(int enable);
 /* Lengths of dash, gap, dash, gap ... The array must stay valid. Size 0 = solid. */
 void     pgx_vg_stroke_set_dash_pattern(const float *dash_pattern, size_t dash_pattern_size);
 void     pgx_vg_stroke_set_dash_phase(float dash_phase);

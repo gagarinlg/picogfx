@@ -46,6 +46,7 @@ typedef struct {
     int             w, h;
     pgx_buffer_t    dist;                       /* 128 x 128, distance from the centre, for radial gradients without radial unit */
     pgx_buffer_t    cover;                      /* 256 x 1, coverage for each stencil value, without vector unit */
+    bool            exact_thin;
     bool            has_global;
     float           global[9];
     uint8_t         rule, quality, cap0, cap1, join;

@@ -75,6 +75,8 @@ void      pgx_i_error(uint32_t e);
 void      pgx_i_forget(void);                                   /* the contents of the registers are unknown from here on */
 uint32_t *pgx_i_more(int words);
 void      pgx_i_poly(const float *v, int n, uint32_t cmd);      /* n corners and DRAW_CMD, nothing else */
+void      pgx_i_strip(const float *v, int odd, uint32_t cmd);   /* the next quad of a strip */
+void      pgx_i_clip(int x0, int y0, int x1, int y1);
 void      pgx_i_cmd(uint32_t reg, uint32_t value);              /* always written */
 void      pgx_i_set(uint32_t reg, uint32_t value);              /* left out if the register holds the value already */
 int       pgx_i_done(int32_t id);
@@ -117,6 +119,64 @@ static inline uint32_t *pgx_i_room(int words)
     const pgx_cmdlist_t *cl = pgx_i.cl;
     return cl && cl->offset + words + PGX_CL_TAIL <= cl->size ? (uint32_t *)cl->bo.base_virt + cl->offset : pgx_i_more(words);
 }
+#if defined(__GNUC__)
+#define PGX_INLINE static inline __attribute__((always_inline))
+#else
+#define PGX_INLINE static inline
+#endif
+/* Registers whose value stays until the next write. STARTXY, ENDXY and the vertices share storage and are always written, the
+   gradient as well, since it was not examined whether drawing changes it. */
+PGX_INLINE bool pgx_i_filtered(uint32_t reg)
+{
+    const uint32_t kept = reg < 0x80u ? 0x0000ffffu             /* 0x000..0x03c textures */
+                        : reg < 0x100u ? 0
+                        : reg < 0x180u ? 0xff0008f0u            /* 0x110..0x11c, DRAW_COLOR, 0x160..0x17c */
+                        : reg < 0x200u ? 0xfff00001u            /* 0x180, 0x1d0..0x1fc */
+                        : 0x0000000fu;                          /* 0x200..0x20c constants */
+    return reg < PGX_SHADOW && kept >> (reg / 4 & 31) & 1u;
+}
+PGX_INLINE void pgx_i_drop(uint32_t reg) { pgx_i.known[reg / 128] &= ~(1u << (reg / 4 & 31)); }
+
+/* Note what the registers hold after a write. Some writes have side effects (measured): CODEPTR sets CODEPTR2 as well. MM02 may set
+   the rest of the matrix except MM12 to identity and switch to translation only; it depends on the write before it. MM00 may
+   switch back. What may have changed counts as unknown, so nothing relies on this. */
+PGX_INLINE void pgx_i_note(uint32_t reg, uint32_t value)
+{
+    pgx_i.shadow[reg / 4] = value;
+    pgx_i.known[reg / 128] |= 1u << (reg / 4 & 31);
+    if (reg != PGX_REG_CODEPTR && reg != PGX_REG_MATRIX(0) && reg != PGX_REG_MATRIX(2)) return;
+    if (reg == PGX_REG_CODEPTR) {
+        pgx_i.shadow[PGX_REG_CODEPTR2 / 4] = value;
+        pgx_i.known[PGX_REG_CODEPTR2 / 128] |= 1u << (PGX_REG_CODEPTR2 / 4 & 31);
+        return;
+    }
+    bool translate = (pgx_i.shadow[PGX_REG_MATMULT / 4] & PGX_MATMULT_TRANSLATE) != 0;
+    if (reg == PGX_REG_MATRIX(0) && translate) pgx_i_drop(PGX_REG_MATMULT);
+    if (reg == PGX_REG_MATRIX(2)) {
+        pgx_i.known[PGX_REG_MATRIX(0) / 128] &= ~(0xdbu << (PGX_REG_MATRIX(0) / 4 & 31));      /* MM00 to MM21 except MM02 and MM12; in one word with */
+        pgx_i_drop(PGX_REG_MATRIX(8));                          /* bits 24 to 31, MM22 follows in the next one */
+        if (!translate) pgx_i_drop(PGX_REG_MATMULT);
+    }
+}
+
+/* Several writes at once: uint32_t *p = pgx_i_room(words for all of them); if (p) { pgx_i_put(&p, ...); pgx_i_keep(&p, ...); pgx_i_end(p); }
+   With a constant register the compiler reduces these to a few instructions. */
+PGX_INLINE void pgx_i_put(uint32_t **p, uint32_t reg, uint32_t value) { (*p)[0] = reg; (*p)[1] = value; *p += 2; }
+PGX_INLINE void pgx_i_keep(uint32_t **p, uint32_t reg, uint32_t value)         /* only for registers that pgx_i_filtered() accepts */
+{
+    if (pgx_i.known[reg / 128] >> (reg / 4 & 31) & 1u && pgx_i.shadow[reg / 4] == value) return;
+    pgx_i_note(reg, value);
+    pgx_i_put(p, reg, value);
+}
+PGX_INLINE void pgx_i_end(const uint32_t *p) { pgx_i.cl->offset = (int)(p - (const uint32_t *)pgx_i.cl->bo.base_virt); }
+
+/* memcpy() of small libraries copies byte by byte, so matrices are copied by hand; d and s may be the same */
+PGX_INLINE void pgx_i_copy9(float *d, const float *s)
+{
+    float a = s[0], b = s[1], c = s[2]; d[0] = a; d[1] = b; d[2] = c;
+    a = s[3]; b = s[4]; c = s[5]; d[3] = a; d[4] = b; d[5] = c;
+    a = s[6]; b = s[7]; c = s[8]; d[6] = a; d[7] = b; d[8] = c;
+}
 static inline int pgx_i_floor(float f) { int i = (int)f; return i - ((float)i > f); }
 static inline int pgx_i_ceil(float f) { int i = (int)f; return i + ((float)i < f); }
 static inline int pgx_i_round(float f) { return pgx_i_floor(f + 0.5f); }
@@ -131,6 +191,12 @@ static inline uint32_t pgx_i_fx(float f)
     if (!(f > -32767.0f && f < 32767.0f)) return (uint32_t)pgx_f2fx(f);
     return (uint32_t)(int32_t)(f * 65536.0f + (f < 0 ? -0.5f : 0.5f));
 #endif
+}
+PGX_INLINE uint32_t *pgx_i_vertex(uint32_t *p, int i, const float *v)
+{
+    p[0] = PGX_REG_VERTEX_X(i); p[1] = pgx_i_fx(v[0]);
+    p[2] = PGX_REG_VERTEX_Y(i); p[3] = pgx_i_fx(v[1]);
+    return p + 4;
 }
 static inline int pgx_i_min(int a, int b) { return a < b ? a : b; }
 static inline int pgx_i_max(int a, int b) { return a > b ? a : b; }

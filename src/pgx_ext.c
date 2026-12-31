@@ -60,8 +60,7 @@ static void bind_image(int unit, const pgx_image_t *i, uint32_t mode)
 
 static void cover(int w, int h)                         /* one rectangle over the whole target */
 {
-    pgx_i_set(PGX_REG_CLIPMIN, 0);
-    pgx_i_set(PGX_REG_CLIPMAX, pgx_i_yx(w, h));
+    pgx_i_clip(0, 0, w, h);
     pgx_i_cmd(PGX_REG_STARTXY, 0);
     pgx_i_cmd(PGX_REG_ENDXY, pgx_i_yx(w, h));
     pgx_i_cmd(PGX_CMD_HOLD | PGX_REG_DRAW_CMD, PGX_DRAW_RECT);

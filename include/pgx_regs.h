@@ -60,6 +60,9 @@
 #define PGX_DRAW_QUAD           5u
 #define PGX_DRAW_FAN_QUADRATIC  6u                      /* 11.3, vector unit only */
 #define PGX_DRAW_FAN_CUBIC      7u
+#define PGX_DRAW_THIN_QUADRATIC 8u
+#define PGX_DRAW_THIN_CUBIC     9u
+#define PGX_DRAW_THIN_LINE      10u
 #define PGX_DRAW_FAN_EDGE       11u
 #define PGX_DRAW_GRADIENT       (1u << 27)
 

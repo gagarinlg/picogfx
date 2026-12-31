@@ -580,6 +580,7 @@
 #define nema_vg_stroke_set_cap_style             pgx_vg_stroke_set_cap_style
 #define nema_vg_stroke_set_join_style            pgx_vg_stroke_set_join_style
 #define nema_vg_stroke_set_miter_limit           pgx_vg_stroke_set_miter_limit
+#define nema_vg_set_exact_thin_lines             pgx_vg_set_exact_thin_lines
 #define nema_vg_stroke_set_dash_pattern          pgx_vg_stroke_set_dash_pattern
 #define nema_vg_stroke_set_dash_phase            pgx_vg_stroke_set_dash_phase
 #define nema_vg_stroke_reset_dash_phase          pgx_vg_stroke_reset_dash_phase

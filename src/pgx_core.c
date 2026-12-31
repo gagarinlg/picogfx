@@ -268,51 +268,14 @@ PGX_FAST void pgx_i_cmd(uint32_t reg, uint32_t value)
     pgx_i.cl->offset += 2;
 }
 
-/* Registers whose value stays until the next write. STARTXY, ENDXY and the vertices share storage and are always written, the
-   gradient as well, since it was not examined whether drawing changes it. */
-static inline bool filtered(uint32_t reg)
-{
-    static const uint32_t kept[PGX_SHADOW / 128 + 1] = {
-        0x0000ffffu,                                            /* 0x000..0x03c textures */
-        0,
-        0xff0008f0u,                                            /* 0x110..0x11c, DRAW_COLOR, 0x160..0x17c */
-        0xfff00001u,                                            /* 0x180, 0x1d0..0x1fc */
-        0x0000000fu };                                          /* 0x200..0x20c constants */
-    return reg < PGX_SHADOW && kept[reg / 128] >> (reg / 4 & 31) & 1u;
-}
-
-static inline void forget(uint32_t reg) { pgx_i.known[reg / 128] &= ~(1u << (reg / 4 & 31)); }
-
-/* Note what the registers hold after a write. Some writes have side effects (measured): CODEPTR sets CODEPTR2 as well. MM02 may set
-   the rest of the matrix except MM12 to identity and switch to translation only; it depends on the write before it. MM00 may
-   switch back. What may have changed counts as unknown, so nothing relies on this. */
-static inline void note(uint32_t reg, uint32_t value)
-{
-    pgx_i.shadow[reg / 4] = value;
-    pgx_i.known[reg / 128] |= 1u << (reg / 4 & 31);
-    if (reg != PGX_REG_CODEPTR && reg != PGX_REG_MATRIX(0) && reg != PGX_REG_MATRIX(2)) return;
-    if (reg == PGX_REG_CODEPTR) {
-        pgx_i.shadow[PGX_REG_CODEPTR2 / 4] = value;
-        pgx_i.known[PGX_REG_CODEPTR2 / 128] |= 1u << (PGX_REG_CODEPTR2 / 4 & 31);
-        return;
-    }
-    bool translate = (pgx_i.shadow[PGX_REG_MATMULT / 4] & PGX_MATMULT_TRANSLATE) != 0;
-    if (reg == PGX_REG_MATRIX(0) && translate) forget(PGX_REG_MATMULT);
-    if (reg == PGX_REG_MATRIX(2)) {
-        pgx_i.known[PGX_REG_MATRIX(0) / 128] &= ~(0xdbu << (PGX_REG_MATRIX(0) / 4 & 31));      /* MM00 to MM21 except MM02 and MM12; in one word with */
-        forget(PGX_REG_MATRIX(8));                              /* bits 24 to 31, MM22 follows in the next one */
-        if (!translate) forget(PGX_REG_MATMULT);
-    }
-}
-
 PGX_FAST void pgx_i_set(uint32_t reg, uint32_t value)
 {
     uint32_t *p;
-    if (filtered(reg)) {
+    if (pgx_i_filtered(reg)) {
         if (pgx_i.known[reg / 128] >> (reg / 4 & 31) & 1u && pgx_i.shadow[reg / 4] == value) return;
         p = pgx_i_room(2);                                      /* a new list may begin here, after which nothing is known */
         if (!p) return;
-        note(reg, value);
+        pgx_i_note(reg, value);
     } else if (!(p = pgx_i_room(2))) return;
     p[0] = reg; p[1] = value;
     pgx_i.cl->offset += 2;
@@ -324,7 +287,7 @@ static void observe(uint32_t reg, uint32_t value)
     uint32_t r = reg & 0xffffffu;
     if (r >= 0x10000u || r == PGX_REG_CMDADDR || r == PGX_REG_CMDSIZE) { if (r != PGX_CL_NOP) pgx_i_forget(); return; }
     if (r >= PGX_REG_IMEM_ADDR && r <= PGX_REG_IMEM_HIGH) { pgx_i.imem_known = 0; pgx_i.imem_next = 0; return; }
-    if (r < PGX_SHADOW && filtered(r)) note(r, value);
+    if (r < PGX_SHADOW && pgx_i_filtered(r)) pgx_i_note(r, value);
 }
 
 void pgx_cl_add_cmd(uint32_t reg, uint32_t data) { observe(reg, data); pgx_i_cmd(reg, data); }
@@ -483,21 +446,27 @@ int pgx_i_program(const pgx_word *w, int n)
         if (i == n) return s;
     }
     int at = pgx_i.imem_next + n <= size ? pgx_i.imem_next : 0;
-    pgx_i_cmd(PGX_REG_IMEM_ADDR, (uint32_t)at);
+    uint32_t *p = pgx_i_room(2 + 4 * n);
+    if (!p) return at;
+    pgx_i_put(&p, PGX_REG_IMEM_ADDR, (uint32_t)at);
     for (int i = 0; i < n; i++) {
-        pgx_i_cmd(PGX_REG_IMEM_LOW, w[i].lo);
-        pgx_i_cmd(PGX_REG_IMEM_HIGH, w[i].hi);
+        pgx_i_put(&p, PGX_REG_IMEM_LOW, w[i].lo);
+        pgx_i_put(&p, PGX_REG_IMEM_HIGH, w[i].hi);
         pgx_i.imem[at + i] = w[i];
         pgx_i.imem_known |= 1u << (at + i);
     }
+    pgx_i_end(p);
     pgx_i.imem_next = at + n;
     return at;
 }
 
 void pgx_i_code(uint32_t ptr)
 {
-    pgx_i_set(PGX_REG_CODEPTR, ptr);
-    if (pgx_i_dev.vg) pgx_i_set(PGX_REG_CODEPTR2, ptr);         /* only if CODEPTR was left out and CODEPTR2 differs */
+    uint32_t *p = pgx_i_room(4);
+    if (!p) return;
+    pgx_i_keep(&p, PGX_REG_CODEPTR, ptr);
+    if (pgx_i_dev.vg) pgx_i_keep(&p, PGX_REG_CODEPTR2, ptr);    /* only if CODEPTR was left out and CODEPTR2 differs */
+    pgx_i_end(p);
 }
 
 /* ------------------------------------------------------------------ breakpoints and hold signals */

@@ -34,7 +34,7 @@ int pgx_f2fx(float f)
 
 /* ------------------------------------------------------------------ 3 x 3 */
 void pgx_mat3x3_load_identity(pgx_matrix3x3_t m) { for (int i = 0; i < 9; i++) m[i / 3][i % 3] = i % 4 ? 0.0f : 1.0f; }
-void pgx_mat3x3_copy(pgx_matrix3x3_t m, pgx_matrix3x3_t s) { memmove(m, s, sizeof(pgx_matrix3x3_t)); }
+void pgx_mat3x3_copy(pgx_matrix3x3_t m, pgx_matrix3x3_t s) { pgx_i_copy9(&m[0][0], &s[0][0]); }
 
 /* m = {{a, b, c}, {d, e, f}, {0, 0, 1}} * m */
 static void before(pgx_matrix3x3_t m, float a, float b, float c, float d, float e, float f)
@@ -65,7 +65,7 @@ void pgx_mat3x3_mul(pgx_matrix3x3_t m, pgx_matrix3x3_t n)
 {
     pgx_matrix3x3_t r;
     for (int i = 0; i < 3; i++) for (int j = 0; j < 3; j++) r[i][j] = m[i][0] * n[0][j] + m[i][1] * n[1][j] + m[i][2] * n[2][j];
-    memcpy(m, r, sizeof r);
+    pgx_i_copy9(&m[0][0], &r[0][0]);
 }
 
 void pgx_mat3x3_mul_vec_affine(pgx_matrix3x3_t m, float *x, float *y)
@@ -83,14 +83,12 @@ void pgx_mat3x3_mul_vec(pgx_matrix3x3_t m, float *x, float *y)
 
 void pgx_mat3x3_adj(pgx_matrix3x3_t m)
 {
-    pgx_matrix3x3_t r;
-    for (int i = 0; i < 3; i++) for (int j = 0; j < 3; j++) {
-        int a = (j + 1) % 3, b = (j + 2) % 3, c = (i + 1) % 3, d = (i + 2) % 3;
-        r[i][j] = m[a][c] * m[b][d] - m[a][d] * m[b][c];
-    }
-    memcpy(m, r, sizeof r);
+    const float a = m[0][0], b = m[0][1], c = m[0][2], d = m[1][0], e = m[1][1], f = m[1][2], g = m[2][0], h = m[2][1], i = m[2][2];
+    m[0][0] = e * i - f * h; m[0][1] = c * h - b * i; m[0][2] = b * f - c * e;
+    m[1][0] = f * g - d * i; m[1][1] = a * i - c * g; m[1][2] = c * d - a * f;
+    m[2][0] = d * h - e * g; m[2][1] = b * g - a * h; m[2][2] = a * e - b * d;
 }
-void pgx_mat3x3_div_scalar(pgx_matrix3x3_t m, float s) { float k = 1.0f / s; for (int i = 0; i < 9; i++) m[i / 3][i % 3] *= k; }
+void pgx_mat3x3_div_scalar(pgx_matrix3x3_t m, float s) { float k = 1.0f / s; for (int i = 0; i < 3; i++) { m[i][0] *= k; m[i][1] *= k; m[i][2] *= k; } }
 
 int pgx_mat3x3_invert(pgx_matrix3x3_t m)
 {
