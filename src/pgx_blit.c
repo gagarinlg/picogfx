@@ -26,14 +26,25 @@ void pgx_blit_rounded(int x, int y, int r)
     pgx_raster_rounded_rect(x, y, source()->w, source()->h, r);
 }
 
-void pgx_blit_subrect_fit(int dst_x, int dst_y, int dst_w, int dst_h, int src_x, int src_y, int src_w, int src_h)
+PGX_INLINE void fit(int dst_x, int dst_y, int dst_w, int dst_h, int src_x, int src_y, int src_w, int src_h)
 {
     if (dst_w <= 0 || dst_h <= 0) return;
-    float a = (float)src_w / (float)dst_w, e = (float)src_h / (float)dst_h;
+
+    const float a = (float)src_w / (float)dst_w, e = (float)src_h / (float)dst_h;
     pgx_i_scaling(a, (float)src_x - a * (float)dst_x, e, (float)src_y - e * (float)dst_y);
-    pgx_raster_rect(dst_x, dst_y, dst_w, dst_h);
+    pgx_i_rect(dst_x, dst_y, pgx_i_end_of(dst_x, dst_w), pgx_i_end_of(dst_y, dst_h));
 }
-void pgx_blit_rect_fit(int x, int y, int w, int h) { pgx_blit_subrect_fit(x, y, w, h, 0, 0, source()->w, source()->h); }
+
+void pgx_blit_subrect_fit(int dst_x, int dst_y, int dst_w, int dst_h, int src_x, int src_y, int src_w, int src_h)
+{
+    fit(dst_x, dst_y, dst_w, dst_h, src_x, src_y, src_w, src_h);
+}
+
+void pgx_blit_rect_fit(int x, int y, int w, int h)
+{
+    const pgx_i_tex *t = source();
+    fit(x, y, w, h, 0, 0, t->w, t->h);
+}
 
 void pgx_blit_rotate_partial(int sx, int sy, int sw, int sh, int x, int y, uint32_t rotation)
 {

@@ -246,8 +246,21 @@ PGX_INLINE void pgx_i_copy9(float *d, const float *s)
     a = s[3]; b = s[4]; c = s[5]; d[3] = a; d[4] = b; d[5] = c;
     a = s[6]; b = s[7]; c = s[8]; d[6] = a; d[7] = b; d[8] = c;
 }
+/* The FPU of the Cortex-M7 and of the Cortex-M33 (FPv5) has instructions for rounding, minimum and maximum. */
+#if defined(__GNUC__) && defined(__ARM_FP) && __ARM_FP & 4 && !defined(__SOFTFP__) && (defined(__ARM_ARCH_8M_MAIN__) || defined(__ARM_ARCH_8_1M_MAIN__) || (defined(__ARM_ARCH_7EM__) && __ARM_FP & 8))
+#define PGX_FPV5
+#endif
+#ifdef PGX_FPV5
+PGX_INLINE int pgx_i_floor(float f) { __asm("vcvtm.s32.f32 %0, %0" : "+t"(f)); return (int)pgx_i_bits(f); }
+PGX_INLINE int pgx_i_ceil(float f) { __asm("vcvtp.s32.f32 %0, %0" : "+t"(f)); return (int)pgx_i_bits(f); }
+PGX_INLINE float pgx_i_minf(float a, float b) { return __builtin_fminf(a, b); }
+PGX_INLINE float pgx_i_maxf(float a, float b) { return __builtin_fmaxf(a, b); }
+#else
 PGX_INLINE int pgx_i_floor(float f) { int i = (int)f; return i - ((float)i > f); }
 PGX_INLINE int pgx_i_ceil(float f) { int i = (int)f; return i + ((float)i < f); }
+PGX_INLINE float pgx_i_minf(float a, float b) { return a < b ? a : b; }
+PGX_INLINE float pgx_i_maxf(float a, float b) { return a > b ? a : b; }
+#endif
 PGX_INLINE int pgx_i_round(float f) { return pgx_i_floor(f + 0.5f); }
 /* pgx_f2fx() for coordinates; negative ones may be one step (1/65536) larger */
 static inline uint32_t pgx_i_fx(float f)
@@ -301,6 +314,4 @@ PGX_INLINE float pgx_i_sqrt(float f)     /* sqrtf() of the C library also takes 
 #endif
 }
 static inline float pgx_i_len(float x, float y) { return pgx_i_sqrt(x * x + y * y); }
-static inline float pgx_i_minf(float a, float b) { return a < b ? a : b; }
-static inline float pgx_i_maxf(float a, float b) { return a > b ? a : b; }
 #endif

@@ -164,7 +164,12 @@ static bool walk(const pgx_v_shape *s, const sink *k)
 
 /* box around the points, control points included */
 static PGX_THREAD_LOCAL float bb[4], bb_bad;                      /* bb_bad: not 0 after a coordinate that is infinite or not a number */
-static void box_point(point p) { bb_bad += (p.x - p.x) + (p.y - p.y); if (p.x < bb[0]) bb[0] = p.x; if (p.y < bb[1]) bb[1] = p.y; if (p.x > bb[2]) bb[2] = p.x; if (p.y > bb[3]) bb[3] = p.y; }
+static void box_point(point p)
+{
+    bb_bad += (p.x - p.x) + (p.y - p.y);
+    bb[0] = pgx_i_minf(bb[0], p.x); bb[1] = pgx_i_minf(bb[1], p.y);
+    bb[2] = pgx_i_maxf(bb[2], p.x); bb[3] = pgx_i_maxf(bb[3], p.y);
+}
 static void box_quad(point a, point p) { box_point(a); box_point(p); }
 static void box_cubic(point a, point b, point p) { box_point(a); box_point(b); box_point(p); }
 static void box_close(void) { }
@@ -181,11 +186,9 @@ bool pgx_v_bounds(const pgx_v_shape *s, float box[4])
         float x0 = d[0], y0 = d[1], x1 = x0, y1 = y0, bad = 0;
         for (; n; n--, d += 2) {
             const float x = d[0], y = d[1];
-            bad += (x - x) + (y - y);
-            if (x < x0) x0 = x;
-            if (x > x1) x1 = x;
-            if (y < y0) y0 = y;
-            if (y > y1) y1 = y;
+            bad += x * 0.0f + y * 0.0f;                         /* not a number after infinity or not a number */
+            x0 = pgx_i_minf(x0, x); x1 = pgx_i_maxf(x1, x);
+            y0 = pgx_i_minf(y0, y); y1 = pgx_i_maxf(y1, y);
         }
         box[0] = x0; box[1] = y0; box[2] = x1; box[3] = y1;
         return bad == 0;
@@ -493,7 +496,7 @@ static PGX_RARE bool table(pgx_v_grad *q, float length, bool ends)
     pgx_i_set(PGX_REG_ROP, 1);
     pgx_i_code(CODE(pgx_i_program(&out, 1)));
     int y = 0;
-    for (int i = 0; i <= q->n; i++) {                           /* before the first stop, between two, behind the last */
+    for (int i = 0; q->n > 0 && i <= q->n; i++) {               /* before the first stop, between two, behind the last */
         int y1 = i == q->n ? q->size : pgx_i_min(q->size, pgx_i_max(0, pgx_i_ceil(q->pos[i] * n - middle - 0.001f)));
         if (y1 <= y) continue;
         const float *a = &q->col[i ? i - 1 : 0].r, *b = &q->col[i == q->n ? i - 1 : i].r;
@@ -1161,6 +1164,7 @@ static PGX_THREAD_LOCAL struct {
     bool  waiting;              /* the piece from a to b has not been drawn yet */
     int   begin;                /* what is at its start: OPEN, MEETS, SHARED */
     bool  thin;                 /* no joins */
+    bool  quick;                /* small changes of the direction need no join */
     point a, b;
     point na, nb;               /* from the middle to the side at both ends */
     float l;
@@ -1184,10 +1188,8 @@ static int where(const float *q, int n)
     float x0 = q[0], y0 = q[1], x1 = q[0], y1 = q[1];
     for (int i = 1; i < n; i++) {
         const float x = q[2 * i], y = q[2 * i + 1];
-        if (x < x0) x0 = x;
-        if (x > x1) x1 = x;
-        if (y < y0) y0 = y;
-        if (y > y1) y1 = y;
+        x0 = pgx_i_minf(x0, x); x1 = pgx_i_maxf(x1, x);
+        y0 = pgx_i_minf(y0, y); y1 = pgx_i_maxf(y1, y);
     }
     if (x1 < (float)g.box[0] || y1 < (float)g.box[1] || x0 > (float)g.box[2] || y0 > (float)g.box[3]) return HIDDEN;
     return x0 < -GUARD || y0 < -GUARD || x1 > GUARD || y1 > GUARD ? FAR : SEEN;
@@ -1320,7 +1322,7 @@ static void pen_line(point q, bool smooth)                     /* smooth: the st
     if (!pen.any) { pen.d0 = d; if (!pen.closed && pgx_v.cap0 == PGX_VG_CAP_BUTT) begin = OPEN; }
     else {
         float co = 1 + pen.d.x * d.x + pen.d.y * d.y, cr = pen.d.x * d.y - pen.d.y * d.x;
-        if (smooth && co > 1.9f && pen.h * fabsf(cr) < co * 0.4f * pgx_i_minf(l, pen.l)) {
+        if ((smooth ? co > 1.9f : pen.quick && co > 1.98f) && pen.h * fabsf(cr) < co * 0.4f * pgx_i_minf(l, pen.l)) {
             const float k = 1 / co;
             na = pen.nb = (point){ (pen.nb.x + n.x) * k, (pen.nb.y + n.y) * k };         /* both chords end at the same slanted edge */
             if (pen.linked && pen.begin == SHARED && g.near && g.flat) {
@@ -1400,7 +1402,7 @@ static void store_curve(point p, point a, point b, point c, point e, int n)
 }
 #define PTS(i) (point){ pgx_v.pts[3 * (i)], pgx_v.pts[3 * (i) + 1] }
 
-/* The inner part of a curve: chord by chord two new corners. The chord that ends at point i - 1 is waiting, its start has been drawn. The
+/* The inner part of a curve or of a line that turns only a little: chord by chord two new corners. The chord that ends at point i - 1 is waiting, its start has been drawn. The
    corners lie across the direction from the point before to the point after, so one root per chord is enough. Returns the first point
    that needs pen_line(). */
 static int along_curve(int i, int n)
@@ -1413,7 +1415,7 @@ static int along_curve(int i, int n)
     const int begin = i;
     float ux = q[-3] - q[-6], uy = q[-2] - q[-5], uu = ux * ux + uy * uy;
     bool odd = pen.odd;
-    for (; i < n && q[-1] != 0; i++, q += 3) {
+    for (; i < n; i++, q += 3) {
         const float vx = q[0] - q[-3], vy = q[1] - q[-2], vv = vx * vx + vy * vy, cross = ux * vy - uy * vx, dot = ux * vx + uy * vy, least = pgx_i_minf(uu, vv);
         if (!(dot > 0 && cross * cross < 0.04f * dot * dot && hh * cross * cross < 0.5f * least * least * least && least > 1e-9f)) break;
 
@@ -1443,14 +1445,16 @@ static int along_curve(int i, int n)
 /* the line through the first n of the stored points, except its start and its end */
 static void pen_points(int n)
 {
-    const bool quick = g.near && g.flat && pen.h * largest_scale(g.m) < 8;
+    /* Where the direction changes by less than 0.2, a join would differ by less than 0.05 pixels from a common slanted edge. */
+    pen.quick = g.near && g.flat && !pen.thin && pen.h * largest_scale(g.m) < 8;
     for (int i = 1; i < n; i++) {
-        if (quick && pgx_v.pts[3 * i - 1] != 0) {
+        if (pen.quick && pen.linked) {
             i = along_curve(i, n);
             if (i >= n) break;
         }
         pen_line(PTS(i), pgx_v.pts[3 * i - 1] != 0);
     }
+    pen.quick = false;
 }
 
 static PGX_THREAD_LOCAL struct { float phase, first, total; } dash;    /* position in the pattern at the start of the next part */

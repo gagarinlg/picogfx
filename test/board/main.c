@@ -24,6 +24,7 @@ static void fault(void) { mbox[2] = 0xdead; for (;;) __asm volatile("bkpt 1"); }
 __attribute__((section(".boot"), noinline)) void start(void)
 {
 #if defined(PGX_PORT_STM32U5G9)
+    *(volatile uint32_t *)0x46020c08 = (*(volatile uint32_t *)0x46020c08 & 0x0fffffffu) | 1u << 28 | 1u << 23;     /* 24 instead of 4 MHz */
     *(volatile uint32_t *)0x40030400 = 5;                                       /* ICACHE */
 #elif defined(PGX_PORT_STM32H7S7)
     *(volatile uint32_t *)0xe000ef50 = 0;                                       /* empty and enable the instruction cache */

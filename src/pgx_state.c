@@ -520,9 +520,12 @@ void pgx_i_scaling(float a, float c, float e, float f)
 
 #define ELEMENT(i, f) do { const uint32_t v = pgx_i_bits(f); if (!(known >> (i) & 1u) || s[i] != v) { s[i] = v; pgx_i_put(&p, PGX_REG_MATRIX(i), v); } } while (0)
     ELEMENT(0, a);
-    ELEMENT(1, 0.0f);
     ELEMENT(2, c);
-    ELEMENT(3, 0.0f);
+    if ((known & 0xau) != 0xau || s[1] | s[3]) {
+        s[1] = s[3] = 0;
+        pgx_i_put(&p, PGX_REG_MATRIX(1), 0);
+        pgx_i_put(&p, PGX_REG_MATRIX(3), 0);
+    }
     ELEMENT(4, e);
     ELEMENT(5, f);
     if ((known & 0xc0u) != 0xc0u || !(pgx_i.known[PGX_REG_MATRIX(8) / 128] & 1u) || pgx_i.bent) {
