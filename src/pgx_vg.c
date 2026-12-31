@@ -80,8 +80,6 @@ bool pgx_v_thin(const float *m, float width, float *alpha)
     return scale * width <= 1 && (pgx_i_dev.vg || width <= 1);
 }
 
-static float largest_scale(const float *m) { return pgx_i_sqrt(pgx_i_maxf(m[0] * m[0] + m[3] * m[3], m[1] * m[1] + m[4] * m[4])); }
-
 typedef struct { float x, y; } point;
 static inline point apply(const float *m, float x, float y)
 {
@@ -326,6 +324,7 @@ static PGX_THREAD_LOCAL struct {
     uint32_t aa;
     uint32_t step[2];           /* CODEPTR for adding and subtracting */
     bool     stroking;          /* the stencil takes coverages, painted one over the other */
+    bool     direct;            /* one program paints the triangles of a fill */
     bool     inverting;         /* even-odd rule without vector unit: every triangle inverts the stencil, which so holds the coverage */
     uint32_t lost;
     int      gradient;
@@ -404,7 +403,7 @@ static void spoke(point a, point b, bool thin, float limit)
         w = pgx_i_vertex(w, g.odd ? 1 : 2, &b.x);
         g.odd = !g.odd;
     } else {
-        if (!g.inverting) pgx_i_keep(&w, PGX_REG_CODEPTR, g.step[turns_back(a, b)]);
+        if (!g.inverting && !g.direct) pgx_i_keep(&w, PGX_REG_CODEPTR, g.step[turns_back(a, b)]);
         w = pgx_i_vertex(w, 1, &a.x);
         w = pgx_i_vertex(w, 2, &b.x);
     }
@@ -991,6 +990,14 @@ static bool opaque(const pgx_v_paint *q, float alpha)
     return true;
 }
 
+static uint32_t scale_all(uint32_t c, float k)
+{
+    uint32_t r = 0;
+    for (int i = 0; i < 32; i += 8) r |= (uint32_t)((float)(c >> i & 255) * k) << i;
+
+    return r;
+}
+
 /* Everything a paint needs except the program. m: matrix of the path including the global one */
 static bool paint(const pgx_v_paint *q, const float *m, float alpha, painting *p)
 {
@@ -1010,8 +1017,9 @@ static bool paint(const pgx_v_paint *q, const float *m, float alpha, painting *p
     if (!(op > 0)) return false;
 
     if (q->type == PGX_VG_PAINT_COLOR) {
-        p->fill = scale_alpha(q->color, op);
+        p->fill = scale_alpha(q->color, pgx_i_minf(1, q->opacity));
         if (p->premultiply) p->fill = scale_rgb(p->fill);
+        if (alpha < 1) p->fill = scale_all(p->fill, alpha);     /* of a thin line */
         p->premultiply = false;
         return true;
     }
@@ -1241,9 +1249,20 @@ static void constants(uint32_t c1)
 /* The conical gradient of the original library: in each quadrant the colour follows y / (x + y) instead of the angle, which is up to
    4 degrees off. The centre is where it has been set, whatever the matrices, and the quadrants overlap or leave gaps of a pixel if it
    lies between two pixels. */
-static void draw_quadrants(const pgx_v_paint *q)
+static void quadrant_matrix(const pgx_v_paint *q, int i)
 {
+    /* position = (a * |x| + b * |y|) / (|x| + |y|) from the centre, half a pixel to the right */
     const float n = (float)q->grad->size, cx = q->g[0], cy = q->g[1];
+    const float sx = i == 0 || i == 3 ? 1 : -1, sy = i < 2 ? 1 : -1;
+    const float a = sx * (i == 0 ? 0 : i == 3 ? 1 : 0.5f), b = sy * (i < 2 ? 0.25f : 0.75f);
+    const float c = -(sx * cx + sy * cy);
+    const float t[9] = { a * n + 0.5f * sx, b * n + 0.5f * sy, -(a * cx + b * cy) * n + 0.5f * c, 0, 0, 0, sx, sy, c };
+    pgx_i_matrix(t);
+}
+
+static void draw_quadrants(const pgx_v_paint *q, void (*part)(void))
+{
+    const float cx = q->g[0], cy = q->g[1];
     const int w = (pgx_v.w + 3) & ~3, h = (pgx_v.h + 3) & ~3;
     const int x = pgx_i_max(0, (int)cx), y = pgx_i_max(0, (int)cy);
     const int left = pgx_i_max(0, pgx_i_round(cx)), above = pgx_i_max(0, pgx_i_round(cy));
@@ -1255,14 +1274,12 @@ static void draw_quadrants(const pgx_v_paint *q)
         const int x1 = pgx_i_min(r[2], g.clip[2]), y1 = pgx_i_min(r[3], g.clip[3]);
         if (x0 >= x1 || y0 >= y1) continue;
 
-        /* position = (a * |x| + b * |y|) / (|x| + |y|) from the centre, half a pixel to the right */
-        const float sx = i == 0 || i == 3 ? 1 : -1, sy = i < 2 ? 1 : -1;
-        const float a = sx * (i == 0 ? 0 : i == 3 ? 1 : 0.5f), b = sy * (i < 2 ? 0.25f : 0.75f);
-        const float c = -(sx * cx + sy * cy);
-        const float t[9] = { a * n + 0.5f * sx, b * n + 0.5f * sy, -(a * cx + b * cy) * n + 0.5f * c, 0, 0, 0, sx, sy, c };
+        const int old[4] = { g.clip[0], g.clip[1], g.clip[2], g.clip[3] }, now[4] = { x0, y0, x1, y1 };
+        pgx_i_copy(g.clip, now, sizeof now);
         pgx_i_clip(x0, y0, x1, y1);
-        pgx_i_matrix(t);
-        draw_box();
+        quadrant_matrix(q, i);
+        part();
+        pgx_i_copy(g.clip, old, sizeof old);
     }
     pgx_i_clip(g.clip[0], g.clip[1], g.clip[2], g.clip[3]);
 }
@@ -1616,7 +1633,7 @@ void pgx_v_end(uint8_t rule, const pgx_v_paint *q, const float *m, float alpha)
         }
         if (!p.sectors) draw_box();
         else if (q->exact) draw_sectors(q, m);
-        else draw_quadrants(q);
+        else draw_quadrants(q, draw_box);
     }
     leave();
 }
@@ -1635,6 +1652,10 @@ static PGX_THREAD_LOCAL struct {
     float h;                    /* half the width */
     bool  thin;                 /* lines of one pixel */
     bool  drew;                 /* there was more than a move */
+    float   hx, hy;                     /* half the width along x and y; only different for shapes */
+    bool    placed;                     /* points are transformed before curves are divided */
+    bool    outline;                    /* of a shape: its curves and lines meet without corners */
+    bool    seamless;                   /* that includes its start */
 } pen;
 
 enum { LONG_SIDES = PGX_AA_E0 | PGX_AA_E2, START_SIDE = PGX_AA_E3, END_SIDE = PGX_AA_E1, OUTER_SIDES = PGX_AA_E1 | PGX_AA_E2, CAP_SIDES = PGX_AA_E1 | PGX_AA_E2 | PGX_AA_E3 };
@@ -1661,7 +1682,7 @@ static void piece(const point *v, int n, uint32_t smooth)
 
     float q[24];
     for (int i = 0; i < n; i++) {
-        const point p = pen.thin ? v[i] : moved(v[i]);
+        const point p = pen.thin || pen.placed ? v[i] : moved(v[i]);
         q[2 * i] = p.x;
         q[2 * i + 1] = p.y;
     }
@@ -1738,7 +1759,7 @@ static void place(float *q, int n, uint32_t smooth)
 static segment_t segment(point a, point b)
 {
     const float dx = b.x - a.x, dy = b.y - a.y, k = 1 / pgx_i_sqrt(dx * dx + dy * dy);
-    const point d = { dx * k, dy * k }, n = { pen.h * d.x, pen.h * d.y };
+    const point d = { dx * k, dy * k }, n = { pen.hy * d.x, pen.hx * d.y };
 
     return (segment_t){ a, b, d, n, n };
 }
@@ -2005,13 +2026,13 @@ static void whole_part(int n, bool closed)                      /* n points; clo
     for (int i = 1; i < count; i++) {
         segment_t s = segment(stored(i), stored(i + 1));
         const bool last = i == count - 1;
-        if (!straight(&before, &s)) join(&before, &s, inside_curve(i));
+        if (!straight(&before, &s)) join(&before, &s, pen.outline || inside_curve(i));
         else {
             /* A second line that goes back over the start of the first one gets its corners the other way round. */
             const bool back = i == 1 && covers(&s, first.a);
             s.m = back ? (point){ -before.n.x, -before.n.y } : before.n;
         }
-        if (closed && last && !(round && count == 2 && straight(&s, &first))) join(&s, &first, false);
+        if (closed && last && !(round && count == 2 && straight(&s, &first))) join(&s, &first, pen.seamless);
         body(&s, last ? end_side : 0);
         before = s;
     }
@@ -2187,7 +2208,7 @@ static void stroke_part(bool closed)
 }
 
 /* Without vector unit the original library transforms thin lines before it divides them into chords and dashes. */
-PGX_INLINE point placed(point p) { return pen.thin && !g.quick ? moved(p) : p; }
+PGX_INLINE point placed(point p) { return pen.placed || (pen.thin && !g.quick) ? moved(p) : p; }
 
 static void stroke_move(point p)
 {
@@ -2249,8 +2270,12 @@ static void stroke(const pgx_v_shape *s, const float *m, float width)
     static const sink k = { stroke_move, stroke_line, stroke_quad, stroke_cubic, stroke_close };
     take_matrix(m);
     g.quick = pgx_i_dev.vg && g.flat && !g.cut;
-    if (g.quick) vertex_matrix(m);
-    pen.h = 0.5f * width;
+    if (g.quick && !pen.placed) vertex_matrix(m);
+    pen.h = pen.hx = pen.hy = 0.5f * width;
+    if (pen.placed) {
+        pen.hx *= pgx_i_sqrt(m[0] * m[0] + m[1] * m[1]);
+        pen.hy *= pgx_i_sqrt(m[3] * m[3] + m[4] * m[4]);
+    }
 
     dash.total = dash.phase = dash.first = 0;
     const size_t entries = pgx_v.dashes & ~(size_t)1;
@@ -2291,17 +2316,35 @@ static bool start_direct(const float *box, const float *m, float grow, const pgx
     return true;
 }
 /* Lines not wider than a pixel: one pixel wide, with less alpha. The vector unit draws lines and curves like that itself. */
-static void thin_move(point p) { g.p = g.start = p; }
+static bool thin_quads(void) { return !g.aa && pen.outline; }
 
-static void thin_line(point p)
+static point thin_place(point p) { return thin_quads() ? moved(p) : p; }
+
+static void thin_move(point p) { g.p = g.start = thin_place(p); }
+
+static void thin_to(point p)
 {
-    const point v[2] = { g.p, p };
-    thin_piece(v, 2, PGX_DRAW_THIN_LINE);
+    const point from = g.p;
     g.p = p;
+    if (!thin_quads()) {
+        thin_piece((const point[2]){ from, p }, 2, PGX_DRAW_THIN_LINE);
+        return;
+    }
+
+    /* Straight lines of shapes that are not smooth are quads as in the original library. */
+    const float dx = p.x - from.x, dy = p.y - from.y, l = near_length(dx, dy);
+    if (!(l > 0)) return;
+    const float nx = -0.5f * dy / l, ny = 0.5f * dx / l;
+    float v[24] = { from.x + nx, from.y + ny, p.x + nx, p.y + ny, p.x - nx, p.y - ny, from.x - nx, from.y - ny };
+    place(v, 4, 0);
 }
+
+static void thin_line(point p) { thin_to(thin_place(p)); }
 
 static void thin_quad(point a, point e)
 {
+    a = thin_place(a);
+    e = thin_place(e);
     const point v[3] = { g.p, a, e };
     thin_piece(v, 3, PGX_DRAW_THIN_QUADRATIC);
     g.p = e;
@@ -2309,6 +2352,9 @@ static void thin_quad(point a, point e)
 
 static void thin_cubic(point a, point b, point e)
 {
+    a = thin_place(a);
+    b = thin_place(b);
+    e = thin_place(e);
     const point v[4] = { g.p, a, b, e };
     thin_piece(v, 4, PGX_DRAW_THIN_CUBIC);
     g.p = e;
@@ -2316,7 +2362,7 @@ static void thin_cubic(point a, point b, point e)
 
 static void thin_close(void)
 {
-    if (g.p.x != g.start.x || g.p.y != g.start.y) thin_line(g.start);
+    if (g.p.x != g.start.x || g.p.y != g.start.y) thin_to(g.start);
 }
 
 static void add_thin(const pgx_v_shape *s, const float *m)
@@ -2324,7 +2370,7 @@ static void add_thin(const pgx_v_shape *s, const float *m)
     static const sink k = { thin_move, thin_line, thin_quad, thin_cubic, thin_close };
     if (pgx_i_dev.vg && !pgx_v.dashes && !g.cut && affine(m)) {
         take_matrix(m);
-        vertex_matrix(m);
+        if (!thin_quads()) vertex_matrix(m);
         if (!walk(s, &k)) pgx_v_error(PGX_VG_ERR_INVALID_VERTEX_DATA);
         pgx_i_set(PGX_REG_VERTEX_MODE, 1);
         return;
@@ -2361,14 +2407,6 @@ static void direct_program(uint32_t mode, bool opaque)
     pgx_i_factor(fd, 0, 1, &fc, &fa);
     w[n++] = (pgx_word){ LO_OUT, HI_END | HI(1, 1, fc & 15, fc >> 4, source, 0, 2, 1, fa, source, 0) };   /* + target * factor */
     pgx_i_code(CODE_PRELOAD(0, 1, 1) | CODE(pgx_i_program(w, n)));
-}
-
-static uint32_t scale_all(uint32_t c, float k)
-{
-    uint32_t r = 0;
-    for (int i = 0; i < 32; i += 8) r |= (uint32_t)((float)(c >> i & 255) * k) << i;
-
-    return r;
 }
 
 /* The original library paints one colour without stencil if the lines are thin, or if it does no harm that pieces overlap.
@@ -2449,87 +2487,189 @@ uint32_t pgx_v_draw(const pgx_v_shape *s, const float *box, const float *m, cons
 }
 
 /* Quad without stencil */
-static uint32_t draw_quad(const point *v, const float *box, const float *m, const pgx_v_paint *q)
-{
-    uint32_t old = pgx_v.error;
-    pgx_v.error = 0;
-    if (start_direct(box, m, 0, q, 1)) { piece(v, 4, PGX_AA_ALL); leave(); }
-    return result(old);
-}
 
-/* Rounded rectangle or ellipse without stencil: strips over the full width, as in pgx_draw.c, but turned and distorted by the matrix */
-typedef struct {
-    float    mx, my;                    /* middle axis at height 0, after the matrix */
-    float    kx, ky, wx, wy;            /* steps along the height and along half the width */
-    float    q[8];                      /* corners: the start on the left, the end on the left, the end on the right, the start on the right */
-    uint32_t cmd, first;                /* smooth sides; smooth start */
-    bool     begun, linked, odd;
-} rounded;
+/* Shapes without stencil, in the pieces of the original library */
+typedef enum shape_kind_e { SHAPE_DISC, SHAPE_CIRCLE, SHAPE_ELLIPSE, SHAPE_ROUNDED, SHAPE_RING, SHAPE_QUAD, SHAPE_FRAME, SHAPE_OUTLINE } shape_kind_t;
 
-/* a piece that cannot take over the corners of the one before */
-static void rounded_piece(rounded *r, bool last)
-{
-    if (r->begun) {
-        float v[24];
-        pgx_i_copy(v, r->q, sizeof r->q);
-        place(v, 4, (r->cmd & PGX_AA_ALL) | r->first | (last ? g.aa & PGX_AA_E1 : 0));
-        r->first = 0;
-        r->linked = g.near;
-        r->odd = false;
-    }
-    r->begun = true;
-    r->q[0] = r->q[2]; r->q[1] = r->q[3];
-    r->q[6] = r->q[4]; r->q[7] = r->q[5];
-}
+static PGX_THREAD_LOCAL struct {
+    shape_kind_t kind;
+    float        x, y, w, h;            /* the middle of round shapes, the upper left corner of a rounded rectangle */
+    float        rx, ry;
+    float        from, to;              /* angles of a ring */
+    float        width;
+    uint8_t      cap0, cap1;
+    const point *corners;               /* of a quad */
+    const pgx_v_shape *path;            /* of an outline */
+    const float *matrix;
+    bool         thin;
+    bool         closed;                /* ring */
+} shape;
 
-/* the outline has half the width dx at this height */
-PGX_INLINE void rounded_level(rounded *r, float level, float dx, bool last)
+#define ROUND 0.55228f          /* where the control points of a quarter of a circle are, with the digits of the original library */
+
+/* a quarter of an ellipse from a to e, seen from its middle o; c: the corner of the rectangle around it */
+static void quarter(point o, point a, point c, point e)
 {
-    const float px = r->mx + r->kx * level, py = r->my + r->ky * level, ex = r->wx * dx, ey = r->wy * dx;
-    if (r->linked) {
-        uint32_t *p = pgx_i_room(10);
-        r->odd = !r->odd;
-        if (p) pgx_i_end(pgx_i_strip_words(p, r->odd, px - ex, py - ey, px + ex, py + ey, r->cmd | (last ? g.aa & (r->odd ? PGX_AA_E3 : PGX_AA_E1) : 0)));
+    const float k = ROUND;
+    const point b = { a.x + k * (c.x - a.x), a.y + k * (c.y - a.y) }, d = { e.x + k * (c.x - e.x), e.y + k * (c.y - e.y) };
+    const point m = moved(o), p0 = moved(a), p1 = moved(b), p2 = moved(d), p3 = moved(e);
+
+    if (pgx_i_dev.vg) {
+        pgx_i_set(PGX_REG_FAN_X, (uint32_t)pgx_i_fx(m.x));
+        pgx_i_set(PGX_REG_FAN_Y, (uint32_t)pgx_i_fx(m.y));
+        POLY(4, PGX_DRAW_FAN_CUBIC | (g.aa & PGX_AA_E0), p0.x, p0.y, p1.x, p1.y, p2.x, p2.y, p3.x, p3.y);
         return;
     }
-    r->q[2] = px - ex; r->q[3] = py - ey;
-    r->q[4] = px + ex; r->q[5] = py + ey;
-    rounded_piece(r, last);
+
+    fan_to_start(m);
+    halve_cubic(p0, p1, p2, p3, 0);
 }
 
-static uint32_t draw_rounded(float x, float y, float w, float h, float rx, float ry, const float *box, const float *m, const pgx_v_paint *q)
+static void ellipse_pieces(void)
+{
+    const point o = { shape.x, shape.y };
+    const float x0 = o.x - shape.rx, x1 = o.x + shape.rx, y0 = o.y - shape.ry, y1 = o.y + shape.ry;
+    const point right = { x1, o.y }, bottom = { o.x, y1 }, left = { x0, o.y }, top = { o.x, y0 };
+
+    quarter(o, right, (point){ x1, y1 }, bottom);
+    quarter(o, bottom, (point){ x0, y1 }, left);
+    quarter(o, left, (point){ x0, y0 }, top);
+    quarter(o, top, (point){ x1, y0 }, right);
+}
+
+static void rounded_pieces(void)
+{
+    const float x0 = shape.x, x1 = x0 + shape.rx, x3 = x0 + shape.w, x2 = x3 - shape.rx;
+    const float y0 = shape.y, y1 = y0 + shape.ry, y3 = y0 + shape.h, y2 = y3 - shape.ry;
+    const point a = { x1, y1 }, b = { x2, y1 }, c = { x2, y2 }, d = { x1, y2 };         /* the middles of the corners */
+    const point top[4] = { { x1, y0 }, { x2, y0 }, b, a }, right[4] = { { x3, y1 }, { x3, y2 }, c, b };
+    const point bottom[4] = { { x2, y3 }, { x1, y3 }, d, c }, left[4] = { { x0, y2 }, { x0, y1 }, a, d };
+    const point middle_[4] = { a, b, c, d };
+
+    quarter(a, left[1], (point){ x0, y0 }, top[0]);
+    piece(top, 4, PGX_AA_E0);
+    quarter(b, top[1], (point){ x3, y0 }, right[0]);
+    piece(right, 4, PGX_AA_E0);
+    quarter(c, right[1], (point){ x3, y3 }, bottom[0]);
+    piece(bottom, 4, PGX_AA_E0);
+    quarter(d, bottom[1], (point){ x0, y3 }, left[0]);
+    piece(left, 4, PGX_AA_E0);
+    piece(middle_, 4, 0);
+}
+
+/* outline of a rectangle: the sides, then the corners, whatever joins have been set */
+static void frame_pieces(void)
+{
+    const float h = 0.5f * shape.width, x0 = shape.x, y0 = shape.y, x1 = x0 + shape.w, y1 = y0 + shape.h;
+    const float l = x0 - h, li = x0 + h, ri = x1 - h, r = x1 + h, t = y0 - h, ti = y0 + h, bi = y1 - h, b = y1 + h;
+    const point v[8][4] = {
+        { { li, t }, { ri, t }, { ri, ti }, { li, ti } }, { { r, ti }, { r, bi }, { ri, bi }, { ri, ti } },
+        { { ri, b }, { li, b }, { li, bi }, { ri, bi } }, { { l, bi }, { l, ti }, { li, ti }, { li, bi } },
+        { { l, ti }, { l, t }, { li, t }, { li, ti } }, { { ri, t }, { r, t }, { r, ti }, { ri, ti } },
+        { { r, bi }, { r, b }, { ri, b }, { ri, bi } }, { { li, b }, { l, b }, { l, bi }, { li, bi } }
+    };
+
+    for (int i = 0; i < 8; i++) piece(v[i], 4, i < 4 ? LONG_SIDES : PGX_AA_E0 | PGX_AA_E1);
+}
+
+static void ring_cap(float angle, int kind, bool end)
+{
+    const float h = 0.5f * pgx_i_maxf(shape.width, 1), co = pgx_cos(angle), si = pgx_sin(angle);
+    const point p = { shape.x + shape.rx * co, shape.y + shape.rx * si };
+    const segment_t s = { .a = p, .b = p, .d = { -si, co }, .n = { -si * h, co * h } };
+    pen.h = h;
+    cap(p, &s, end, kind);
+}
+
+/* Where there is a cap, the end of the ring is not smooth. */
+static void ring_pieces(void)
+{
+    const bool start = shape.cap0 == PGX_VG_CAP_BUTT, end = shape.cap1 == PGX_VG_CAP_BUTT;
+
+    if (shape.cap0 == PGX_VG_CAP_ROUND) ring_cap(shape.from, shape.cap0, false);
+    if (shape.cap1 == PGX_VG_CAP_ROUND) ring_cap(shape.to, shape.cap1, true);
+    if (shape.to > shape.from) pgx_i_arc(shape.x, shape.y, shape.rx, shape.width, shape.from, shape.to, start, end, g.aa != 0);
+}
+
+/* A conical gradient has its own matrix in each quadrant, so the ring is divided there. The original library takes the number of parts from
+   the angle, and the last part is missing if the ring touches one quadrant more. The exact conical gradient does not have that. */
+static void ring_quadrants(const pgx_v_paint *q, bool closed)
+{
+    const bool start = shape.cap0 == PGX_VG_CAP_BUTT, end = shape.cap1 == PGX_VG_CAP_BUTT;
+    int quadrant = pgx_i_floor(shape.from / 90);
+    float from = shape.from;
+
+    quadrant_matrix(q, quadrant & 3);
+    if (shape.cap0 == PGX_VG_CAP_ROUND) ring_cap(from, shape.cap0, false);
+
+    const float turn = PGX_PI / 180, span = shape.to * turn - shape.from * turn;       /* rounded like there */
+    for (int n = closed ? 5 : (int)(span / (90 * turn)) + 1; n > 0 && from < shape.to; n--) {
+        const float to = pgx_i_minf(90 * (float)(quadrant + 1), shape.to);
+        quadrant_matrix(q, quadrant & 3);
+        pgx_i_arc(shape.x, shape.y, shape.rx, shape.width, from, to, start, end, g.aa != 0);
+        from = to;
+        quadrant++;
+    }
+
+    if (shape.cap1 != PGX_VG_CAP_ROUND) return;
+    quadrant_matrix(q, pgx_i_floor(shape.to / 90) & 3);
+    ring_cap(shape.to, shape.cap1, true);
+}
+
+static bool only_moves(const float *m) { return m[0] == 1 && m[1] == 0 && m[3] == 0 && m[4] == 1; }
+
+static void shape_pieces(void)
+{
+    const point p = { shape.x + g.m[2], shape.y + g.m[5] };
+
+    switch (shape.kind) {
+    case SHAPE_DISC:
+        pgx_i_plain_disc(p.x, p.y, shape.rx, g.aa != 0);
+        break;
+    case SHAPE_CIRCLE:
+        pgx_i_ring(p.x, p.y, shape.rx, shape.width, g.aa != 0);
+        break;
+    case SHAPE_ELLIPSE:
+        ellipse_pieces();
+        break;
+    case SHAPE_ROUNDED:
+        rounded_pieces();
+        break;
+    case SHAPE_RING:
+        ring_pieces();
+        break;
+    case SHAPE_FRAME:
+        frame_pieces();
+        break;
+    case SHAPE_OUTLINE:
+        pen.outline = true;
+        if (shape.thin) add_thin(shape.path, shape.matrix);
+        else {
+            pen.placed = !only_moves(shape.matrix);
+            pen.seamless = shape.path->seg[2] == PGX_VG_PRIM_BEZIER_CUBIC;  /* an ellipse; a rounded rectangle has a line there */
+            stroke(shape.path, shape.matrix, shape.width);
+            pen.placed = pen.seamless = false;
+        }
+        pen.outline = false;
+        break;
+    case SHAPE_QUAD:
+        piece(shape.corners, 4, PGX_AA_ALL);
+        break;
+    }
+}
+
+static uint32_t draw_shape(const float *box, const float *m, float grow, const pgx_v_paint *q, float alpha)
 {
     const uint32_t old = pgx_v.error;
     pgx_v.error = 0;
-    if (!start_direct(box, m, 0, q, 1)) return result(old);
+    if (!start_direct(box, m, grow, q, alpha)) return result(old);
 
-    /* n steps in a quarter, the angle st each; the outline runs through the middle between corners and chords */
-    const float size = pgx_i_maxf(rx, ry) * largest_scale(m);
-    const int n = pgx_i_max(1, pgx_i_ceil(0.5553604f * pgx_i_sqrt(size / g.tol) - 0.5f));       /* pi / (4 sqrt(2)) */
-    const float st = 3.14159265f / (float)(2 * n + 1), sh = pgx_i_sin_r(0.5f * st), ch = pgx_i_cos_r(0.5f * st), sd = 2 * sh * ch, cd = 1 - 2 * sh * sh, k = 1.5f - 0.5f * ch;
-    const float cx = x + 0.5f * w, a = 0.5f * w - rx, kx = rx * k, ky = ry * k, top = y + ry, bottom = y + h - ry;
-    rounded r = { .mx = m[0] * cx + m[2], .my = m[3] * cx + m[5], .kx = m[1], .ky = m[4], .wx = m[0], .wy = m[3],
-                  .cmd = PGX_DRAW_QUAD | (g.aa & (PGX_AA_E0 | PGX_AA_E2)), .first = g.aa & PGX_AA_E3 };
-
-    float s = sh, c = ch;
-    rounded_level(&r, y, a + kx * s, false);
-    for (int i = 1; i < n; i++) {
-        const float z = c * cd - s * sd;
-        s = s * cd + c * sd;
-        c = z;
-        rounded_level(&r, top - ky * c, a + kx * s, false);
-    }
-
-    rounded_level(&r, top, a + rx, false);
-    if (h > 2.0001f * ry) rounded_level(&r, bottom, a + rx, false);
-
-    for (int i = n - 1; i > 0; i--) {
-        rounded_level(&r, bottom + ky * c, a + kx * s, false);
-        const float z = c * cd + s * sd;
-        s = s * cd - c * sd;
-        c = z;
-    }
-    rounded_level(&r, y + h, a + kx * sh, true);
+    g.direct = true;
+    g.linked = g.inverting = false;
+    if (q->type != PGX_VG_PAINT_GRAD_CONICAL) shape_pieces();
+    else if (shape.kind == SHAPE_RING) ring_quadrants(q, shape.closed);
+    else draw_quadrants(q, shape_pieces);
+    g.direct = false;
 
     leave();
     return result(old);
@@ -2537,7 +2677,7 @@ static uint32_t draw_rounded(float x, float y, float w, float h, float rx, float
 
 static bool paints_directly(const float *m, const pgx_v_paint *q, const float *box)
 {
-    if (pgx_v.masking || !affine(m) || !simple_blend(q, 1) || !q || q->type == PGX_VG_PAINT_GRAD_CONICAL) return false;
+    if (pgx_v.masking || !affine(m) || !simple_blend(q, 1) || !q || (q->type == PGX_VG_PAINT_GRAD_CONICAL && q->exact)) return false;
 
     /* no coordinates that would have to be cut */
     const float w = 0.5f * (box[2] - box[0]), h = 0.5f * (box[3] - box[1]), x = box[0] + w, y = box[1] + h;
@@ -2547,6 +2687,22 @@ static bool paints_directly(const float *m, const pgx_v_paint *q, const float *b
     return far_x < GUARD && far_y < GUARD;
 }
 static bool direct(const float *m, const pgx_v_paint *q, const float *box) { return pgx_v.rule != PGX_VG_STROKE && paints_directly(m, q, box); }
+
+/* The best quality goes through the stencil for all but rectangles. */
+static bool fills_directly(const float *m, const pgx_v_paint *q, const float *box)
+{
+    return !(pgx_v.quality & PGX_VG_QUALITY_MAXIMUM) && direct(m, q, box);
+}
+
+
+static void round_shape(shape_kind_t kind, float x, float y, float rx, float ry)
+{
+    shape.kind = kind;
+    shape.x = x;
+    shape.y = y;
+    shape.rx = rx;
+    shape.ry = ry;
+}
 
 uint32_t pgx_vg_draw_path(PGX_VG_PATH_HANDLE path, PGX_VG_PAINT_HANDLE paint_)
 {
@@ -2567,6 +2723,34 @@ uint32_t pgx_vg_draw_path_perspective(PGX_VG_PATH_HANDLE path, PGX_VG_PAINT_HAND
     return error;
 }
 
+/* Outlines of the shapes with their own functions need the stencil only for a translucent colour that would be mixed twice where
+   pieces overlap. */
+static bool strokes_directly(const float *m, const pgx_v_paint *q, const float *box, bool overlaps, bool *thin, float *alpha)
+{
+    if (pgx_v.exact_thin || !paints_directly(m, q, box)) return false;
+
+    *thin = pgx_v_thin(m, pgx_v.width, alpha);
+    if (!*thin) *alpha = 1;
+
+    const bool clear = q->type == PGX_VG_PAINT_COLOR && q->color >> 24 != 255;
+    return *thin || !overlaps || !clear || (pgx_v.blend & 0xf0f) != PGX_BL_SRC_OVER;
+}
+
+/* A path that is the outline of one of the shapes. Without stencil the original library uses the join only at the start of a rounded
+   rectangle, as everything else meets without corners, and it transforms the points before it divides the curves. */
+static uint32_t draw_outline(const pgx_v_shape *s, const float *box, const float *m, const pgx_v_paint *q, bool overlaps)
+{
+    float alpha;
+    if (!strokes_directly(m, q, box, overlaps, &shape.thin, &alpha)) return pgx_v_draw(s, box, m, q, PGX_VG_STROKE);
+
+    shape.kind = SHAPE_OUTLINE;
+    shape.path = s;
+    shape.matrix = m;
+    shape.width = pgx_v.width;
+
+    return draw_shape(box, m, pgx_v_stroke_grow(pgx_v.width), q, alpha);
+}
+
 uint32_t pgx_vg_draw_line(float x1, float y1, float x2, float y2, pgx_matrix3x3_t m, PGX_VG_PAINT_HANDLE q)
 {
     static const uint8_t seg[2] = { PGX_VG_PRIM_MOVE, PGX_VG_PRIM_LINE };
@@ -2575,7 +2759,11 @@ uint32_t pgx_vg_draw_line(float x1, float y1, float x2, float y2, pgx_matrix3x3_
     float t[9];
     if (!q) return pgx_v_error(PGX_VG_ERR_BAD_HANDLE);
     pgx_v_total(m ? &m[0][0] : 0, t);
-    return pgx_v_draw(&s, box, t, q, PGX_VG_STROKE);
+
+    /* With other ends the original library takes it for any other path. */
+    if (pgx_v.cap0 != PGX_VG_CAP_BUTT || pgx_v.cap1 != PGX_VG_CAP_BUTT) return pgx_v_draw(&s, box, t, q, PGX_VG_STROKE);
+
+    return draw_outline(&s, box, t, q, false);
 }
 
 uint32_t pgx_vg_draw_rect(float x, float y, float w, float h, pgx_matrix3x3_t m, PGX_VG_PAINT_HANDLE q)
@@ -2589,8 +2777,21 @@ uint32_t pgx_vg_draw_rect(float x, float y, float w, float h, pgx_matrix3x3_t m,
     pgx_v_total(m ? &m[0][0] : 0, t);
     if (direct(t, q, box)) {
         const point v[4] = { { x, y }, { x + w, y }, { x + w, y + h }, { x, y + h } };
-        return draw_quad(v, box, t, q);
+        shape.kind = SHAPE_QUAD;
+        shape.corners = v;
+        return draw_shape(box, t, 0, q, 1);
     }
+
+    if (pgx_v.rule == PGX_VG_STROKE && paints_directly(t, q, box)) {
+        float alpha = 1;
+        const bool thin = pgx_v_thin(t, pgx_v.width, &alpha);
+        round_shape(SHAPE_FRAME, x, y, 0, 0);
+        shape.w = w;
+        shape.h = h;
+        shape.width = pgx_v.width;
+        return draw_shape(box, t, 0.5f * shape.width + 1, q, thin ? alpha : 1);
+    }
+
     return pgx_v_draw(&s, box, t, q, pgx_v.rule);
 }
 
@@ -2604,55 +2805,143 @@ uint32_t pgx_vg_draw_rounded_rect(float x, float y, float w, float h, float rx, 
     if (rx <= 0 || ry <= 0) return pgx_vg_draw_rect(x, y, w, h, m, q);
     const float box[4] = { x, y, x + w, y + h };
     pgx_v_total(m ? &m[0][0] : 0, t);
-    const bool simple = direct(t, q, box);
-    if (simple) return draw_rounded(x, y, w, h, rx, ry, box, t, q);
-    /* four cubic curves; their distance from the ellipse is 0.03 % of the radius at most */
-    static const uint8_t seg[10] = { PGX_VG_PRIM_MOVE, PGX_VG_PRIM_HLINE, PGX_VG_PRIM_BEZIER_CUBIC, PGX_VG_PRIM_VLINE, PGX_VG_PRIM_BEZIER_CUBIC, PGX_VG_PRIM_HLINE, PGX_VG_PRIM_BEZIER_CUBIC,
-                                     PGX_VG_PRIM_VLINE, PGX_VG_PRIM_BEZIER_CUBIC, PGX_VG_PRIM_CLOSE };
-    const float kx = 0.44771525f * rx, ky = 0.44771525f * ry, xr = x + w, yb = y + h;
-    const float d[30] = { x + rx, y, xr - rx, xr - kx, y, xr, y + ky, xr, y + ry, yb - ry, xr, yb - ky, xr - kx, yb, xr - rx, yb, x + rx, x + kx, yb, x, yb - ky, x, yb - ry, y + ry, x, y + ky, x + kx, y, x + rx, y };
-    const pgx_v_shape s = { seg, 10, d, 30, 1, 1, 0, 0 };
+    if (fills_directly(t, q, box)) {
+        shape.kind = SHAPE_ROUNDED;
+        shape.x = x;
+        shape.y = y;
+        shape.w = w;
+        shape.h = h;
+        shape.rx = rx;
+        shape.ry = ry;
+        return draw_shape(box, t, 0, q, 1);
+    }
+
+    static const uint8_t seg[9] = { PGX_VG_PRIM_MOVE, PGX_VG_PRIM_BEZIER_CUBIC, PGX_VG_PRIM_HLINE, PGX_VG_PRIM_BEZIER_CUBIC, PGX_VG_PRIM_VLINE, PGX_VG_PRIM_BEZIER_CUBIC,
+                                     PGX_VG_PRIM_HLINE, PGX_VG_PRIM_BEZIER_CUBIC, PGX_VG_PRIM_CLOSE };
+    const float kx = ROUND * rx, ky = ROUND * ry, xr = x + w, yb = y + h, x1 = x + rx, x2 = x + (w - rx), y1 = y + ry, y2 = y + (h - ry);
+    const float d[29] = { x, y1, x, y1 - ky, x1 - kx, y, x1, y, x2, x2 + kx, y, xr, y1 - ky, xr, y1, y2, xr, y2 + ky, x2 + kx, yb, x2, yb, x1, x1 - kx, yb, x, y2 + ky, x, y2 };
+    const pgx_v_shape s = { seg, 9, d, 29, 1, 1, 0, 0 };
+    if (pgx_v.rule == PGX_VG_STROKE) return draw_outline(&s, box, t, q, true);
+
     return pgx_v_draw(&s, box, t, q, pgx_v.rule);
+}
+
+static uint32_t ellipse(float cx, float cy, float rx, float ry, const float *m, const pgx_v_paint *q)
+{
+    /* from the right end clockwise, which matters for dashes */
+    static const uint8_t seg[6] = { PGX_VG_PRIM_MOVE, PGX_VG_PRIM_BEZIER_CUBIC, PGX_VG_PRIM_BEZIER_CUBIC, PGX_VG_PRIM_BEZIER_CUBIC, PGX_VG_PRIM_BEZIER_CUBIC, PGX_VG_PRIM_CLOSE };
+    const float kx = ROUND * rx, ky = ROUND * ry, box[4] = { cx - rx, cy - ry, cx + rx, cy + ry };
+    const float d[26] = { cx + rx, cy, cx + rx, cy + ky, cx + kx, cy + ry, cx, cy + ry, cx - kx, cy + ry, cx - rx, cy + ky, cx - rx, cy,
+                          cx - rx, cy - ky, cx - kx, cy - ry, cx, cy - ry, cx + kx, cy - ry, cx + rx, cy - ky, cx + rx, cy };
+    const pgx_v_shape s = { seg, 6, d, 26, 1, 1, 0, 0 };
+
+    if (fills_directly(m, q, box)) {
+        round_shape(SHAPE_ELLIPSE, cx, cy, rx, ry);
+        return draw_shape(box, m, 0, q, 1);
+    }
+
+    if (pgx_v.rule == PGX_VG_STROKE) return draw_outline(&s, box, m, q, true);
+
+    return pgx_v_draw(&s, box, m, q, pgx_v.rule);
 }
 
 uint32_t pgx_vg_draw_ellipse(float cx, float cy, float rx, float ry, pgx_matrix3x3_t m, PGX_VG_PAINT_HANDLE q)
 {
-    if (!(rx > 0) || !(ry > 0)) return pgx_v_error(PGX_VG_ERR_INVALID_ARGUMENTS);
-    if (pgx_v.rule != PGX_VG_STROKE) return pgx_vg_draw_rounded_rect(cx - rx, cy - ry, 2 * rx, 2 * ry, rx, ry, m, q);
-    /* from the right end clockwise, which matters for dashes */
-    static const uint8_t seg[6] = { PGX_VG_PRIM_MOVE, PGX_VG_PRIM_BEZIER_CUBIC, PGX_VG_PRIM_BEZIER_CUBIC, PGX_VG_PRIM_BEZIER_CUBIC, PGX_VG_PRIM_BEZIER_CUBIC, PGX_VG_PRIM_CLOSE };
-    const float kx = 0.55228475f * rx, ky = 0.55228475f * ry, box[4] = { cx - rx, cy - ry, cx + rx, cy + ry };
-    const float d[26] = { cx + rx, cy, cx + rx, cy + ky, cx + kx, cy + ry, cx, cy + ry, cx - kx, cy + ry, cx - rx, cy + ky, cx - rx, cy,
-                          cx - rx, cy - ky, cx - kx, cy - ry, cx, cy - ry, cx + kx, cy - ry, cx + rx, cy - ky, cx + rx, cy };
-    const pgx_v_shape s = { seg, 6, d, 26, 1, 1, 0, 0 };
     float t[9];
     if (!q) return pgx_v_error(PGX_VG_ERR_BAD_HANDLE);
+    if (!(rx > 0) || !(ry > 0)) return pgx_v_error(PGX_VG_ERR_INVALID_ARGUMENTS);
+
     pgx_v_total(m ? &m[0][0] : 0, t);
-    return pgx_v_draw(&s, box, t, q, PGX_VG_STROKE);
+    return ellipse(cx, cy, rx, ry, t, q);
 }
-uint32_t pgx_vg_draw_circle(float cx, float cy, float r, pgx_matrix3x3_t m, PGX_VG_PAINT_HANDLE q) { return pgx_vg_draw_ellipse(cx, cy, r, r, m, q); }
+
+uint32_t pgx_vg_draw_circle(float cx, float cy, float r, pgx_matrix3x3_t m, PGX_VG_PAINT_HANDLE paint_)
+{
+    const pgx_v_paint *q = paint_;
+    float t[9], alpha = 1;
+    if (!q) return pgx_v_error(PGX_VG_ERR_BAD_HANDLE);
+    if (!(r > 0)) return pgx_v_error(PGX_VG_ERR_INVALID_ARGUMENTS);
+
+    pgx_v_total(m ? &m[0][0] : 0, t);
+    if (!only_moves(t)) return ellipse(cx, cy, r, r, t, q);
+
+    const float box[4] = { cx - r, cy - r, cx + r, cy + r };
+    if (fills_directly(t, q, box)) {
+        round_shape(SHAPE_DISC, cx, cy, r, r);
+        return draw_shape(box, t, 0, q, 1);
+    }
+
+    bool thin;
+    const bool clear = q->type == PGX_VG_PAINT_COLOR && q->color >> 24 != 255 && (pgx_v.blend & 0xf0f) == PGX_BL_SRC_OVER;
+    if (pgx_v.rule == PGX_VG_STROKE && !pgx_v.dashes && !clear && strokes_directly(t, q, box, true, &thin, &alpha)) {
+        round_shape(SHAPE_CIRCLE, cx, cy, r, r);
+        shape.width = pgx_v.width;
+        return draw_shape(box, t, 0.5f * pgx_i_maxf(shape.width, 1), q, alpha);
+    }
+
+    return ellipse(cx, cy, r, r, t, q);
+}
+
+/* Is the gap of a ring not wider than its line? For the original library it is closed then. */
+static bool ring_closed(float r, float width, float span)
+{
+    return span >= 360 || (span > 180 && 2 * r * pgx_sin(0.5f * (360 - span)) <= pgx_i_maxf(width, 1));
+}
 
 static uint32_t ring(float cx, float cy, float r, float a0, float a1, const pgx_v_paint *q, int cap0, int cap1)
 {
-    float w = pgx_v.width, t[9];
+    float t[9], alpha;
     if (!q) return pgx_v_error(PGX_VG_ERR_BAD_HANDLE);
     if (!(r > 0)) return pgx_v_error(PGX_VG_ERR_INVALID_ARGUMENTS);
-    if (!(a1 > a0)) return 0;
-    bool full = a1 - a0 >= 359.999f;                            /* a0 + 360 is rounded */
-    if (full) a1 = a0 + 360;
-    float co0 = pgx_cos(a0), si0 = pgx_sin(a0), co1 = pgx_cos(a1), si1 = pgx_sin(a1), am = 0.5f * (a0 + a1), com = pgx_cos(am), sim = pgx_sin(am);
-    const uint8_t seg[4] = { PGX_VG_PRIM_MOVE, PGX_VG_PRIM_SCWARC, PGX_VG_PRIM_SCWARC, PGX_VG_PRIM_CLOSE };
-    const float d[12] = { cx + r * co0, cy + r * si0, r, r, 0, cx + r * com, cy + r * sim, r, r, 0, cx + r * co1, cy + r * si1 };     /* two arcs, each of 180 degrees at most */
-    const pgx_v_shape s = { seg, full ? 4u : 3u, d, 12, 1, 1, 0, 0 };
-    const float box[4] = { cx - r, cy - r, cx + r, cy + r };
+
+    const float width = pgx_v.width, box[4] = { cx - r, cy - r, cx + r, cy + r };
+    a1 = pgx_i_minf(a1, a0 + 360);
+    const float span = a1 - a0;
+    const bool simple = !(pgx_v.quality & PGX_VG_QUALITY_MAXIMUM) && cap0 != PGX_VG_CAP_SQUARE && cap1 != PGX_VG_CAP_SQUARE;
     pgx_v_total(0, t);
-    uint8_t old0 = pgx_v.cap0, old1 = pgx_v.cap1;
-    size_t dashes = pgx_v.dashes;
-    pgx_v.cap0 = (uint8_t)cap0; pgx_v.cap1 = (uint8_t)cap1; pgx_v.dashes = 0; pgx_v.width = w;
-    uint32_t e = pgx_v_draw(&s, box, t, q, PGX_VG_STROKE);
-    pgx_v.cap0 = old0; pgx_v.cap1 = old1; pgx_v.dashes = dashes;
+
+    shape.closed = ring_closed(r, width, span);
+
+    if ((simple || shape.closed) && only_moves(t) && paints_directly(t, q, box)) {
+        round_shape(SHAPE_RING, cx + t[2], cy + t[5], r, r);
+        shape.from = a0;
+        shape.to = pgx_i_maxf(a0, a1);                          /* backwards there are only the caps */
+        shape.width = width;
+        shape.cap0 = (uint8_t)cap0;
+        shape.cap1 = (uint8_t)cap1;
+        if (!pgx_v_thin(t, width, &alpha) || q->type != PGX_VG_PAINT_COLOR) alpha = 1;
+        return draw_shape(box, t, width + 1, q, alpha);
+    }
+
+    if (!(a1 > a0)) return 0;
+
+    /* arcs of 90 degrees and the rest */
+    static const uint8_t seg[7] = { PGX_VG_PRIM_MOVE, PGX_VG_PRIM_SCWARC, PGX_VG_PRIM_SCWARC, PGX_VG_PRIM_SCWARC, PGX_VG_PRIM_SCWARC, PGX_VG_PRIM_SCWARC };
+    float d[2 + 5 * 5] = { cx + r * pgx_cos(a0), cy + r * pgx_sin(a0) };
+    size_t n = 0;
+    for (float a = a0; n < 5 && a1 - a > 1e-3f; n++) {
+        a = pgx_i_minf(a + 90, a1);
+        float *w = d + 2 + 5 * n;
+        w[0] = w[1] = r;
+        w[2] = 0;
+        w[3] = cx + r * pgx_cos(a);
+        w[4] = cy + r * pgx_sin(a);
+    }
+    const pgx_v_shape s = { seg, n + 1, d, 2 + 5 * n, 1, 1, 0, 0 };
+
+    const uint8_t old0 = pgx_v.cap0, old1 = pgx_v.cap1;
+    const size_t dashes = pgx_v.dashes;
+    pgx_v.cap0 = (uint8_t)cap0;
+    pgx_v.cap1 = (uint8_t)cap1;
+    pgx_v.dashes = 0;
+    const uint32_t e = pgx_v_draw(&s, box, t, q, PGX_VG_STROKE);
+    pgx_v.cap0 = old0;
+    pgx_v.cap1 = old1;
+    pgx_v.dashes = dashes;
+
     return e;
 }
+
 uint32_t pgx_vg_draw_ring(float cx, float cy, float r, float a0, float a1, PGX_VG_PAINT_HANDLE q) { return ring(cx, cy, r, a0, a1, q, pgx_v.cap0, pgx_v.cap1); }
 uint32_t pgx_vg_draw_ring_generic(float cx, float cy, float r, float a0, float a1, PGX_VG_PAINT_HANDLE q, uint8_t caps)
 {

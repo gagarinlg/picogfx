@@ -442,6 +442,7 @@ static void disc(float x, float y, float r, bool smooth, bool fine)
 }
 
 void pgx_i_disc(float x, float y, float r, bool fine) { disc(x, y, r, true, fine); }
+void pgx_i_plain_disc(float x, float y, float r, bool smooth) { disc(x, y, r, smooth, false); }
 
 void pgx_raster_circle(float x, float y, float r)
 {
@@ -669,6 +670,12 @@ static void open_arc(float x, float y, float r, float w, float a, float b, uint3
     const float span = fabsf(b - a);
     if (!(span > 0)) return;
     arc(x, y, r, w, a, b, pgx_i_minf(span, 7200), aa, first, last);
+}
+
+void pgx_i_ring(float x, float y, float r, float w, bool smooth) { ring(x, y, r, w, smooth); }
+void pgx_i_arc(float x, float y, float r, float w, float a, float b, bool first, bool last, bool smooth)
+{
+    open_arc(x, y, r, w, a, b, smooth ? SIDES : state_edges(), smooth && first, smooth && last);
 }
 
 void pgx_raster_stroked_circle(float x, float y, float r, float w)    { ring(x, y, r, w, 0); }

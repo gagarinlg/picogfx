@@ -245,6 +245,9 @@ void pgx_i_copy(void *to, const void *from, size_t bytes);
 void pgx_i_clear(void *to, size_t bytes);
 
 void pgx_i_disc(float x, float y, float r, bool fine);         /* smooth circle; fine: with small steps even if it is small */
+void pgx_i_plain_disc(float x, float y, float r, bool smooth);
+void pgx_i_ring(float x, float y, float r, float w, bool smooth);
+void pgx_i_arc(float x, float y, float r, float w, float a, float b, bool first, bool last, bool smooth);     /* first, last: these ends are smooth */
 
 /* a matrix; d and s may be the same */
 PGX_INLINE void pgx_i_copy9(float *d, const float *s)
