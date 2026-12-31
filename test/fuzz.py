@@ -17,6 +17,7 @@ P, S = i(-10, 130), i(0, 90)
 p, s = f(-10, 130), f(0.5, 60)
 deg = i(0, 360)
 fdeg = f(0, 360)
+X, XS = i(-10 << 16, 130 << 16), i(1 << 15, 60 << 16)               # 16.16
 # arguments; functions with a colour set it themselves, the others use the raster colour
 CALLS = {
     'fill_circle': (P, P, i(0, 70), C), 'draw_circle': (P, P, i(0, 70), C),
@@ -33,6 +34,7 @@ CALLS = {
     'raster_stroked_circle': (p, p, s, f(0.5, 14)), 'raster_stroked_circle_aa': (p, p, s, f(0.5, 14)),
     'raster_circle': (p, p, s), 'raster_circle_aa': (p, p, s), 'raster_rounded_rect': (P, P, S, S, i(0, 40)), 'raster_line': (P, P, P, P),
     'raster_rect_f': (p, p, s, s), 'raster_triangle_f': (p, p, p, p, p, p), 'raster_quad_f': (p, p, p, p, p, p, p, p),
+    'raster_rect_fx': (X, X, XS, XS), 'raster_triangle_fx': (X, X, X, X, X, X), 'raster_quad_fx': (X, X, X, X, X, X, X, X),
     'blit': (P, P), 'blit_rounded': (P, P, i(0, 40)), 'blit_rect': (P, P, S, S), 'blit_subrect': (P, P, i(1, 64), i(1, 64), i(0, 40), i(0, 40)),
     'blit_rect_fit': (P, P, S, S), 'blit_subrect_fit': (P, P, i(1, 90), i(1, 90), i(0, 40), i(0, 40), i(1, 30), i(1, 30)),
     'blit_rotate_pivot': (p, p, f(0, 64), f(0, 64), fdeg), 'blit_quad_fit': (p, p, p, p, p, p, p, p),

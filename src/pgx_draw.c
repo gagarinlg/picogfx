@@ -118,15 +118,11 @@ void pgx_raster_quad_f_(float x0, float y0, float x1, float y1, float x2, float 
     pgx_raster_quad_f(x0, y0, x1, y1, x2, y2, x3, y3);
 }
 
-#define FX(v) ((float)(v) * (1.0f / 65536.0f))
-void pgx_raster_rect_f(float x, float y, float w, float h) 
+void pgx_raster_rect_f(float x, float y, float w, float h)
 {
     const float v[8] = { x, y, x + w, y, x + w, y + h, x, y + h };
     pgx_i_quad(v, pgx_i.aa);
 }
-void pgx_raster_rect_fx(int x, int y, int w, int h) { pgx_raster_rect_f(FX(x), FX(y), FX(w), FX(h)); }
-void pgx_raster_triangle_fx(int x0, int y0, int x1, int y1, int x2, int y2) { pgx_raster_triangle_f(FX(x0), FX(y0), FX(x1), FX(y1), FX(x2), FX(y2)); }
-void pgx_raster_quad_fx(int x0, int y0, int x1, int y1, int x2, int y2, int x3, int y3) { pgx_raster_quad_f(FX(x0), FX(y0), FX(x1), FX(y1), FX(x2), FX(y2), FX(x3), FX(y3)); }
 
 /* ------------------------------------------------------------------ circles of whole pixels
    Column i (counted from the middle) of the flat part of such a circle is y = round(sqrt(r^2 - (i + 1)^2)) pixels high, as long as
@@ -367,6 +363,41 @@ void pgx_raster_triangle(int x0, int y0, int x1, int y1, int x2, int y2)
 void pgx_raster_quad(int x0, int y0, int x1, int y1, int x2, int y2, int x3, int y3)
 {
     const corner_t v[4] = { whole(x0, y0), whole(x1, y1), whole(x2, y2), whole(x3, y3) };
+    strip(v, 0, pgx_i.aa);
+}
+
+/* > 0: the corners run clockwise on the screen. The difference of two coordinates may need 33 bits. */
+static int64_t turn(int32_t ax, int32_t ay, int32_t bx, int32_t by, int32_t cx, int32_t cy, int32_t dx, int32_t dy)
+{
+    return ((int64_t)bx - ax) * ((int64_t)dy - cy) - ((int64_t)dx - cx) * ((int64_t)by - ay);
+}
+
+static bool culled(int64_t area)
+{
+    return (area > 0 && pgx_i.hidden & PGX_CULL_CW) || (area < 0 && pgx_i.hidden & PGX_CULL_CCW);
+}
+
+void pgx_raster_rect_fx(int x, int y, int w, int h)
+{
+    const int32_t right = (int32_t)((uint32_t)x + (uint32_t)w), bottom = (int32_t)((uint32_t)y + (uint32_t)h);
+    const corner_t v[4] = { { x, y }, { right, y }, { right, bottom }, { x, bottom } };
+    strip(v, 0, pgx_i.aa);
+}
+
+void pgx_raster_triangle_fx(int x0, int y0, int x1, int y1, int x2, int y2)
+{
+    const int64_t area = turn(x0, y0, x1, y1, x0, y0, x2, y2);
+    if (!area || culled(area)) return;
+
+    const corner_t v[3] = { { x0, y0 }, { x1, y1 }, { x2, y2 } };
+    triangle(v, triangle_edges());
+}
+
+void pgx_raster_quad_fx(int x0, int y0, int x1, int y1, int x2, int y2, int x3, int y3)
+{
+    if (pgx_i.hidden && culled(turn(x0, y0, x2, y2, x1, y1, x3, y3))) return;
+
+    const corner_t v[4] = { { x0, y0 }, { x1, y1 }, { x2, y2 }, { x3, y3 } };
     strip(v, 0, pgx_i.aa);
 }
 

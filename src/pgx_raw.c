@@ -54,28 +54,62 @@ void pgx_set_clip2(int32_t x, int32_t y, uint32_t w, uint32_t h)
 uint32_t pgx_supports_clip2(void) { return pgx_reg_read(PGX_REG_CLIP2MAX) != 0; }
 
 /* ------------------------------------------------------------------ matrix */
+/* The drawing functions write all of it anew after this. */
+static void matrix_unknown(void)
+{
+    pgx_i.known[PGX_REG_MATRIX(0) / 128] &= 0x00ffffffu;        /* MM00 to MM21 */
+    pgx_i_drop(PGX_REG_MATRIX(8));
+    pgx_i_drop(PGX_REG_MATMULT);
+    pgx_i.bent = true;
+}
+
 void pgx_set_matrix(const float m[9])
 {
-    /* MM02 last of the rows it may change, 6.4 */
-    static const uint8_t order[9] = { 2, 5, 0, 1, 3, 4, 6, 7, 8 };
-    for (int i = 0; i < 9; i++) pgx_cl_add_cmd(PGX_REG_MATRIX(order[i]), pgx_i_bits(m[order[i]]));
+    uint32_t *p = pgx_i_room(18);
+    if (!p) return;
+
+    /* MM02 before the rows it may change, 6.4 */
+    pgx_i_put(&p, PGX_REG_MATRIX(2), pgx_i_bits(m[2]));
+    pgx_i_put(&p, PGX_REG_MATRIX(5), pgx_i_bits(m[5]));
+    pgx_i_put(&p, PGX_REG_MATRIX(0), pgx_i_bits(m[0]));
+    pgx_i_put(&p, PGX_REG_MATRIX(1), pgx_i_bits(m[1]));
+    pgx_i_put(&p, PGX_REG_MATRIX(3), pgx_i_bits(m[3]));
+    pgx_i_put(&p, PGX_REG_MATRIX(4), pgx_i_bits(m[4]));
+    pgx_i_put(&p, PGX_REG_MATRIX(6), pgx_i_bits(m[6]));
+    pgx_i_put(&p, PGX_REG_MATRIX(7), pgx_i_bits(m[7]));
+    pgx_i_put(&p, PGX_REG_MATRIX(8), pgx_i_bits(m[8]));
+
+    pgx_i_end(p);
+    matrix_unknown();
 }
 
 void pgx_set_matrix_all(const float m[9]) { pgx_set_matrix(m); }
 
 void pgx_set_matrix_translate(float x, float y)
 {
-    pgx_cl_add_cmd(PGX_REG_MATRIX(5), pgx_i_bits(-y));
-    pgx_cl_add_cmd(PGX_REG_MATRIX(2), pgx_i_bits(-x));
+    uint32_t *p = pgx_i_room(4);
+    if (!p) return;
+
+    pgx_i_put(&p, PGX_REG_MATRIX(5), pgx_i_bits(-y));
+    pgx_i_put(&p, PGX_REG_MATRIX(2), pgx_i_bits(-x));
+
+    pgx_i_end(p);
+    matrix_unknown();
 }
 
 void pgx_set_matrix_scale(float x, float y, float w, float h, float src_x, float src_y, float src_w, float src_h)
 {
     const float across = src_w / w, down = src_h / h;
-    pgx_cl_add_cmd(PGX_REG_MATRIX(5), pgx_i_bits(src_y - y * down));
-    pgx_cl_add_cmd(PGX_REG_MATRIX(2), pgx_i_bits(src_x - x * across));
-    pgx_cl_add_cmd(PGX_REG_MATRIX(0), pgx_i_bits(across));
-    pgx_cl_add_cmd(PGX_REG_MATRIX(4), pgx_i_bits(down));
+    uint32_t *p = pgx_i_room(8);
+    if (!p) return;
+
+    pgx_i_put(&p, PGX_REG_MATRIX(5), pgx_i_bits(src_y - y * down));
+    pgx_i_put(&p, PGX_REG_MATRIX(2), pgx_i_bits(src_x - x * across));
+    pgx_i_put(&p, PGX_REG_MATRIX(0), pgx_i_bits(across));
+    pgx_i_put(&p, PGX_REG_MATRIX(4), pgx_i_bits(down));
+
+    pgx_i_end(p);
+    matrix_unknown();
 }
 
 void pgx_set_matmul_ctrl(uint32_t value) { pgx_cl_add_cmd(PGX_REG_MATMULT, value); }
@@ -91,29 +125,45 @@ uint32_t pgx_enable_tiling_2x2(uint32_t enable) { return tiling(enable ? TILES_2
 
 void pgx_set_gradient_fx(int r, int g, int b, int a, int r_dx, int r_dy, int g_dx, int g_dy, int b_dx, int b_dy, int a_dx, int a_dy)
 {
-    const uint32_t start[4] = { (uint32_t)r, (uint32_t)g, (uint32_t)b, (uint32_t)a };
-    const uint32_t steps[8] = { (uint32_t)r_dx, (uint32_t)r_dy, (uint32_t)g_dx, (uint32_t)g_dy,
-                                (uint32_t)b_dx, (uint32_t)b_dy, (uint32_t)a_dx, (uint32_t)a_dy };
+    /* the values are also for the functions that move the start of the gradient */
+    uint32_t *p = pgx_i_room(24);
 
-    for (uint32_t i = 0; i < 4; i++) pgx_i_cmd(PGX_REG_GRAD_START(i), start[i]);
-    for (uint32_t i = 0; i < 8; i++) pgx_i_cmd(PGX_REG_GRAD_DX(0) + 4 * i, steps[i]);
-
-    for (uint32_t c = 0; c < 4; c++) {                          /* for the functions that move the start of the gradient */
-        pgx_i.grad[0][c] = (float)(int32_t)start[c] * (1.0f / 65536);
-        pgx_i.grad[1][c] = (float)(int32_t)steps[2 * c] * (1.0f / 65536);
-        pgx_i.grad[2][c] = (float)(int32_t)steps[2 * c + 1] * (1.0f / 65536);
+#define CHANNEL(c, start, dx, dy) \
+    pgx_i.grad[0][c] = (float)(start) * (1.0f / 65536); \
+    pgx_i.grad[1][c] = (float)(dx) * (1.0f / 65536); \
+    pgx_i.grad[2][c] = (float)(dy) * (1.0f / 65536); \
+    if (p) { \
+        pgx_i_put(&p, PGX_REG_GRAD_START(c), (uint32_t)(start)); \
+        pgx_i_put(&p, PGX_REG_GRAD_DX(c), (uint32_t)(dx)); \
+        pgx_i_put(&p, PGX_REG_GRAD_DY(c), (uint32_t)(dy)); \
     }
+    CHANNEL(0, r, r_dx, r_dy)
+    CHANNEL(1, g, g_dx, g_dy)
+    CHANNEL(2, b, b_dx, b_dy)
+    CHANNEL(3, a, a_dx, a_dy)
+#undef CHANNEL
+
+    if (p) pgx_i_end(p);
     pgx_i.lost &= ~PGX_LOST_GRAD;
 }
 
 /* ------------------------------------------------------------------ programs and constants */
 void pgx_load_frag_shader(const uint32_t *words, int count, uint32_t address)
 {
-    pgx_cl_add_cmd(PGX_REG_IMEM_ADDR, address);
+    if (count < 0) count = 0;
+    uint32_t *p = pgx_i_room(2 + 4 * count);
+    if (!p) return;
+
+    pgx_i_put(&p, PGX_REG_IMEM_ADDR, address);
     for (int i = 0; i < count; i++) {
-        pgx_cl_add_cmd(PGX_REG_IMEM_LOW, words[2 * i]);
-        pgx_cl_add_cmd(PGX_REG_IMEM_HIGH, words[2 * i + 1]);
+        pgx_i_put(&p, PGX_REG_IMEM_LOW, words[2 * i]);
+        pgx_i_put(&p, PGX_REG_IMEM_HIGH, words[2 * i + 1]);
     }
+
+    pgx_i_end(p);
+    pgx_i.imem_known = 0;
+    pgx_i.imem_next = 0;
+    pgx_i.no_plain = true;
 }
 
 void pgx_load_frag_shader_ptr(const uint32_t *words, int count, uint32_t address, uint32_t codeptr)
