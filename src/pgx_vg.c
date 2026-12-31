@@ -1752,21 +1752,15 @@ static void body(const segment_t *s, uint32_t ends)
 PGX_INLINE bool straight(const segment_t *a, const segment_t *b) { return fabsf(a->d.x * b->d.y - a->d.y * b->d.x) < 0.05f; }
 
 /* the end of a line, as it comes back from the middle of its corners */
-PGX_INLINE point corner_middle(point p, point n) { return middle(left_of(p, n), right_of(p, n)); }
 
-/* a circle around the point where two lines meet */
-static void round_join(const segment_t *a, const segment_t *b)
+static int area(point a, point b, point c) { return (int)(0.5f * fabsf((b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x))); }
+
+/* Does the line cover this point? With areas in whole pixels, like the original library. */
+static bool covers(const segment_t *s, point p)
 {
-    const point p = corner_middle(b->a, a->n);
-    if (g.quick) {
-        const float *m = g.m;
-        const bool large = pgx_i_maxf(m[0] * m[0] + m[1] * m[1], m[3] * m[3] + m[4] * m[4]) > 4;
-        pgx_i_disc(p.x, p.y, pen.h, large);
-        return;
-    }
+    const point a = left_of(s->a, s->m), b = left_of(s->b, s->n), c = right_of(s->b, s->n), d = right_of(s->a, s->m);
 
-    const point c = moved(p), e = moved(left_of(p, b->n));
-    pgx_i_disc(c.x, c.y, near_length(e.x - c.x, e.y - c.y), false);
+    return area(p, a, b) + area(p, b, c) + area(p, c, d) + area(p, d, a) <= area(a, b, c) + area(a, c, d);
 }
 
 /* where the lines through p, q and r, s meet */
@@ -1781,10 +1775,51 @@ static bool crossing(point p, point q, point r, point s, point *x)
     return true;
 }
 
-/* tip of a miter: where the outer sides of both lines meet */
-static bool tip(const segment_t *a, const segment_t *b, bool right, point *v)
+/* The point where two lines meet, up to rounding: the original library calculates it from the ends of both. */
+static point joint(const segment_t *a, const segment_t *b, bool right)
 {
-    const point c = corner_middle(b->a, a->n);
+    const point al = left_of(b->a, a->n), ar = right_of(b->a, a->n), bl = left_of(b->a, b->n), br = right_of(b->a, b->n);
+    point p;
+    if (!(right ? crossing(ar, al, br, bl, &p) : crossing(al, ar, bl, br, &p))) return b->a;
+
+    return p;
+}
+
+/* a circle around the point where two lines meet */
+static void round_join(const segment_t *a, const segment_t *b)
+{
+    const point p = joint(a, b, false);
+    if (g.quick) {
+        const float *m = g.m;
+        const bool large = pgx_i_maxf(m[0] * m[0] + m[1] * m[1], m[3] * m[3] + m[4] * m[4]) > 4;
+        pgx_i_disc(p.x, p.y, pen.h, large);
+        return;
+    }
+
+    const point c = moved(p), e = moved(left_of(p, b->n));
+    pgx_i_disc(c.x, c.y, near_length(e.x - c.x, e.y - c.y), false);
+}
+
+/* On which side do the lines leave a gap? Not on that side whose corners the other line covers. As areas are cut to whole pixels, the
+   original library misses this for some thin lines and draws the miter on the wrong side. */
+static bool gap_on_right(const segment_t *a, const segment_t *b)
+{
+    if (covers(b, left_of(b->a, a->n)) || covers(a, left_of(b->a, b->n))) return true;
+    if (covers(b, right_of(b->a, a->n)) || covers(a, right_of(b->a, b->n))) return false;
+
+    /* Both are too short to cover anything. */
+    const point corner = right_of(b->a, a->n);
+    point tip;
+    if (!crossing(right_of(a->a, a->m), corner, right_of(b->a, b->n), right_of(b->b, b->n), &tip)) return false;
+
+    return (tip.x - corner.x) * (tip.x - b->a.x) < 0;
+}
+
+/* tip of a miter: where the outer sides of both lines meet */
+static bool tip(const segment_t *a, const segment_t *b, point *v)
+{
+    const bool right = gap_on_right(a, b);
+    const point c = joint(a, b, right);
     v[0] = c;
     v[1] = right ? right_of(b->a, a->n) : left_of(b->a, a->n);
     v[3] = right ? right_of(b->a, b->n) : left_of(b->a, b->n);
@@ -1793,11 +1828,7 @@ static bool tip(const segment_t *a, const segment_t *b, bool right, point *v)
     return near_length(v[2].x - c.x, v[2].y - c.y) <= pgx_v.miter * pen.h;
 }
 
-/* On which side the lines leave a gap. The original library looks at an integer, and so takes the wrong side for lines that are thin or turn
-   only a little to the left. */
-PGX_INLINE bool turns_right(const segment_t *a, const segment_t *b) { return a->n.x * b->n.y - a->n.y * b->n.x > -1; }
-
-static void join(const segment_t *a, const segment_t *b, bool smooth, bool right)
+static void join(const segment_t *a, const segment_t *b, bool smooth)
 {
     if (!smooth && pgx_v.join == PGX_VG_JOIN_ROUND) {
         round_join(a, b);
@@ -1805,7 +1836,7 @@ static void join(const segment_t *a, const segment_t *b, bool smooth, bool right
     }
 
     point v[4];
-    if (!smooth && pgx_v.join == PGX_VG_JOIN_MITER && tip(a, b, right, v)) {
+    if (!smooth && pgx_v.join == PGX_VG_JOIN_MITER && tip(a, b, v)) {
         piece(v, 4, OUTER_SIDES);
         return;
     }
@@ -1939,16 +1970,6 @@ static void divide_cubic(point a, point b, point c, point e, int depth)
 static void curve_ends(void) { pgx_v.pts[3 * pgx_v.npts - 1] = 0; }
 
 /* ---- lines without dashes */
-static int area(point a, point b, point c) { return (int)(0.5f * fabsf((b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x))); }
-
-/* Does the line cover this point? With areas in whole pixels, like the original library. */
-static bool covers(const segment_t *s, point p)
-{
-    const point a = left_of(s->a, s->n), b = left_of(s->b, s->n), c = right_of(s->b, s->n), d = right_of(s->a, s->n);
-
-    return area(p, a, b) + area(p, b, c) + area(p, c, d) + area(p, d, a) <= 2 * area(a, b, c);
-}
-
 static void whole_part(int n, bool closed)                      /* n points; closed: the last one is the first one */
 {
     const int count = n - 1;                                    /* segments */
@@ -1963,20 +1984,20 @@ static void whole_part(int n, bool closed)                      /* n points; clo
     for (int i = 1; i < count; i++) {
         segment_t s = segment(stored(i), stored(i + 1));
         const bool last = i == count - 1;
-        if (!straight(&before, &s)) join(&before, &s, inside_curve(i), turns_right(&before, &s));
+        if (!straight(&before, &s)) join(&before, &s, inside_curve(i));
         else {
             /* A second line that goes back over the start of the first one gets its corners the other way round. */
             const bool back = i == 1 && covers(&s, first.a);
             s.m = back ? (point){ -before.n.x, -before.n.y } : before.n;
         }
-        if (closed && last && !(round && count == 2 && straight(&s, &first))) join(&s, &first, false, turns_right(&s, &first));
+        if (closed && last && !(round && count == 2 && straight(&s, &first))) join(&s, &first, false);
         body(&s, last ? end_side : 0);
         before = s;
     }
     body(&first, start_side | (count == 1 ? end_side : 0));
     if (count == 2) {
         const bool on = straight(&first, &before);
-        if (inside_curve(1) || pgx_v.join == PGX_VG_JOIN_BEVEL || (round && !on)) join(&first, &before, inside_curve(1), turns_right(&first, &before));
+        if (inside_curve(1) || pgx_v.join == PGX_VG_JOIN_BEVEL || (round && !on)) join(&first, &before, inside_curve(1));
     }
 
     if (closed) return;
@@ -2052,7 +2073,7 @@ static void dashed_part(int n, bool closed)
                 const bool last = ends || i + 2 == n;
                 if (pen.thin) thin_dash(&part, (begins ? start_side : 0) | (last ? end_side : 0));
                 else body(&part, (begins ? start_side : 0) | (last ? end_side : 0));
-                if (goes_on && at == 0 && !pen.thin) join(&before, &s, inside_curve(i), turns_right(&before, &s));
+                if (goes_on && at == 0 && !pen.thin) join(&before, &s, inside_curve(i));
                 if (begins && (i || at > 0) && !pen.thin) cap(part.a, &s, false, pgx_v.cap0);
                 if (last && !(closed && at_start && !ends) && !pen.thin) cap(part.b, &s, true, pgx_v.cap1);
                 begins = false;
@@ -2070,7 +2091,7 @@ static void dashed_part(int n, bool closed)
         before = s;
     }
     if (!at_start || pen.thin) return;
-    if (closed && goes_on) join(&before, &first, false, turns_right(&before, &first));
+    if (closed && goes_on) join(&before, &first, false);
     else cap(first.a, &first, false, pgx_v.cap0);
 }
 
