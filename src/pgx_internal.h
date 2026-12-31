@@ -70,7 +70,9 @@ typedef struct {
 
 typedef struct {
     pgx_ringbuffer_t *rb;
+    int       next;                     /* ring entry after the prepared one, in words */
     int       slots;                    /* jobs that fit into the ring */
+    int32_t   seen;                     /* number of a job that was done; later ones may be done as well */
     uint32_t  config, configh;
     int       words;                    /* program words */
     bool      vg, radial, ready;

@@ -13,7 +13,7 @@ It is written from a hardware manual (`HARDWARE.md`, not part of this repository
 | `include/pgx_ext.h` | Functions the original interface does not have |
 | `compat/` | Headers with the original file names, for existing programs |
 | `src/` | The library. Compile all files |
-| `port/` | Platform code for both chips, without HAL |
+| `port/` | Platform code for STM32 |
 | `examples/hello.c` | A small complete example |
 | `nemac/` | Shader compiler, see [its description](nemac/README.md) |
 | `shaders/` | Sources of compiled programs used by the library |
@@ -21,11 +21,26 @@ It is written from a hardware manual (`HARDWARE.md`, not part of this repository
 | `test/` | Test pictures, comparison with the original library, test on a board |
 
 ## Use
-1. Compile `src/*.c` and `port/pgx_port_stm32.c` with `-DPGX_PORT_STM32H7S7` or `-DPGX_PORT_STM32U5G9`. Its options are described at the top of the file. Any other platform needs the functions in the section "platform" of `pgx.h`.
+1. Compile `src/*.c` and the platform code for your chip, see [Chips](#chips).
 2. Call `pgx_init()`, and `pgx_vg_init(width, height)` for vector graphics.
 3. Create a command list, bind it, draw, submit it, wait. See `examples/hello.c`.
 
 `pgx_get_error()` and `pgx_vg_get_error()` tell what went wrong; an error is reported once.
+
+## Chips
+The drawing code is the same for all chips. What differs is the platform code: address of the registers, clock, waiting, data cache, memory. `port/pgx_port_stm32.c` provides it for STM32; its options are described at the top of the file.
+
+| Chip | Option | State |
+|---|---|---|
+| STM32H7S7 | `-DPGX_PORT_STM32H7S7` (no HAL), or HAL | tested on the STM32H7S78-DK |
+| STM32U5G9 | `-DPGX_PORT_STM32U5G9` (no HAL), or HAL | tested on the STM32U5G9J-DK2 |
+| STM32U599, U5A9, U5F9, H7R7 | `-DPGX_PORT_STM32_HAL='"stm32u5xx_hal.h"'` or `'"stm32h7rsxx_hal.h"'` | compiles, not tested on a chip |
+| Other STM32 with a GPU2D driver in ST's HAL, for example the STM32N6 | the same with the header of the family | not compiled, not tested |
+| Ambiq Apollo4, Apollo5 | own platform code | not tested |
+
+With the HAL, STM32CubeMX generates `HAL_GPU2D_Init()` and the handle `hgpu2d`; both have to exist before `pgx_init()`.
+
+For any other chip write the functions of the section "platform" in `pgx.h`, with the STM32 file as a template. `pgx_buffer_flush()` must not return before all writes to memory are complete (on Arm: end with `DSB`), as the GPU is started right after it.
 
 ## Existing programs
 Programs written for the original interface need no changes to their source:

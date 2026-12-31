@@ -95,7 +95,7 @@ void        *pgx_buffer_map(pgx_buffer_t *bo);
 void         pgx_buffer_unmap(pgx_buffer_t *bo);
 void         pgx_buffer_destroy(pgx_buffer_t *bo);
 uintptr_t    pgx_buffer_phys(pgx_buffer_t *bo);
-void         pgx_buffer_flush(pgx_buffer_t *bo);        /* write the data cache back, so that the GPU sees the content */
+void         pgx_buffer_flush(pgx_buffer_t *bo);        /* write the data cache back and complete all writes (DSB), so that the GPU sees the content */
 void        *pgx_host_malloc(size_t size);
 void         pgx_host_free(void *ptr);
 int          pgx_mutex_lock(int mutex_id);

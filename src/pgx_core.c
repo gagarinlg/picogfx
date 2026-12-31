@@ -22,6 +22,8 @@ void *pgx_i_alloc(size_t n)
 /* ------------------------------------------------------------------ start */
 int pgx_checkGPUPresence(void) { return pgx_reg_read(PGX_REG_ID) == PGX_ID_PICO ? 0 : -1; }
 
+#define ENTRY 12                        /* words of an entry in the ring */
+
 static void ring_registers(int32_t last)
 {
     uint32_t base = (uint32_t)pgx_i_dev.rb->bo.base_phys;
@@ -33,11 +35,30 @@ static void ring_registers(int32_t last)
     pgx_reg_write(PGX_REG_STATUS, 0);
 }
 
+/* Everything in the next entry of the ring that is known beforehand, so that a job can start sooner */
+static void prepare_entry(pgx_ringbuffer_t *rb)
+{
+    const uint32_t base = (uint32_t)rb->bo.base_phys;
+    int next = rb->offset + ENTRY;
+    if ((next + ENTRY) * 4 > pgx_i_dev.slots * ENTRY * 4) next = 0;
+
+    uint32_t *p = (uint32_t *)rb->bo.base_virt + rb->offset;
+    p[0] = PGX_REG_CMDADDR;
+    p[2] = PGX_CMD_CALL | PGX_REG_CMDSIZE;
+    p[4] = PGX_REG_CLID;
+    p[6] = PGX_REG_INTERRUPT;
+    p[8] = PGX_CMD_HOLD | PGX_REG_CMDADDR;     p[9] = base + 4u * (uint32_t)next;
+    p[10] = PGX_CMD_HOLD | PGX_REG_CMDSIZE;    p[11] = 0x1000;
+
+    pgx_i_dev.next = next;
+}
+
 static int start_ring(pgx_ringbuffer_t *rb, int reset, int32_t last)
 {
     if (!rb || !rb->bo.base_virt || rb->bo.size < 256 || (rb->bo.base_phys & 15u)) { pgx_i_error(PGX_ERR_RB_INIT_FAILURE); return -1; }
     pgx_i_dev.rb = rb;
     pgx_i_dev.slots = rb->bo.size / 48;
+    pgx_i_dev.seen = reset ? last : (int32_t)pgx_reg_read(PGX_REG_CLID);
     if (reset) {
         memset(rb->bo.base_virt, 0, (size_t)rb->bo.size);
         pgx_buffer_flush(&rb->bo);
@@ -45,6 +66,7 @@ static int start_ring(pgx_ringbuffer_t *rb, int reset, int32_t last)
         rb->last_submission_id = last;
         ring_registers(last);
     }
+    prepare_entry(rb);
     return 0;
 }
 int pgx_rb_init(pgx_ringbuffer_t *rb, int reset) { return start_ring(rb, reset, 0); }
@@ -113,10 +135,7 @@ int pgx_i_done(int32_t id)
 /* write a part of a buffer back from the data cache */
 static void flush(const pgx_buffer_t *bo, int from, int words)
 {
-    pgx_buffer_t b = *bo;
-    b.base_virt = (uint32_t *)bo->base_virt + from;
-    b.base_phys += 4u * (uint32_t)from;
-    b.size = 4 * words;
+    pgx_buffer_t b = { 4 * words, bo->fd, (uint32_t *)bo->base_virt + from, bo->base_phys + 4u * (uint32_t)from };
     pgx_buffer_flush(&b);
 }
 
@@ -128,25 +147,29 @@ static int32_t submit(uint32_t address, int words, int irq)
     int32_t id = (rb->last_submission_id + 1) & PGX_SUBMISSION_ID_MASK;
     /* The ring must not run into jobs that have not been fetched yet. Two slots stay free: the next one, and the one being executed. */
     int32_t old = (id - (pgx_i_dev.slots - 2)) & PGX_SUBMISSION_ID_MASK;
-    if (((rb->last_submission_id - (int32_t)pgx_reg_read(PGX_REG_CLID)) & PGX_SUBMISSION_ID_MASK) > pgx_i_dev.slots - 3 && pgx_wait_irq_cl(old) != 0) {
-        pgx_mutex_unlock(PGX_MUTEX_RB);
-        pgx_i_error(PGX_ERR_DRIVER_FAILURE);
-        return -1;
+    const int32_t most = pgx_i_dev.slots - 3;
+    if (((rb->last_submission_id - pgx_i_dev.seen) & PGX_SUBMISSION_ID_MASK) > most) {
+        pgx_i_dev.seen = (int32_t)pgx_reg_read(PGX_REG_CLID);   /* slow, hence only if necessary */
+        if (((rb->last_submission_id - pgx_i_dev.seen) & PGX_SUBMISSION_ID_MASK) > most && pgx_wait_irq_cl(old) != 0) {
+            pgx_mutex_unlock(PGX_MUTEX_RB);
+            pgx_i_error(PGX_ERR_DRIVER_FAILURE);
+            return -1;
+        }
     }
-    int next = rb->offset + 12;
-    if ((next + 12) * 4 > pgx_i_dev.slots * 48) next = 0;
-    uint32_t base = (uint32_t)rb->bo.base_phys, *p = (uint32_t *)rb->bo.base_virt + rb->offset;
-    p[0] = PGX_REG_CMDADDR;                    p[1] = address;
-    p[2] = PGX_CMD_CALL | PGX_REG_CMDSIZE;     p[3] = (uint32_t)words;
-    p[4] = PGX_REG_CLID;                       p[5] = (uint32_t)id;
-    p[6] = PGX_REG_INTERRUPT;                  p[7] = irq ? 1 : 0;
-    p[8] = PGX_CMD_HOLD | PGX_REG_CMDADDR;     p[9] = base + 4u * (uint32_t)next;
-    p[10] = PGX_CMD_HOLD | PGX_REG_CMDSIZE;    p[11] = 0x1000;
-    flush(&rb->bo, rb->offset, 12);
-    pgx_reg_write(PGX_REG_CMDRINGSTOP, (base + 4u * (uint32_t)rb->offset + 16u) | 4u);
-    pgx_reg_write(PGX_REG_CMDRINGSTOP, (base + 4u * (uint32_t)next) | 4u);
-    rb->offset = next;
+
+    uint32_t *p = (uint32_t *)rb->bo.base_virt + rb->offset;
+    p[1] = address;
+    p[3] = (uint32_t)words;
+    p[5] = (uint32_t)id;
+    p[7] = irq ? 1 : 0;
+    const uint32_t stop = p[9] | 4u;
+    flush(&rb->bo, rb->offset, ENTRY);
+    pgx_reg_write(PGX_REG_CMDRINGSTOP, ((uint32_t)rb->bo.base_phys + 4u * (uint32_t)rb->offset + 16u) | 4u);
+    pgx_reg_write(PGX_REG_CMDRINGSTOP, stop);
+
+    rb->offset = pgx_i_dev.next;
     rb->last_submission_id = id;
+    prepare_entry(rb);
     pgx_mutex_unlock(PGX_MUTEX_RB);
     return id;
 }
@@ -440,7 +463,7 @@ void pgx_i_close(pgx_cmdlist_t *cl)
 static void submit_list(pgx_cmdlist_t *cl, int irq)
 {
     if (!cl || !cl->bo.base_virt) { pgx_i_error(PGX_ERR_INVALID_CL); return; }
-    if (pgx_i.root == cl) pgx_i_settle();
+    if (pgx_i.no_plain && pgx_i.root == cl) pgx_i_settle();
     if (cl->flags & PGX_CL_CIRCULAR) circular_submit(cl, irq);
     else if (cl->offset > 0) {
         pgx_i_close(cl);
