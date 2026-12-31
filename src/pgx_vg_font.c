@@ -1,6 +1,11 @@
 /* SPDX-License-Identifier: MIT */
 /* Copyright (c) 2026 Malte Langermann */
 /* Text from outlines. */
+#if defined(__GNUC__) && !defined(__clang__)
+/* whatever the project is built with; and no calls of memcpy() and memset(), which may be slow, in place of loops */
+#pragma GCC optimize ("O3", "no-tree-loop-distribute-patterns")
+#endif
+
 #include "pgx_vg_internal.h"
 
 #define PIXEL_PER_POINT (96.0f / 72.0f)

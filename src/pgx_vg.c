@@ -5,6 +5,11 @@
  * A shape is collected in the stencil as winding numbers with fractions at the edges: 0x80 is zero, one winding is 8 steps with
  * the vector unit and 16 without. Then the box around the shape is drawn with the paint, and the program makes the stencil
  * the coverage. Shapes whose whole outline can be seen from one point are drawn directly instead. */
+#if defined(__GNUC__) && !defined(__clang__)
+/* whatever the project is built with; and no calls of memcpy() and memset(), which may be slow, in place of loops */
+#pragma GCC optimize ("O3", "no-tree-loop-distribute-patterns")
+#endif
+
 #include "pgx_vg_internal.h"
 
 PGX_THREAD_LOCAL pgx_v_context pgx_v;
@@ -748,13 +753,15 @@ static bool paint_program(const painting *q, uint8_t rule, int how)
     } else {
         if (q->texel) {
             code = CODE_PRELOAD(1, 0, 0);
-            put(&p, LO_READ_XY(3, 1), 0);
+            const bool early = q->lookup && q->premultiply && !q->lerp && !mod;
+            if (early) put(&p, LO_READ_R(2, 0, 0), 0);          /* the colour first: it is premultiplied while the coverage is read */
+            put(&p, LO_READ_XY(3, 1), early ? HI(C_MAD, 0, 0, 1, ZERO, 0, A_COPY, 0, 0, 0, 0) : 0);
             if (how == 3) put(&p, LO_READ_R(2, 1, 1), 0);
-            if (q->lookup) put(&p, LO_READ_R(2, 0, 0), 0);
+            if (q->lookup && !early) put(&p, LO_READ_R(2, 0, 0), 0);
             if (q->lerp) put(&p, LO_READ_XY(0, 2), 0);
             /* A word may calculate while it reads something else. */
-            if (mod || (q->lookup && !q->lerp && q->premultiply)) put(&p, LO_IDLE, 0);
-            if (q->premultiply) p.w[p.n - 1].hi = HI(C_MAD, 0, 0, 1, ZERO, 0, 0, 0, 0, 0, 0);
+            if (mod || (q->lookup && !early && !q->lerp && q->premultiply)) put(&p, LO_IDLE, 0);
+            if (q->premultiply && !early) p.w[p.n - 1].hi = HI(C_MAD, 0, 0, 1, ZERO, 0, 0, 0, 0, 0, 0);
             if (mod) p.w[p.n - 1].hi |= HI(0, 0, 0, 0, 0, 0, A_MUL, 0, 1, 5, 1);
         } else {
             code = CODE_PRELOAD(3, 1, 1);
@@ -892,8 +899,7 @@ static void convert(uint8_t rule, const pgx_img_obj_t *mask)
     pgx_i_set(PGX_REG_ROP, 1);
     if (g.inverting) pgx_i_tex_regs(3, &s);                     /* the coverage has to arrive in r, g, b */
     if (pgx_i_dev.vg) {
-        put(&p, LO_READ_XY(3, 1), 0);
-        if (mask) put(&p, LO_IDLE, HI(C_B, 0, 0, 1, 0, 3, 0, 0, 0, 0, 0));      /* r3 = alpha of the mask */
+        put(&p, LO_READ_XY(3, 1), mask ? HI(C_B, 0, 0, 1, 0, 3, 0, 0, 0, 0, 0) : 0);     /* meanwhile r3 = alpha of the mask */
         put(&p, LO_IDLE, mask ? HI(C_MAD, 3, 1, 1, ZERO, 0, 0, 0, 0, 0, 0) : HI(C_B, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0));
         run_program(&p, mask ? CODE_PRELOAD(1, 0, 0) : 0, 0);
     } else {

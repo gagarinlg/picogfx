@@ -2,6 +2,11 @@
 /* Copyright (c) 2026 Malte Langermann */
 /* Lines, polygons, circles, rounded rectangles, arcs. HARDWARE.md chapter 7.
    Filled shapes are cut at whole pixels and never cover a pixel twice, so translucent colours and textures work. */
+#if defined(__GNUC__) && !defined(__clang__)
+/* whatever the project is built with; and no calls of memcpy() and memset(), which may be slow, in place of loops */
+#pragma GCC optimize ("O3", "no-tree-loop-distribute-patterns")
+#endif
+
 #include "pgx_internal.h"
 
 #define E0 PGX_AA_E0

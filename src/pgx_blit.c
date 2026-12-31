@@ -1,6 +1,11 @@
 /* SPDX-License-Identifier: MIT */
 /* Copyright (c) 2026 Malte Langermann */
 /* Images, interpolation of attributes, transitions. */
+#if defined(__GNUC__) && !defined(__clang__)
+/* whatever the project is built with; and no calls of memcpy() and memset(), which may be slow, in place of loops */
+#pragma GCC optimize ("O3", "no-tree-loop-distribute-patterns")
+#endif
+
 #include "pgx_internal.h"
 
 static const pgx_i_tex *source(void) { return &pgx_i.tex[pgx_i.fg >= 0 ? pgx_i.fg : 1]; }

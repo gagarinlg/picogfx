@@ -1,6 +1,11 @@
 /* SPDX-License-Identifier: MIT */
 /* Copyright (c) 2026 Malte Langermann */
 /* Textures, blend modes, drawing state. HARDWARE.md chapters 4, 5, 6 and 8. */
+#if defined(__GNUC__) && !defined(__clang__)
+/* whatever the project is built with; and no calls of memcpy() and memset(), which may be slow, in place of loops */
+#pragma GCC optimize ("O3", "no-tree-loop-distribute-patterns")
+#endif
+
 #include "pgx_internal.h"
 
 /* ------------------------------------------------------------------ formats */
@@ -225,10 +230,14 @@ static void general_blend(uint32_t mode, pgx_tex_t dst_tex, pgx_tex_t fg, pgx_te
     int index = mode & PGX_BLOP_LUT ? 2 : 0;
     if (fg != PGX_NOTEX) { code |= CODE_PRELOAD(fg, 0, index); preload = true; }
     if (mode & PGX_BLOP_SRC_CKEY && !index) low(&b, LO_IDLE);                                           /* gets the comparison */
+    int reading = -1;                   /* word that reads the stencil and can compute something else meanwhile */
     if (mode & (PGX_BLOP_STENCIL_XY | PGX_BLOP_STENCIL_TXTY)) {
         bool pixel = (mode & PGX_BLOP_STENCIL_XY) != 0;
         if (!preload) { code |= CODE_PRELOAD(3, pixel, 3); preload = true; }
-        else low(&b, pixel ? LO_READ_XY(3, 3) : LO_READ_R(3, 1, 3));
+        else {
+            if (!index) reading = b.n;
+            low(&b, pixel ? LO_READ_XY(3, 3) : LO_READ_R(3, 1, 3));
+        }
     }
     if (index && fg != PGX_NOTEX) low(&b, LO_READ_R(2, index, 0));
     int spare = -1;                     /* word that reads the background and can compute something else meanwhile */
@@ -257,7 +266,10 @@ static void general_blend(uint32_t mode, pgx_tex_t dst_tex, pgx_tex_t fg, pgx_te
     if (mode & (PGX_BLOP_STENCIL_XY | PGX_BLOP_STENCIL_TXTY)) {
         a = HI(0, 0, 0, 0, 0, 0, A_MUL, 0, 3, 0, 0);
         if (n && !alpha_op) hi[n - 1] |= a;
-        else hi[n++] = a;
+        else if (n && reading >= 0) {
+            b.w[reading].hi = hi[0];
+            hi[0] = a;
+        } else hi[n++] = a;
     }
     if (mode & PGX_BLOP_SRC_PREMULT) {
         /* r, g, b times the final alpha; the alpha stays */

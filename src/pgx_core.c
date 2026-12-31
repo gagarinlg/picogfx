@@ -1,6 +1,11 @@
 /* SPDX-License-Identifier: MIT */
 /* Copyright (c) 2026 Malte Langermann */
 /* Start, job ring, command lists, allocator. HARDWARE.md chapter 3. */
+#if defined(__GNUC__) && !defined(__clang__)
+/* whatever the project is built with; and no calls of memcpy() and memset(), which may be slow, in place of loops */
+#pragma GCC optimize ("O3", "no-tree-loop-distribute-patterns")
+#endif
+
 #include "pgx_internal.h"
 
 /* State of a thread that has done nothing yet */
@@ -10,18 +15,13 @@ pgx_i_device pgx_i_dev;
 static uint32_t error_bits;
 
 /* ------------------------------------------------------------------ copying words */
-#if defined(__GNUC__) && !defined(__clang__)    /* otherwise the compiler makes calls of memcpy() and memset() out of the loops */
-#define WORDWISE __attribute__((optimize("no-tree-loop-distribute-patterns")))
-#else
-#define WORDWISE
-#endif
 #ifdef __GNUC__
 typedef uint32_t __attribute__((may_alias)) word;
 #else
 typedef uint32_t word;
 #endif
 
-WORDWISE void pgx_i_copy(void *to, const void *from, size_t bytes)
+void pgx_i_copy(void *to, const void *from, size_t bytes)
 {
     word *d = to;
     const word *s = from;
@@ -34,7 +34,7 @@ WORDWISE void pgx_i_copy(void *to, const void *from, size_t bytes)
     while (n--) *d++ = *s++;
 }
 
-WORDWISE void pgx_i_clear(void *to, size_t bytes)
+void pgx_i_clear(void *to, size_t bytes)
 {
     word *d = to;
     size_t n = bytes / 4;
