@@ -254,7 +254,16 @@ static inline int pgx_i_min(int a, int b) { return a < b ? a : b; }
 static inline int pgx_i_max(int a, int b) { return a > b ? a : b; }
 /* end of a stretch of n > 0 pixels, without overflow */
 static inline int pgx_i_end_of(int x, int n) { return x > 0x7fff - n ? 0x7fff : x + n; }
-static inline float pgx_i_len(float x, float y) { return sqrtf(x * x + y * y); }
+PGX_INLINE float pgx_i_sqrt(float f)     /* sqrtf() of the C library also takes care of errno */
+{
+#if defined(__GNUC__) && defined(__thumb2__) && defined(__ARM_FP) && __ARM_FP & 4 && !defined(__SOFTFP__)
+    __asm("vsqrt.f32 %0, %1" : "=t"(f) : "t"(f));
+    return f;
+#else
+    return sqrtf(f);
+#endif
+}
+static inline float pgx_i_len(float x, float y) { return pgx_i_sqrt(x * x + y * y); }
 static inline float pgx_i_minf(float a, float b) { return a < b ? a : b; }
 static inline float pgx_i_maxf(float a, float b) { return a > b ? a : b; }
 #endif

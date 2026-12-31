@@ -20,7 +20,7 @@ float pgx_sin_r(float r) { return quarter(r * PGX_2_PI, 0); }
 float pgx_cos_r(float r) { return quarter(r * PGX_2_PI, 1); }
 float pgx_tan(float d)   { return pgx_sin(d) / pgx_cos(d); }
 float pgx_tan_r(float r) { return pgx_sin_r(r) / pgx_cos_r(r); }
-float pgx_sqrt(float x)  { return x > 0 ? sqrtf(x) : 0; }
+float pgx_sqrt(float x)  { return x > 0 ? pgx_i_sqrt(x) : 0; }
 float pgx_pow(float x, float y) { return powf(x, y); }
 float pgx_atan2_r(float y, float x) { return atan2f(y, x); }
 float pgx_atan2(float y, float x)   { return pgx_rad_to_deg(atan2f(y, x)); }
@@ -210,12 +210,12 @@ void pgx_mat4x4_load_ortho_2d(pgx_matrix4x4_t m, float l, float r, float b, floa
 
 void pgx_mat4x4_look_at_rh(pgx_matrix4x4_t m, float ex, float ey, float ez, float cx, float cy, float cz, float ux, float uy, float uz)
 {
-    float f[3] = { cx - ex, cy - ey, cz - ez }, l = sqrtf(f[0] * f[0] + f[1] * f[1] + f[2] * f[2]);
+    float f[3] = { cx - ex, cy - ey, cz - ez }, l = pgx_i_sqrt(f[0] * f[0] + f[1] * f[1] + f[2] * f[2]);
     pgx_mat4x4_load_identity(m);
     if (!(l > 0)) return;
     for (int i = 0; i < 3; i++) f[i] /= l;
     float s[3] = { f[1] * uz - f[2] * uy, f[2] * ux - f[0] * uz, f[0] * uy - f[1] * ux };
-    l = sqrtf(s[0] * s[0] + s[1] * s[1] + s[2] * s[2]);
+    l = pgx_i_sqrt(s[0] * s[0] + s[1] * s[1] + s[2] * s[2]);
     if (!(l > 0)) return;
     for (int i = 0; i < 3; i++) s[i] /= l;
     const float u[3] = { s[1] * f[2] - s[2] * f[1], s[2] * f[0] - s[0] * f[2], s[0] * f[1] - s[1] * f[0] };
@@ -245,7 +245,7 @@ static float power(float p, int n) { float r = p; while (--n) r *= p; return r; 
 static float back(float p) { return p * p * p - p * pgx_sin(180.0f * p); }
 static float elastic(float p) { return p <= 0 ? 0 : p >= 1 ? 1 : pgx_sin(1170.0f * p) * powf(2.0f, 10.0f * (p - 1.0f)); }
 static float expo(float p) { return p <= 0 ? 0 : p >= 1 ? 1 : powf(2.0f, 10.0f * (p - 1.0f)); }
-static float circ(float p) { return 1.0f - sqrtf(pgx_i_maxf(0, 1.0f - p * p)); }
+static float circ(float p) { return 1.0f - pgx_i_sqrt(pgx_i_maxf(0, 1.0f - p * p)); }
 static float sine(float p) { return 1.0f - pgx_cos(90.0f * p); }
 static float bounce(float p)
 {

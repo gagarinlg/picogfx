@@ -118,7 +118,7 @@ static void round_shape(float x0, float y0, float x1, float y1, float r, int smo
     if (pgx_i_ceil(x0 + d) >= pgx_i_floor(x1 - d) || pgx_i_ceil(y0 + d) >= pgx_i_floor(y1 - d)) {                                 /* very small or thin: a polygon with the same area */
         float cut = r * 0.4634f, m = r > 0 ? cut : 0;           /* 4 corner triangles with (1 - pi / 4) r^2 each */
         if (m < 0.05f || (w < 1.5f && h < 1.5f)) {
-            float k = m > 0 ? sqrtf((w * h - 0.8584f * r * r) / (w * h)) : 1.0f, cx = 0.5f * (x0 + x1), cy = 0.5f * (y0 + y1);
+            float k = m > 0 ? pgx_i_sqrt((w * h - 0.8584f * r * r) / (w * h)) : 1.0f, cx = 0.5f * (x0 + x1), cy = 0.5f * (y0 + y1);
             w *= 0.5f * k; h *= 0.5f * k;
             quad(cx - w, cy - h, cx + w, cy - h, cx + w, cy + h, cx - w, cy + h, smooth ? PGX_AA_ALL : 0);
         } else if (w >= h) {                                    /* left end, middle, right end */
@@ -134,7 +134,7 @@ static void round_shape(float x0, float y0, float x1, float y1, float r, int smo
     }
     /* n steps from the top edge to the side, the angle st each; the circle runs through the middle between corners and chords */
     tower t = { 0.5f * (x0 + x1), 0, 0, (float)pgx_i.clip[1] - 1, (float)pgx_i.clip[3] + 1, 0, false, smooth ? E0 | E2 : 0, smooth ? E3 : 0, smooth ? E1 : 0 };
-    const int n = pgx_i_max(1, pgx_i_ceil(1.6f * sqrtf(r) - 0.5f));
+    const int n = pgx_i_max(1, pgx_i_ceil(1.6f * pgx_i_sqrt(r) - 0.5f));
     const float st = 3.14159265f / (float)(2 * n + 1), sh = pgx_sin_r(0.5f * st), ch = pgx_cos_r(0.5f * st), sd = 2 * sh * ch, cd = 1 - 2 * sh * sh;
     const float ro = r * (1.5f - 0.5f * ch), a = 0.5f * w - r, ya = y0 + r, yb = y1 - r;
     for (int half = 0; half < 2; half++) {                      /* angle from the vertical axis: st / 2 + i * st */
@@ -182,7 +182,7 @@ static void arc(float x, float y, float r, float w, float from, float to, int sm
 {
     float ro = r + 0.5f * w, ri = pgx_i_maxf(r - 0.5f * w, 0), span = to - from;
     if (!(ro > 0 && w > 0) || !(span > 0)) return;
-    float half = sqrtf(8.0f * TOLERANCE / ro);                  /* angle of a chord at this tolerance */
+    float half = pgx_i_sqrt(8.0f * TOLERANCE / ro);                  /* angle of a chord at this tolerance */
     int n = pgx_i_max(1, pgx_i_ceil(pgx_i_minf(span * 0.017453293f / pgx_i_minf(half, 0.8f), 4000)));
     /* the circle runs through the middle between corner and middle of the chords */
     float k = 1.0f + 0.5f * (1.0f - pgx_cos(0.5f * span / (float)n));
@@ -329,7 +329,7 @@ void pgx_draw_line(int x0, int y0, int x1, int y1, uint32_t c) { pgx_set_raster_
 
 void pgx_draw_line_aa(float x0, float y0, float x1, float y1, float w, uint32_t c)
 {
-    float dx = x1 - x0, dy = y1 - y0, l = sqrtf(dx * dx + dy * dy);
+    float dx = x1 - x0, dy = y1 - y0, l = pgx_i_sqrt(dx * dx + dy * dy);
     if (!(l > 0) || !(w > 0)) return;
     float nx = -dy * 0.5f * w / l, ny = dx * 0.5f * w / l;
     pgx_set_raster_color(c);
@@ -343,7 +343,7 @@ static void outline_pixels(int x0, int y0, int x1, int y1, int r)
     const float m = (float)r - 0.5f;
     const bool composed = pgx_i_compose((float)(x0 - r), (float)(y0 - r));
     for (int i = 0, end; i < r; i = end) {
-        int j = pgx_i_round(sqrtf(pgx_i_maxf(m * m - ((float)i + 0.5f) * ((float)i + 0.5f), 0)) - 0.5f);
+        int j = pgx_i_round(pgx_i_sqrt(pgx_i_maxf(m * m - ((float)i + 0.5f) * ((float)i + 0.5f), 0)) - 0.5f);
         if (j < i) break;
         for (end = i + 1; end <= j && end < r; end++) {
             float d = (float)end + 0.5f, e = (float)j;
@@ -455,7 +455,7 @@ static void outline(const float *v, int n, float w)
     float sign = area > 0 ? 1.0f : -1.0f;
     for (int i = 0; i < n; i++) {
         const float *a = v + 2 * ((i + n - 1) % n), *b = v + 2 * i, *c = v + 2 * ((i + 1) % n);
-        float ux = b[0] - a[0], uy = b[1] - a[1], vx = c[0] - b[0], vy = c[1] - b[1], lu = sqrtf(ux * ux + uy * uy), lv = sqrtf(vx * vx + vy * vy);
+        float ux = b[0] - a[0], uy = b[1] - a[1], vx = c[0] - b[0], vy = c[1] - b[1], lu = pgx_i_sqrt(ux * ux + uy * uy), lv = pgx_i_sqrt(vx * vx + vy * vy);
         if (!(lu > 0 && lv > 0)) return;
         /* normals to the outside; the mitre is their sum, scaled so that the distance to both edges is h */
         float mx = sign * (uy / lu + vy / lv), my = -sign * (ux / lu + vx / lv), l2 = mx * mx + my * my;
@@ -478,11 +478,11 @@ void pgx_draw_triangle_aa(float x0, float y0, float x1, float y1, float x2, floa
 {
     const float v[6] = { x0, y0, x1, y1, x2, y2 };
     float a = (x1 - x0) * (y2 - y0) - (x2 - x0) * (y1 - y0);
-    float s = sqrtf((x1 - x0) * (x1 - x0) + (y1 - y0) * (y1 - y0)) + sqrtf((x2 - x1) * (x2 - x1) + (y2 - y1) * (y2 - y1)) + sqrtf((x0 - x2) * (x0 - x2) + (y0 - y2) * (y0 - y2));
+    float s = pgx_i_sqrt((x1 - x0) * (x1 - x0) + (y1 - y0) * (y1 - y0)) + pgx_i_sqrt((x2 - x1) * (x2 - x1) + (y2 - y1) * (y2 - y1)) + pgx_i_sqrt((x0 - x2) * (x0 - x2) + (y0 - y2) * (y0 - y2));
     pgx_set_raster_color(c);
     if (!(s > 0)) return;
     if (fabsf(a) / s <= 0.5f * border) {                        /* no hole left: the outer triangle */
-        float k = 1.0f + 0.5f * border * s / pgx_i_maxf(fabsf(a), 0.001f), d0 = sqrtf((x2 - x1) * (x2 - x1) + (y2 - y1) * (y2 - y1)) / s, d1 = sqrtf((x0 - x2) * (x0 - x2) + (y0 - y2) * (y0 - y2)) / s, d2 = 1.0f - d0 - d1;
+        float k = 1.0f + 0.5f * border * s / pgx_i_maxf(fabsf(a), 0.001f), d0 = pgx_i_sqrt((x2 - x1) * (x2 - x1) + (y2 - y1) * (y2 - y1)) / s, d1 = pgx_i_sqrt((x0 - x2) * (x0 - x2) + (y0 - y2) * (y0 - y2)) / s, d2 = 1.0f - d0 - d1;
         float cx = d0 * x0 + d1 * x1 + d2 * x2, cy = d0 * y0 + d1 * y1 + d2 * y2, o[6];
         for (int i = 0; i < 6; i++) o[i] = (i & 1 ? cy : cx) + (v[i] - (i & 1 ? cy : cx)) * k;
         pgx_i_tri(o, PGX_AA_ALL);
