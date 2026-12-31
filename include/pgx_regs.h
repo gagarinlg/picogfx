@@ -2,9 +2,9 @@
 #ifndef PGX_REGS_H
 #define PGX_REGS_H
 
-#define PGX_REG_TEX_BASE(n)     (0x000u + 16u * (n))    /* 4.1 */
-#define PGX_REG_TEX_FSTRIDE(n)  (0x004u + 16u * (n))
-#define PGX_REG_TEX_RESXY(n)    (0x008u + 16u * (n))
+#define PGX_REG_TEX_BASE(n)     (0x000u + 16u * (uint32_t)(n))    /* 4.1 */
+#define PGX_REG_TEX_FSTRIDE(n)  (0x004u + 16u * (uint32_t)(n))
+#define PGX_REG_TEX_RESXY(n)    (0x008u + 16u * (uint32_t)(n))
 #define PGX_REG_TEX_COLOR       0x01cu
 #define PGX_REG_BREAKPOINT      0x080u                  /* 4.7 */
 #define PGX_REG_BREAKPOINT_MASK 0x08cu
@@ -27,13 +27,13 @@
 #define PGX_REG_CLIPMAX         0x114u
 #define PGX_REG_MATMULT         0x118u
 #define PGX_REG_CODEPTR         0x11cu
-#define PGX_REG_VERTEX_X(n)     (0x120u + 16u * (n))
-#define PGX_REG_VERTEX_Y(n)     (0x124u + 16u * (n))
+#define PGX_REG_VERTEX_X(n)     (0x120u + 16u * (uint32_t)(n))
+#define PGX_REG_VERTEX_Y(n)     (0x124u + 16u * (uint32_t)(n))
 #define PGX_REG_FAN_Y           0x128u                  /* 11.3 */
 #define PGX_REG_DRAW_COLOR      0x12cu
 #define PGX_REG_CLID            0x148u
-#define PGX_REG_MATRIX(n)       (0x160u + 4u * (n))     /* 6.4 */
-#define PGX_REG_DEPTH(n)        (0x184u + 4u * (n))
+#define PGX_REG_MATRIX(n)       (0x160u + 4u * (uint32_t)(n))     /* 6.4 */
+#define PGX_REG_DEPTH(n)        (0x184u + 4u * (uint32_t)(n))
 #define PGX_REG_GRAD_DX(c)      (0x1a0u + 8u * (c))     /* 7.4 */
 #define PGX_REG_GRAD_DY(c)      (0x1a4u + 8u * (c))
 #define PGX_REG_GRAD_START(c)   (0x1c0u + 4u * (c))
@@ -44,7 +44,7 @@
 #define PGX_REG_ID              0x1ecu                  /* 4.6 */
 #define PGX_REG_CONFIG          0x1f0u
 #define PGX_REG_CONFIGH         0x1f4u
-#define PGX_REG_CONST(n)        (0x200u + 4u * (n))     /* 4.2 */
+#define PGX_REG_CONST(n)        (0x200u + 4u * (uint32_t)(n))     /* 4.2 */
 #define PGX_REG_VERTEX_MODE     0x388u
 #define PGX_REG_HOLD            0xff4u                  /* 4.7 */
 
