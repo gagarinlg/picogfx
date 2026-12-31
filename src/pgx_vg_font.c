@@ -187,7 +187,7 @@ static void draw_line(const line *l, const char *s, float x, float y, float spac
         run(l->end, &at, y, space, x + limit, m, box, gap + 2 * grow, 0);
         if (box[0] > box[2]) break;
 
-        if (!pgx_v_begin(box, m, grow, q, PGX_VG_FILL_NON_ZERO, 0)) continue;
+        if (!pgx_v_begin(box, m, grow, q, PGX_VG_FILL_NON_ZERO)) continue;
         run(at.s, &from, y, space, x + limit, m, 0, 0, width);
         pgx_v_end(PGX_VG_FILL_NON_ZERO, q, m, alpha);
         any = true;
@@ -329,7 +329,7 @@ pgx_font_t *pgx_vg_generate_raster_font(int size, int pool)
         pgx_i.tex[0] = (pgx_i_tex){ (uint32_t)bo.base_phys + o->bitmapOffset, PGX_L8, 0, o->width, h, o->width };
         pgx_i.clip[0] = pgx_i.clip[1] = 0; pgx_i.clip[2] = o->width; pgx_i.clip[3] = h;
         pgx_i.lost |= PGX_LOST_TEX(0) | PGX_LOST_CLIP;
-        if (pgx_v_begin(box, one, 0, &q, PGX_VG_FILL_NON_ZERO, 0)) { pgx_v_add_fill(&s, one); pgx_v_end(PGX_VG_FILL_NON_ZERO, &q, one, 1); }
+        if (pgx_v_begin(box, one, 0, &q, PGX_VG_FILL_NON_ZERO)) { pgx_v_add_fill(&s, one); pgx_v_end(PGX_VG_FILL_NON_ZERO, &q, one, 1); }
     }
     pgx_v.masking = masking;
     pgx_v.blend = blend;

@@ -75,8 +75,8 @@ extern PGX_THREAD_LOCAL pgx_v_context pgx_v;
 
 uint32_t pgx_v_error(uint32_t e);                               /* note and return it */
 /* Several shapes with one paint: begin (box in the coordinates of m), add as often as needed, end. m may differ from shape to
-   shape. only: the shape if there is just one, else 0. false = nothing visible or an error; then neither add nor end. */
-bool     pgx_v_begin(const float *box, const float *m, float grow, const pgx_v_paint *q, uint8_t rule, const pgx_v_shape *only);
+   shape. false = nothing visible or an error; then neither add nor end. */
+bool     pgx_v_begin(const float *box, const float *m, float grow, const pgx_v_paint *q, uint8_t rule);
 void     pgx_v_add_fill(const pgx_v_shape *s, const float *m);
 void     pgx_v_add_stroke(const pgx_v_shape *s, const float *m, float width);
 void     pgx_v_end(uint8_t rule, const pgx_v_paint *q, const float *m, float alpha);

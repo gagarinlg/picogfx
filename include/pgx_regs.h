@@ -47,6 +47,7 @@
 #define PGX_REG_CONFIG          0x1f0u
 #define PGX_REG_CONFIGH         0x1f4u
 #define PGX_REG_CONST(n)        (0x200u + 4u * (uint32_t)(n))     /* 4.2 */
+#define PGX_REG_VERTEX_MATRIX(n) (0x360u + 4u * (uint32_t)(n))
 #define PGX_REG_VERTEX_MODE     0x388u
 #define PGX_REG_HOLD            0xff4u                  /* 4.7 */
 
