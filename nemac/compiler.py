@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Malte Langermann
 """GLSL source -> verified Nema program, with C header output."""
 import random
 import re

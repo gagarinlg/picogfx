@@ -1,4 +1,6 @@
 #!/bin/sh
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Malte Langermann
 # Builds the simulator and the test programs for both chips into build/. With VENDOR set to the directory that holds the
 # vendor's packages (NemaGFX_...), the same tests are built with the vendor library as well.
 #   ARM_GCC   directory of arm-none-eabi-gcc     HOST_GCC   directory of a gcc for the PC (makes a DLL)

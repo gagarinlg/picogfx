@@ -1,3 +1,5 @@
+/* SPDX-License-Identifier: MIT */
+/* Copyright (c) 2026 Malte Langermann */
 __stack = 0x20010000;
 /* code in the AXI SRAM, where the GPU sees the pictures as well; stack in the DTCM */
 MEMORY { CODE (rwx) : ORIGIN = 0x24000000, LENGTH = 160K

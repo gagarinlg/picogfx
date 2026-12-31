@@ -1,3 +1,5 @@
+/* SPDX-License-Identifier: MIT */
+/* Copyright (c) 2026 Malte Langermann */
 /* Software model of the GPU for tests on a PC. */
 #ifndef PGX_SIM_H
 #define PGX_SIM_H

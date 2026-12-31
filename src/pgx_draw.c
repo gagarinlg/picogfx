@@ -1,3 +1,5 @@
+/* SPDX-License-Identifier: MIT */
+/* Copyright (c) 2026 Malte Langermann */
 /* Lines, polygons, circles, rounded rectangles, arcs. HARDWARE.md chapter 7.
    Filled shapes are cut at whole pixels and never cover a pixel twice, so translucent colours and textures work. */
 #include "pgx_internal.h"

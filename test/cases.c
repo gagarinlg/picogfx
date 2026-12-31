@@ -1,3 +1,5 @@
+/* SPDX-License-Identifier: MIT */
+/* Copyright (c) 2026 Malte Langermann */
 /* Test pictures. The same source is compiled for picogfx and, for comparison, for the vendor library; hence the original names. */
 #include "nema_core.h"
 #include "nema_font.h"

@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Malte Langermann
 """Makes test/tsvg_data.h: a TSVG file that uses every kind of table. HARDWARE.md, appendix B.4."""
 import os, struct
 class F(float): pass                    # float field

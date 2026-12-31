@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Malte Langermann
 """Access to a board through its ST-LINK with ST's GDB server. The processor is halted after the reset; only RAM and registers are written.
 
 STM32CUBEIDE names the directory of STM32CubeIDE; without it the newest one in C:/ST is taken."""

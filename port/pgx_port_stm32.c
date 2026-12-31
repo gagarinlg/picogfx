@@ -1,3 +1,5 @@
+/* SPDX-License-Identifier: MIT */
+/* Copyright (c) 2026 Malte Langermann */
 /* Platform code for the STM32H7S7 and the STM32U5G9: registers only, no HAL and no CMSIS needed.
  *
  *   -DPGX_PORT_STM32H7S7  or  -DPGX_PORT_STM32U5G9        required

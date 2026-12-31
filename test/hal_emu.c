@@ -1,3 +1,5 @@
+/* SPDX-License-Identifier: MIT */
+/* Copyright (c) 2026 Malte Langermann */
 /* Memory and register access for the test programs that run in a CPU emulator. Compiled for the library under test and,
    for comparison, for the vendor library; the names are those of the original interface. */
 #include "nema_core.h"

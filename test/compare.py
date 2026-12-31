@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Malte Langermann
 """Runs the test pictures with picogfx and with the vendor library and compares the results.
 
     python test/compare.py ELF_PICOGFX ELF_VENDOR h7s7|u5g9 SHEET.png [NAME ...]

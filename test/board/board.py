@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Malte Langermann
 """Draws the test pictures on a board and compares them with the simulator.
 
     python test/board/board.py u5g9|h7s7 SHEET.png [NAME ...]      after test/build.sh; needs the packages of test/compare.py

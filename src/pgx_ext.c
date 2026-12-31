@@ -1,3 +1,5 @@
+/* SPDX-License-Identifier: MIT */
+/* Copyright (c) 2026 Malte Langermann */
 /* Functions beyond the original interface, see pgx_ext.h. */
 #include "pgx_internal.h"
 #include "pgx_ext.h"

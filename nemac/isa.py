@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Malte Langermann
 """Nema pico shader ISA: encoder, disassembler and bit-exact model.
 
 Everything here was measured on an STM32H7S78-DK (GPU ID 0x86362000).

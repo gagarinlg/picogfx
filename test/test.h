@@ -1,3 +1,5 @@
+/* SPDX-License-Identifier: MIT */
+/* Copyright (c) 2026 Malte Langermann */
 #ifndef TEST_H
 #define TEST_H
 #include <stdint.h>

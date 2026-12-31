@@ -1,3 +1,5 @@
+/* SPDX-License-Identifier: MIT */
+/* Copyright (c) 2026 Malte Langermann */
 /* Test pictures on a board: started and asked for pictures by board.py through the debugger. Runs from RAM. */
 #include "pgx.h"
 #include "../test.h"

@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Malte Langermann
 """Optimizer: finds a short program by searching over register contents.
 
 The state is the symbolic content of the 16 register bytes. Each step tries every useful

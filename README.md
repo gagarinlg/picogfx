@@ -1,6 +1,6 @@
 # picogfx: graphics library for the Nema pico GPU (GPU2D / NeoChrom)
 
-A C99 library for the GPU of the STM32H7S7 and the STM32U5G9. It draws rectangles, images, text and vector graphics without a vendor library. The variant is recognised at run time; the same code and the same command lists functions work on both.
+A C99 library for the GPU of the STM32H7S7 and the STM32U5G9. It draws rectangles, images, text and vector graphics without a vendor library. The variant is recognised at run time; the same code works on both.
 
 It is written from a hardware manual (`HARDWARE.md`, not part of this repository), which rests on measurements, and from the observed behaviour of the original library. It contains no code of the vendor.
 
@@ -76,7 +76,10 @@ sh test/build.sh
 python test/compare.py build/own_h7s7.elf build/vendor_h7s7.elf h7s7 sheet.png
 python test/board/board.py u5g9 sheet.png         # on an STM32U5G9J-DK2
 ```
-There are 143 test pictures. Those that also exist in the original are compared with it, except where the difference is intended.
+There are 144 test pictures. Those that also exist in the original are compared with it, except where the difference is intended.
 
 ## Legal
 The functions, names and structures of the original interface are reproduced for compatibility. NemaGFX and NemaVG are products of Think Silicon; this library is not connected with them or with STMicroelectronics. The original library is needed for the comparison tests only and is not included. Have the legal situation checked before publishing or selling products based on this library.
+
+## Licence
+MIT, see [LICENSE](LICENSE). Every source file carries the identifier `SPDX-License-Identifier: MIT`.

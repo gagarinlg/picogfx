@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Malte Langermann
 precision lowp float;
 varying vec2 v_uv; varying vec2 v_pos;
 // premultiplied source over destination, without the ROP unit

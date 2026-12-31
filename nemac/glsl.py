@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Malte Langermann
 """Front end: a small GLSL ES 1.00 fragment shader subset -> per-channel expression terms.
 
 Values are 8-bit channels in 0..1; every intermediate result is clamped to 0..1.

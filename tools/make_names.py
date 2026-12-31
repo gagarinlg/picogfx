@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Malte Langermann
 """Writes include/pgx_nema_names.h, the headers in compat/ and compat/nema_symbols.txt from the public headers.
 
     python tools/make_names.py
@@ -19,7 +21,7 @@ SHIMS = {'nema_vg.h': 'pgx_vg.h', 'nema_vg_context.h': 'pgx_vg.h', 'nema_vg_path
 SHIMS.update({'nema_%s.h' % n: 'pgx.h' for n in ('core', 'hal', 'sys_defs', 'cmdlist', 'graphics', 'raster', 'blender', 'math', 'matrix3x3', 'matrix4x4',
                                                 'easing', 'interpolators', 'transitions', 'provisional', 'error', 'version')})
 SHIMS['tsi_malloc.h'] = 'pgx.h'
-MARK = '/* Written by tools/make_names.py. Do not edit. */\n'
+MARK = '/* SPDX-License-Identifier: MIT */\n/* Copyright (c) 2026 Malte Langermann */\n/* Written by tools/make_names.py. Do not edit. */\n'
 
 def names():
     seen = []

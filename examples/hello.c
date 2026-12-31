@@ -1,3 +1,5 @@
+/* SPDX-License-Identifier: MIT */
+/* Copyright (c) 2026 Malte Langermann */
 /* A panel with shadow, a gradient, a rotated image and curves, drawn into a buffer of 320 x 240 pixels in RGB565.
    Runs on both variants. Showing the buffer on a display is up to the application. */
 #include "pgx.h"

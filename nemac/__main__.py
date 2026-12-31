@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Malte Langermann
 """python -m nemac shader.frag [...] [-o shaders.h]   |   python -m nemac --dis HHHHHHHH_LLLLLLLL ..."""
 import argparse
 import os

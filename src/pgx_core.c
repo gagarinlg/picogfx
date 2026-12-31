@@ -1,3 +1,5 @@
+/* SPDX-License-Identifier: MIT */
+/* Copyright (c) 2026 Malte Langermann */
 /* Start, job ring, command lists, allocator. HARDWARE.md chapter 3. */
 #include "pgx_internal.h"
 

@@ -1,3 +1,5 @@
+/* SPDX-License-Identifier: MIT */
+/* Copyright (c) 2026 Malte Langermann */
 /* picogfx: functions beyond the original interface.
  *
  * Everything here works on both known variants unless a comment says otherwise. The functions draw through the bound command list

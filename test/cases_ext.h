@@ -1,3 +1,5 @@
+/* SPDX-License-Identifier: MIT */
+/* Copyright (c) 2026 Malte Langermann */
 /* Pictures of the functions in pgx_ext.h. There is nothing to compare them with; they are checked by eye and for simulator errors.
    In the vendor's test program they are empty. */
 #ifdef PGX_H

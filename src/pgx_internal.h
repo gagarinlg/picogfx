@@ -1,3 +1,5 @@
+/* SPDX-License-Identifier: MIT */
+/* Copyright (c) 2026 Malte Langermann */
 /* Shared by the source files of picogfx; not part of the interface. */
 #ifndef PGX_INTERNAL_H
 #define PGX_INTERNAL_H

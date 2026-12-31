@@ -1,3 +1,5 @@
+/* SPDX-License-Identifier: MIT */
+/* Copyright (c) 2026 Malte Langermann */
 /* Trigonometry, matrices, easing. Single precision only; nothing here touches the GPU. */
 #include "pgx_internal.h"
 

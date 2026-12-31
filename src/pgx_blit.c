@@ -1,3 +1,5 @@
+/* SPDX-License-Identifier: MIT */
+/* Copyright (c) 2026 Malte Langermann */
 /* Images, interpolation of attributes, transitions. */
 #include "pgx_internal.h"
 

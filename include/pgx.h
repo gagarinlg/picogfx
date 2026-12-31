@@ -1,3 +1,5 @@
+/* SPDX-License-Identifier: MIT */
+/* Copyright (c) 2026 Malte Langermann */
 /* picogfx - open driver library for the Nema pico GPU (ST: GPU2D, NeoChrom, NeoChromVG).
  *
  * Works on both known variants of the core and finds out at run time which one it has:

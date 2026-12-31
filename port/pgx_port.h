@@ -1,3 +1,5 @@
+/* SPDX-License-Identifier: MIT */
+/* Copyright (c) 2026 Malte Langermann */
 /* Functions of pgx_port_stm32.c beyond the platform interface in pgx.h. */
 #ifndef PGX_PORT_H
 #define PGX_PORT_H

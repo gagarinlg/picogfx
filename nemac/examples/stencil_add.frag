@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Malte Langermann
 // First pass of a filled path on a core with vector unit: python -m nemac --chip u5g9 stencil_add.frag
 precision lowp float;
 varying vec2 v_pos;

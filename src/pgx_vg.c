@@ -1,3 +1,5 @@
+/* SPDX-License-Identifier: MIT */
+/* Copyright (c) 2026 Malte Langermann */
 /* Vector graphics: stencil, paths, strokes, paints. HARDWARE.md 11.3 (vector unit) and 11.7 (without it).
  *
  * A shape is collected in the stencil as winding numbers with fractions at the edges: 0x80 is zero, one winding is 8 steps with

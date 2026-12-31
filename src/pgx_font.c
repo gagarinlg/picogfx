@@ -1,3 +1,5 @@
+/* SPDX-License-Identifier: MIT */
+/* Copyright (c) 2026 Malte Langermann */
 /* Text with bitmap fonts. */
 #include "pgx_internal.h"
 #include "pgx_font.h"

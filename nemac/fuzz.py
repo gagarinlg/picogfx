@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Malte Langermann
 """python -m nemac.fuzz SEED SECONDS [CHIP]: random shaders, compiled and checked against exact arithmetic."""
 import random
 import sys

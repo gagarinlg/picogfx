@@ -1,3 +1,5 @@
+/* SPDX-License-Identifier: MIT */
+/* Copyright (c) 2026 Malte Langermann */
 /* picogfx: vector graphics - paths, strokes, gradients, text from outlines, TSVG files.
  *
  * On a core with vector unit (STM32U5G9) curves go to the GPU as they are. On the others the CPU splits them into chords and

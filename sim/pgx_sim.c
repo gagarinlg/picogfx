@@ -1,3 +1,5 @@
+/* SPDX-License-Identifier: MIT */
+/* Copyright (c) 2026 Malte Langermann */
 /* Software model of the Nema pico GPU, written from HARDWARE.md. Not needed on the target: it runs command lists on a PC.
    Instructions, formats, filter, blending and colour gradient are bit-exact where the manual says so. Coverage of smooth
    edges is an approximation with 4 x 4 samples per pixel. See pgx_sim.h. */

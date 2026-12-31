@@ -1,3 +1,5 @@
+/* SPDX-License-Identifier: MIT */
+/* Copyright (c) 2026 Malte Langermann */
 /* Textures, blend modes, drawing state. HARDWARE.md chapters 4, 5, 6 and 8. */
 #include "pgx_internal.h"
 

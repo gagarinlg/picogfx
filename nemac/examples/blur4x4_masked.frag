@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Malte Langermann
 // 4 x 4 box blur with a tint and a mask: too long for 16 words when the background is mixed in as well
 precision lowp float;
 varying vec2 v_uv; varying vec2 v_pos;

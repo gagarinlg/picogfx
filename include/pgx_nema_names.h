@@ -1,3 +1,5 @@
+/* SPDX-License-Identifier: MIT */
+/* Copyright (c) 2026 Malte Langermann */
 /* Written by tools/make_names.py. Do not edit. */
 /* The names of the vendor's interface for the functions, types and constants of picogfx. Active if PGX_NEMA_NAMES is defined, as
    it is in the headers of compat/. Do not include the vendor's headers in the same source file. */

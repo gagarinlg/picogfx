@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Malte Langermann
 precision lowp float;
 varying vec2 v_uv; varying vec2 v_pos;
 // 1-2-1 blur. The distance 2 stands for any: the library writes other values into the two offset constants.

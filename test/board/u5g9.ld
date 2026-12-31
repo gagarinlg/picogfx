@@ -1,3 +1,5 @@
+/* SPDX-License-Identifier: MIT */
+/* Copyright (c) 2026 Malte Langermann */
 __stack = 0x20040000;
 /* code in SRAM1 behind the stack, everything else in SRAM3 to SRAM5 */
 MEMORY { CODE (rwx) : ORIGIN = 0x20040000, LENGTH = 512K

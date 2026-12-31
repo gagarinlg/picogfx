@@ -1,3 +1,5 @@
+/* SPDX-License-Identifier: MIT */
+/* Copyright (c) 2026 Malte Langermann */
 /* Pictures of the vector part, included by cases.c. The font of the tests is made of simple shapes. */
 #include "nema_vg.h"
 #include "nema_vg_font.h"

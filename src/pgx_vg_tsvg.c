@@ -1,3 +1,5 @@
+/* SPDX-License-Identifier: MIT */
+/* Copyright (c) 2026 Malte Langermann */
 /* TSVG files. HARDWARE.md, appendix B.4. The file is a FlatBuffer: a table begins with the distance back to its list of fields,
    which gives the place of every field in the table; strings and vectors begin with their length. */
 #include "pgx_vg_internal.h"

@@ -1,3 +1,5 @@
+/* SPDX-License-Identifier: MIT */
+/* Copyright (c) 2026 Malte Langermann */
 /* made by make_tsvg.py */
 static const uint32_t tsvg_data[] = {
     0x00000014, 0x47565354, 0x0014000c, 0x00080004, 0x0010000c, 0x0000000c, 0x00000010, 0x43000000, 0x43000000, 0x000004d4,

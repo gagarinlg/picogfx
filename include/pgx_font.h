@@ -1,3 +1,5 @@
+/* SPDX-License-Identifier: MIT */
+/* Copyright (c) 2026 Malte Langermann */
 /* picogfx: text with bitmap fonts. Strings are UTF-8; '\n' starts a new line.
    The structures are those of the original interface, so fonts made with the vendor's converter can be used. */
 #ifndef PGX_FONT_H
