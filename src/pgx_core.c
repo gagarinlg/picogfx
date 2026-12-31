@@ -272,7 +272,13 @@ PGX_FAST void pgx_i_cmd(uint32_t reg, uint32_t value)
    gradient as well, since it was not examined whether drawing changes it. */
 static inline bool filtered(uint32_t reg)
 {
-    return reg < 0x40u || (reg >= 0x110u && reg < 0x120u) || reg == PGX_REG_DRAW_COLOR || (reg >= 0x160u && reg < 0x184u) || (reg >= 0x1d0u && reg < PGX_SHADOW);
+    static const uint32_t kept[PGX_SHADOW / 128 + 1] = {
+        0x0000ffffu,                                            /* 0x000..0x03c textures */
+        0,
+        0xff0008f0u,                                            /* 0x110..0x11c, DRAW_COLOR, 0x160..0x17c */
+        0xfff00001u,                                            /* 0x180, 0x1d0..0x1fc */
+        0x0000000fu };                                          /* 0x200..0x20c constants */
+    return reg < PGX_SHADOW && kept[reg / 128] >> (reg / 4 & 31) & 1u;
 }
 
 static inline void forget(uint32_t reg) { pgx_i.known[reg / 128] &= ~(1u << (reg / 4 & 31)); }
@@ -301,12 +307,15 @@ static inline void note(uint32_t reg, uint32_t value)
 
 PGX_FAST void pgx_i_set(uint32_t reg, uint32_t value)
 {
-    uint32_t i = reg / 4, b = 1u << (i & 31);
+    uint32_t *p;
     if (filtered(reg)) {
-        if (pgx_i.known[i >> 5] & b && pgx_i.shadow[i] == value) return;
+        if (pgx_i.known[reg / 128] >> (reg / 4 & 31) & 1u && pgx_i.shadow[reg / 4] == value) return;
+        p = pgx_i_room(2);                                      /* a new list may begin here, after which nothing is known */
+        if (!p) return;
         note(reg, value);
-    }
-    pgx_i_cmd(reg, value);
+    } else if (!(p = pgx_i_room(2))) return;
+    p[0] = reg; p[1] = value;
+    pgx_i.cl->offset += 2;
 }
 
 /* Commands from outside: remember what they change. */
@@ -468,7 +477,7 @@ int pgx_i_program(const pgx_word *w, int n)
 {
     int size = pgx_i_dev.words;
     if (n > size) return -1;
-    for (int s = 0; s + n <= size; s++) {
+    for (int s = 0; s + n <= size && pgx_i.imem_known >> s; s++) {
         int i = 0;
         while (i < n && pgx_i.imem_known >> (s + i) & 1u && pgx_i.imem[s + i].lo == w[i].lo && pgx_i.imem[s + i].hi == w[i].hi) i++;
         if (i == n) return s;
