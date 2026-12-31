@@ -114,11 +114,14 @@ typedef struct {
     void (*close)(void);
 } sink;
 
+static PGX_THREAD_LOCAL bool of_an_arc;      /* the curve that is drawn */
+
 /* Elliptical arc as cubic curves (the construction of the SVG specification, appendix B.2.4) */
 static PGX_RARE void arc(const sink *k, const pgx_v_shape *s, point p, const float *d, point e, bool large, bool sweep)
 {
 #define OUT(X, Y) (point){ (X) * s->sx + s->ox, (Y) * s->sy + s->oy }
-    float rx = fabsf(d[0]), ry = fabsf(d[1]), co = pgx_cos(d[2]), si = pgx_sin(d[2]);
+    const float turned = d[2] * (PGX_PI / 180);
+    float rx = fabsf(d[0]), ry = fabsf(d[1]), co = pgx_i_cos_r(turned), si = pgx_i_sin_r(turned);
     if (rx < 1e-6f || ry < 1e-6f || (p.x == e.x && p.y == e.y)) { k->line(OUT(e.x, e.y)); return; }
     float hx = 0.5f * (p.x - e.x), hy = 0.5f * (p.y - e.y), x = (co * hx + si * hy) / rx, y = (co * hy - si * hx) / ry;       /* on the unit circle */
     float l = x * x + y * y, f = 0;
@@ -143,7 +146,9 @@ static PGX_RARE void arc(const sink *k, const pgx_v_shape *s, point p, const flo
         point q[3];
         for (int i = 0; i < 3; i++) q[i] = OUT(mx + co * rx * u[2 * i] - si * ry * u[2 * i + 1], my + si * rx * u[2 * i] + co * ry * u[2 * i + 1]);
         if (last) q[2] = OUT(e.x, e.y);
+        of_an_arc = true;
         k->cubic(q[0], q[1], q[2]);
+        of_an_arc = false;
         c0 = c1;
         s0 = s1;
     }
@@ -656,6 +661,17 @@ static void quick_curve(const point *p, int n, uint32_t cmd)     /* p: from the 
     const point e = p[n - 1];
     uint32_t *w = pgx_i_room(36);
     if (!w) return;
+
+    if (of_an_arc) {                                            /* arcs are seen from the centre, like in the original library */
+        if (g.fan_moved) w = fan_back(w);
+        w = float_vertex(w, 0, g.p);
+        for (int i = 0; i < n; i++) w = float_vertex(w, i + 1, p[i]);
+        w[0] = PGX_CMD_HOLD | PGX_REG_DRAW_CMD;
+        w[1] = cmd | g.aa;
+        pgx_i_end(w + 2);
+        g.p = e;
+        return;
+    }
 
     w[0] = PGX_REG_FAN_X + 0x21cu;                              /* as floating point numbers */
     w[1] = pgx_i_bits(g.p.x);
