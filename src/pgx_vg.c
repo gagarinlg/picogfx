@@ -1685,7 +1685,7 @@ static PGX_THREAD_LOCAL struct {
     bool    placed;                     /* points are transformed before curves are divided */
     bool    outline;                    /* of a shape: its curves and lines meet without corners */
     bool    seamless;                   /* that includes its start */
-    bool    loop;                       /* a shape with dashes: they have their caps where its end meets its start, and a corner */
+    bool    loop;                       /* a shape: with dashes it always has caps at its ends, and a corner where they meet */
 } pen;
 
 enum { LONG_SIDES = PGX_AA_E0 | PGX_AA_E2, START_SIDE = PGX_AA_E3, END_SIDE = PGX_AA_E1, OUTER_SIDES = PGX_AA_E1 | PGX_AA_E2, CAP_SIDES = PGX_AA_E1 | PGX_AA_E2 | PGX_AA_E3 };
@@ -1873,6 +1873,7 @@ static bool miter(const segment_t *a, const segment_t *b, point *v)
 {
     const point al = left_of(a->b, a->n), ar = right_of(a->b, a->n), bl = left_of(b->a, b->m), br = right_of(b->a, b->m);
     point l, r;
+    if (b->a.x == b->b.x && b->a.y == b->b.y) return false;     /* a dash without length has no direction */
     if (!crossing(left_of(a->a, a->m), al, bl, left_of(b->b, b->n), &l)) return false;
     if (!crossing(right_of(a->a, a->m), ar, br, right_of(b->b, b->n), &r)) return false;
     if (near_length(l.x - r.x, l.y - r.y) > pgx_v.miter * 2 * pen.h) return false;
@@ -2155,6 +2156,13 @@ static void dashed_part(int n, bool closed)
 
                 const bool empty = to == 0 || left == 0;
                 if (!empty && (at > 0 || to < length)) part = segment(part.a, part.b);
+                /* The pattern reached just the start of the line: a piece without length that has the same direction whatever the line has,
+                   for its caps opposite to that for the join. */
+                if (to == 0) {
+                    part.b = part.a;
+                    part.n = (point){ pen.hx, 0 };
+                    part.m = (point){ -pen.hx, 0 };
+                }
                 const bool start = begins, corner = goes_on, smooth = inside_curve(i) || inside_curve(i + 1);
                 const uint32_t sides = (start ? start_side : 0) | (shown ? end_side : 0);
                 if (!any) first = part;
@@ -2166,9 +2174,10 @@ static void dashed_part(int n, bool closed)
                     if (start && any) cap(part.a, &part, false, pgx_v.cap0);
                     if (shown) cap(part.b, &part, true, pgx_v.cap1);
                 }
-                goes_on = !ends && !empty;
+                goes_on = !ends;
                 begins = false;
                 before = part;
+                if (to == 0) before.n = part.m;
                 any = true;
             }
 
@@ -2197,10 +2206,11 @@ static void dashed_part(int n, bool closed)
         join(&before, &first, false);
         return;
     }
-    /* Also if the path ends in a gap: then the cap gets drawn twice, which is visible with translucent colours only. */
-    if (!ends && !closed) cap(before.b, &before, true, pgx_v.cap1);
+    /* Also if the path ends in a gap: then the cap gets drawn twice, which is visible with translucent colours only. Shapes get it even if
+       a dash or gap ends just there. */
+    if ((!ends || pen.loop) && !closed) cap(before.b, &before, true, pgx_v.cap1);
     cap(first.a, &first, false, pgx_v.cap0);
-    if (pen.loop && reaches) join(&before, &first, false);
+    if (pen.loop && reaches && n > 2) join(&before, &first, false);
 }
 
 static void stroke_part(bool closed)
@@ -2422,8 +2432,9 @@ static void add_thin(const pgx_v_shape *s, const float *m)
     }
 
     pen.thin = true;
+    pen.placed = pen.outline;                                   /* a single line: it is transformed before it is divided */
     stroke(s, m, 1);
-    pen.thin = false;
+    pen.thin = pen.placed = false;
 }
 
 /* the ROP alone can do it; otherwise the opacity needs the program that also mixes with the target */
@@ -2789,7 +2800,7 @@ static bool strokes_directly(const float *m, const pgx_v_paint *q, const float *
     return (*thin && !(clear && overlaps && pgx_v.blend & PGX_BLOP_SRC_PREMULT)) || !overlaps || !clear || (pgx_v.blend & 0xf0f) != PGX_BL_SRC_OVER;
 }
 
-/* An outline with dashes; the path ends at its start, but is not closed. */
+/* The outline of a shape as a path, for dashes. It ends at its start, but is not closed. */
 static uint32_t draw_dashed_outline(const pgx_v_shape *s, const float *box, const float *m, const pgx_v_paint *q)
 {
     pen.loop = true;
@@ -2824,7 +2835,7 @@ uint32_t pgx_vg_draw_line(float x1, float y1, float x2, float y2, pgx_matrix3x3_
     pgx_v_total(m ? &m[0][0] : 0, t);
 
     /* With other ends the original library takes it for any other path. */
-    if (pgx_v.cap0 != PGX_VG_CAP_BUTT || pgx_v.cap1 != PGX_VG_CAP_BUTT) return pgx_v_draw(&s, box, t, q, PGX_VG_STROKE);
+    if (pgx_v.cap0 != PGX_VG_CAP_BUTT || pgx_v.cap1 != PGX_VG_CAP_BUTT) return draw_dashed_outline(&s, box, t, q);
 
     return draw_outline(&s, box, t, q, false);
 }
