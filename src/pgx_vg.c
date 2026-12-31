@@ -1,0 +1,1471 @@
+/* Vector graphics: stencil, paths, strokes, paints. HARDWARE.md 11.3 (vector unit) and 11.7 (without it).
+ *
+ * A shape is collected in the stencil as winding numbers with fractions at the edges: 0x80 is zero, one winding is 8 steps with
+ * the vector unit and 16 without. Then the box around the shape is drawn with the paint, and the program makes the stencil
+ * the coverage. Shapes whose whole outline can be seen from one point are drawn directly instead. */
+#include "pgx_vg_internal.h"
+
+PGX_THREAD_LOCAL pgx_v_context pgx_v;
+
+#define GUARD   8192.0f         /* coordinates beyond it are cut, far inside the 16.16 range */
+#define LOST    (PGX_LOST_BLEND | PGX_LOST_CONST | PGX_LOST_COLOR | PGX_LOST_TEX(1) | PGX_LOST_TEX(2) | PGX_LOST_TEX(3))
+#define ZERO    4               /* operand C = C0, which is 0 during all of this */
+
+uint32_t pgx_v_error(uint32_t e) { pgx_v.error |= e; return e; }
+uint32_t pgx_vg_get_error(void) { uint32_t e = pgx_v.error; pgx_v.error = 0; return e; }
+
+/* ------------------------------------------------------------------ matrices, row by row */
+void pgx_v_mul(const float *a, const float *b, float *r)
+{
+    float t[9];
+    for (int i = 0; i < 3; i++) for (int j = 0; j < 3; j++) t[3 * i + j] = a[3 * i] * b[j] + a[3 * i + 1] * b[3 + j] + a[3 * i + 2] * b[6 + j];
+    memcpy(r, t, sizeof t);
+}
+
+static const float identity[9] = { 1, 0, 0, 0, 1, 0, 0, 0, 1 };
+void pgx_v_total(const float *m, float *r)
+{
+    if (!m) m = identity;
+    if (pgx_v.has_global) pgx_v_mul(pgx_v.global, m, r);
+    else memmove(r, m, 9 * sizeof *r);
+}
+
+static bool inverse(const float *m, float *r)
+{
+    pgx_matrix3x3_t t;
+    memcpy(t, m, sizeof t);
+    if (pgx_mat3x3_invert(t)) return false;
+    memcpy(r, t, sizeof t);
+    return true;
+}
+
+static bool affine(const float *m) { return m[6] == 0 && m[7] == 0 && m[8] == 1; }
+float pgx_v_scale(const float *m) { return sqrtf(fabsf(m[0] * m[4] - m[1] * m[3])); }
+static float largest_scale(const float *m) { return sqrtf(pgx_i_maxf(m[0] * m[0] + m[3] * m[3], m[1] * m[1] + m[4] * m[4])); }
+
+typedef struct { float x, y; } point;
+static point apply(const float *m, float x, float y)
+{
+    point p = { m[0] * x + m[1] * y + m[2], m[3] * x + m[4] * y + m[5] };
+    if (!affine(m)) {
+        float w = pgx_i_maxf(m[6] * x + m[7] * y + m[8], 1e-4f);                /* points behind the viewer are not cut exactly */
+        p.x /= w; p.y /= w;
+    }
+    return p;
+}
+
+/* ------------------------------------------------------------------ reading a path */
+typedef struct {
+    void (*move)(point p);
+    void (*line)(point p);
+    void (*quad)(point a, point p);
+    void (*cubic)(point a, point b, point p);
+    void (*close)(void);
+} sink;
+
+/* Elliptical arc as cubic curves (the construction of the SVG specification, appendix B.2.4) */
+static void arc(const sink *k, const pgx_v_shape *s, point p, const float *d, point e, bool large, bool sweep)
+{
+#define OUT(X, Y) (point){ (X) * s->sx + s->ox, (Y) * s->sy + s->oy }
+    float rx = fabsf(d[0]), ry = fabsf(d[1]), co = pgx_cos(d[2]), si = pgx_sin(d[2]);
+    if (rx < 1e-6f || ry < 1e-6f || (p.x == e.x && p.y == e.y)) { k->line(OUT(e.x, e.y)); return; }
+    float hx = 0.5f * (p.x - e.x), hy = 0.5f * (p.y - e.y), x = (co * hx + si * hy) / rx, y = (co * hy - si * hx) / ry;       /* on the unit circle */
+    float l = x * x + y * y, f = 0;
+    if (l > 1) { l = sqrtf(l); rx *= l; ry *= l; x /= l; y /= l; }
+    else f = sqrtf(pgx_i_maxf(0, 1 / l - 1)) * (large != sweep ? 1.0f : -1.0f);
+    float cx = f * y, cy = -f * x;                                              /* centre, seen from the middle of the chord */
+    float a0 = atan2f(y - cy, x - cx), da = atan2f(-y - cy, -x - cx) - a0;
+    if (sweep && da < 0) da += 6.2831853f;
+    if (!sweep && da > 0) da -= 6.2831853f;
+    float mx = 0.5f * (p.x + e.x), my = 0.5f * (p.y + e.y);
+    int n = pgx_i_max(1, pgx_i_ceil(fabsf(da) / 1.58f));
+    float st = da / (float)n, t = 4.0f / 3.0f * tanf(st / 4);
+    float c0 = cosf(a0), s0 = sinf(a0);
+    for (int i = 1; i <= n; i++) {
+        float a = a0 + st * (float)i, c1 = cosf(a), s1 = sinf(a);
+        const float u[6] = { cx + c0 - t * s0, cy + s0 + t * c0, cx + c1 + t * s1, cy + s1 - t * c1, cx + c1, cy + s1 };
+        point q[3];
+        for (int j = 0; j < 3; j++) q[j] = OUT(mx + co * rx * u[2 * j] - si * ry * u[2 * j + 1], my + si * rx * u[2 * j] + co * ry * u[2 * j + 1]);
+        if (i == n) q[2] = OUT(e.x, e.y);
+        k->cubic(q[0], q[1], q[2]);
+        c0 = c1; s0 = s1;
+    }
+#undef OUT
+}
+
+/* false = the data ends too early or a segment is unknown */
+static bool walk(const pgx_v_shape *s, const sink *k)
+{
+    static const uint8_t need[12] = { 0, 2, 2, 1, 1, 4, 6, 2, 4, 5, 1, 1 };
+    const float *d = s->data;
+    size_t left = s->nd;
+    point p = { 0, 0 }, start = p, c = p;       /* end of the last segment, start of this part, last control point */
+    int last = 0;
+    bool open = false;
+#define OUT(q) (point){ (q).x * s->sx + s->ox, (q).y * s->sy + s->oy }
+#define PT(i)  (point){ d[i] + r.x, d[(i) + 1] + r.y }
+    for (size_t i = 0; i < s->ns; i++) {
+        int g = s->seg[i] & PGX_VG_PRIM_MASK;
+        if (g > (int)PGX_VG_PRIM_POLYLINE || left < need[g]) return false;
+        point r = { 0, 0 }, a, b, e;
+        if (s->seg[i] & PGX_VG_REL) r = p;
+        size_t used = need[g];
+        if (g == PGX_VG_PRIM_CLOSE) { if (open) k->close(); open = false; p = start; last = 0; continue; }
+        if (g == PGX_VG_PRIM_MOVE) { start = p = PT(0); k->move(OUT(p)); open = true; last = 0; d += 2; left -= 2; continue; }
+        if (!open) { start = p; k->move(OUT(p)); open = true; }
+        switch (g) {
+        case PGX_VG_PRIM_LINE:  p = PT(0); k->line(OUT(p)); break;
+        case PGX_VG_PRIM_HLINE: p.x = d[0] + r.x; k->line(OUT(p)); break;
+        case PGX_VG_PRIM_VLINE: p.y = d[0] + r.y; k->line(OUT(p)); break;
+        case PGX_VG_PRIM_BEZIER_QUAD: case PGX_VG_PRIM_BEZIER_SQUAD:
+            if (g == PGX_VG_PRIM_BEZIER_QUAD) { a = PT(0); e = PT(2); }
+            else { a = p; if (last == PGX_VG_PRIM_BEZIER_QUAD) { a.x = 2 * p.x - c.x; a.y = 2 * p.y - c.y; } e = PT(0); }
+            k->quad(OUT(a), OUT(e));
+            c = a; p = e; g = PGX_VG_PRIM_BEZIER_QUAD;
+            break;
+        case PGX_VG_PRIM_BEZIER_CUBIC: case PGX_VG_PRIM_BEZIER_SCUBIC:
+            if (g == PGX_VG_PRIM_BEZIER_CUBIC) { a = PT(0); b = PT(2); e = PT(4); }
+            else { a = p; if (last == PGX_VG_PRIM_BEZIER_CUBIC) { a.x = 2 * p.x - c.x; a.y = 2 * p.y - c.y; } b = PT(0); e = PT(2); }
+            k->cubic(OUT(a), OUT(b), OUT(e));
+            c = b; p = e; g = PGX_VG_PRIM_BEZIER_CUBIC;
+            break;
+        case PGX_VG_PRIM_ARC:
+            e = PT(3);
+            arc(k, s, p, d, e, (s->seg[i] & PGX_VG_ARC_LARGE) != 0, (s->seg[i] & PGX_VG_ARC_CW) != 0);
+            p = e;
+            break;
+        default: {
+            if (!(d[0] >= 0) || d[0] > (float)(left - 1)) return false;
+            size_t n = (size_t)d[0] / 2;
+            used = 1 + 2 * n;
+            for (size_t j = 0; j < n; j++) { p = PT(1 + 2 * j); if (s->seg[i] & PGX_VG_REL) r = p; k->line(OUT(p)); }
+            if (g == PGX_VG_PRIM_POLYGON) { k->close(); open = false; p = start; }
+            break; }
+        }
+        last = g;
+        d += used; left -= used;
+    }
+#undef OUT
+#undef PT
+    return true;
+}
+
+/* box around the points, control points included */
+static PGX_THREAD_LOCAL float bb[4];
+static void box_point(point p) { if (p.x < bb[0]) bb[0] = p.x; if (p.y < bb[1]) bb[1] = p.y; if (p.x > bb[2]) bb[2] = p.x; if (p.y > bb[3]) bb[3] = p.y; }
+static void box_quad(point a, point p) { box_point(a); box_point(p); }
+static void box_cubic(point a, point b, point p) { box_point(a); box_point(b); box_point(p); }
+static void box_close(void) { }
+static void box_reset(void) { bb[0] = bb[1] = 1e30f; bb[2] = bb[3] = -1e30f; }
+bool pgx_v_bounds(const pgx_v_shape *s, float box[4])
+{
+    static const sink k = { box_point, box_point, box_quad, box_cubic, box_close };
+    box_reset();
+    bool good = walk(s, &k);
+    memcpy(box, bb, sizeof bb);
+    return good;
+}
+
+/* ------------------------------------------------------------------ the shape being drawn */
+static PGX_THREAD_LOCAL struct {
+    int      box[4];            /* pixels to be painted */
+    bool     cut;               /* coordinates have to be cut at guard */
+    float    guard[4];
+    float    m[9];              /* of the shape being added */
+    bool     curves;            /* the GPU can take the curves */
+    float    tol;               /* largest distance of a chord, pixels */
+    float    fan[2];
+    point    p, start;          /* after the matrix */
+    bool     open;
+    uint32_t aa;
+    uint32_t step[2];           /* CODEPTR for adding and subtracting */
+    uint32_t lost;
+    int      gradient;
+    /* direct drawing */
+    bool     collect;
+} g;
+
+static int chords(float dx, float dy, float k) { return pgx_i_min(200, pgx_i_max(1, pgx_i_ceil(sqrtf(k * hypotf(dx, dy) / (8 * g.tol))))); }
+
+static void set_vertex(int i, float x, float y)
+{
+    pgx_i_cmd(PGX_REG_VERTEX_X(i), (uint32_t)pgx_f2fx(x));
+    pgx_i_cmd(PGX_REG_VERTEX_Y(i), (uint32_t)pgx_f2fx(y));
+}
+
+/* Fill: the area between an edge and the centre of the fan, added or subtracted according to its direction */
+static void edge(point a, point b)
+{
+    float s = (a.x - g.fan[0]) * (b.y - g.fan[1]) - (a.y - g.fan[1]) * (b.x - g.fan[0]);
+    if (fabsf(s) < 1e-5f) return;
+    if (pgx_i_dev.vg) {
+        set_vertex(0, a.x, a.y);
+        set_vertex(1, b.x, b.y);
+        pgx_i_cmd(PGX_CMD_HOLD | PGX_REG_DRAW_CMD, PGX_DRAW_FAN_EDGE | (g.aa ? PGX_AA_E0 : 0));
+        return;
+    }
+    pgx_i_set(PGX_REG_CODEPTR, g.step[s < 0]);
+    set_vertex(0, g.fan[0], g.fan[1]);
+    set_vertex(1, a.x, a.y);
+    set_vertex(2, b.x, b.y);
+    pgx_i_cmd(PGX_CMD_HOLD | PGX_REG_DRAW_CMD, PGX_DRAW_TRIANGLE | (g.aa ? PGX_AA_E1 : 0));
+}
+
+static point clamped(point p)
+{
+    p.x = pgx_i_minf(pgx_i_maxf(p.x, g.guard[0]), g.guard[2]);
+    p.y = pgx_i_minf(pgx_i_maxf(p.y, g.guard[1]), g.guard[3]);
+    return p;
+}
+
+/* An edge that leaves the guard rectangle is moved onto its border there. As this maps the plane continuously onto the rectangle,
+   closed outlines stay closed, and the winding numbers inside do not change. */
+static void cut_edge(point a, point b)
+{
+    if (!g.cut) { edge(a, b); return; }
+    float t[6] = { 0 };
+    int n = 1;
+    for (int i = 0; i < 4; i++) {
+        float p = i & 1 ? a.y : a.x, q = i & 1 ? b.y : b.x, c = g.guard[i];
+        if ((p < c) != (q < c)) {
+            float v = (c - p) / (q - p);
+            int j = n++;
+            while (j > 1 && t[j - 1] > v) { t[j] = t[j - 1]; j--; }
+            t[j] = v;
+        }
+    }
+    t[n] = 1;
+    point u = clamped(a);
+    for (int i = 1; i <= n; i++) {
+        point v = clamped(i == n ? b : (point){ a.x + t[i] * (b.x - a.x), a.y + t[i] * (b.y - a.y) });
+        edge(u, v);
+        u = v;
+    }
+}
+
+static void fill_close(void) { if (g.open && (g.p.x != g.start.x || g.p.y != g.start.y)) cut_edge(g.p, g.start); g.p = g.start; g.open = false; }
+static void fill_move(point p) { fill_close(); g.p = g.start = apply(g.m, p.x, p.y); g.open = true; }
+static void fill_line(point p) { point q = apply(g.m, p.x, p.y); cut_edge(g.p, q); g.p = q; }
+static void fill_quad(point a, point e)
+{
+    point p = g.p, b = apply(g.m, a.x, a.y), q = apply(g.m, e.x, e.y);
+    if (g.curves) {
+        set_vertex(0, p.x, p.y); set_vertex(1, b.x, b.y); set_vertex(2, q.x, q.y);
+        pgx_i_cmd(PGX_CMD_HOLD | PGX_REG_DRAW_CMD, PGX_DRAW_FAN_QUADRATIC | (g.aa ? PGX_AA_E0 : 0));
+    } else {
+        int n = chords(p.x - 2 * b.x + q.x, p.y - 2 * b.y + q.y, 2);
+        for (int i = 1; i <= n; i++) {
+            float t = (float)i / (float)n, u = 1 - t;
+            point v = i == n ? q : (point){ u * u * p.x + 2 * u * t * b.x + t * t * q.x, u * u * p.y + 2 * u * t * b.y + t * t * q.y };
+            cut_edge(g.p, v);
+            g.p = v;
+        }
+    }
+    g.p = q;
+}
+static void fill_cubic(point a, point b, point e)
+{
+    point p = g.p, c = apply(g.m, a.x, a.y), d = apply(g.m, b.x, b.y), q = apply(g.m, e.x, e.y);
+    if (g.curves) {
+        set_vertex(0, p.x, p.y); set_vertex(1, c.x, c.y); set_vertex(2, d.x, d.y); set_vertex(3, q.x, q.y);
+        pgx_i_cmd(PGX_CMD_HOLD | PGX_REG_DRAW_CMD, PGX_DRAW_FAN_CUBIC | (g.aa ? PGX_AA_E0 : 0));
+    } else {
+        int n = pgx_i_max(chords(p.x - 2 * c.x + d.x, p.y - 2 * c.y + d.y, 6), chords(c.x - 2 * d.x + q.x, c.y - 2 * d.y + q.y, 6));
+        for (int i = 1; i <= n; i++) {
+            float t = (float)i / (float)n, u = 1 - t, k0 = u * u * u, k1 = 3 * u * u * t, k2 = 3 * u * t * t, k3 = t * t * t;
+            point v = i == n ? q : (point){ k0 * p.x + k1 * c.x + k2 * d.x + k3 * q.x, k0 * p.y + k1 * c.y + k2 * d.y + k3 * q.y };
+            cut_edge(g.p, v);
+            g.p = v;
+        }
+    }
+    g.p = q;
+}
+
+/* ------------------------------------------------------------------ gradients */
+/* Colour table: size x 1 pixels, drawn by the GPU in the order of the command list. So a gradient may be changed while the GPU
+   still draws with its old colours. */
+static bool table(pgx_v_grad *q)
+{
+    if (!q->n) { pgx_v_error(PGX_VG_ERR_INVALID_GRAD_STOPS); return false; }
+    if (q->size != q->want) {
+        if (q->bo.base_virt) pgx_buffer_destroy(&q->bo);
+        q->bo = pgx_buffer_create(4 * q->want + 1024);
+        q->size = q->bo.base_virt ? q->want : 0;
+        if (!q->size) { pgx_v_error(PGX_VG_ERR_BAD_BUFFER); return false; }
+        q->changed = true;
+    }
+    if (!q->changed && q->epoch == pgx_i.epoch) return true;    /* every list draws its own table, as an older one may never be run */
+    static const pgx_word out = { LO_OUT, HI_END | HI_R0 };
+    float n = (float)q->size;
+    pgx_i_tex t = { (uint32_t)q->bo.base_phys, PGX_RGBA8888, 0, 1, q->size, 4 };
+    pgx_i_tex_regs(0, &t);
+    pgx_i_set(PGX_REG_CLIPMIN, 0);
+    pgx_i_set(PGX_REG_CLIPMAX, pgx_i_yx(1, q->size));
+    pgx_i_set(PGX_REG_ROP, 1);
+    pgx_i_code(CODE(pgx_i_program(&out, 1)));
+    int y = 0;
+    for (int i = 0; i <= q->n; i++) {                           /* before the first stop, between two, behind the last */
+        int y1 = i == q->n ? q->size : pgx_i_min(q->size, pgx_i_max(0, pgx_i_ceil(q->pos[i] * n - 0.5f)));
+        if (y1 <= y) continue;
+        const float *a = &q->col[i ? i - 1 : 0].r, *b = &q->col[i == q->n ? i - 1 : i].r;
+        float p = i ? q->pos[i - 1] : 0, d = i && i < q->n ? q->pos[i] - p : 0, k = d > 0 ? 1 / d : 0;
+        for (int c = 0; c < 4; c++) {
+            float s = (b[c] - a[c]) * k;
+            pgx_i_cmd(PGX_REG_GRAD_START(c), (uint32_t)pgx_f2fx(a[c] + s * (((float)y + 0.5f) / n - p) + 0.5f));
+            pgx_i_cmd(PGX_REG_GRAD_DX(c), 0);
+            pgx_i_cmd(PGX_REG_GRAD_DY(c), (uint32_t)pgx_f2fx(s / n));
+        }
+        pgx_i_cmd(PGX_REG_STARTXY, pgx_i_yx(0, y));
+        pgx_i_cmd(PGX_REG_ENDXY, pgx_i_yx(1, y1));
+        pgx_i_cmd(PGX_CMD_HOLD | PGX_REG_DRAW_CMD, PGX_DRAW_RECT | PGX_DRAW_GRADIENT);
+        y = y1;
+    }
+    if (!pgx_i_dev.radial) {
+        /* A second table for lookups: a texel (v, v, v, v) used as coordinate finds entry (v & 15) << 4 | v >> 4 of 256. As 16 x 16
+           pixels that is the first table with rows and columns exchanged. */
+        static const pgx_word copy = { LO_OUT, HI_END | HI_R0 };
+        float f = n / 256;
+        const float turn[9] = { 0, 0, 0.5f, 16 * f, f, 0, 0, 0, 1 };        /* pixel (x, y) reads row (16 x + y) * f */
+        pgx_i_tex d = { t.base + 4 * (uint32_t)q->size, PGX_RGBA8888, 0, 16, 16, 64 };
+        pgx_i_tex_regs(0, &d);
+        pgx_i_tex_regs(1, &t);
+        pgx_i_set(PGX_REG_CLIPMAX, pgx_i_yx(16, 16));
+        float m[9];
+        memcpy(m, turn, sizeof m);
+        m[5] = -8 * f;                                          /* the coordinate is taken at the centre of the pixel */
+        pgx_i_matrix(m);
+        pgx_i_code(CODE(pgx_i_program(&copy, 1)) | CODE_PRELOAD(1, 0, 0));
+        pgx_i_cmd(PGX_REG_STARTXY, 0);
+        pgx_i_cmd(PGX_REG_ENDXY, pgx_i_yx(16, 16));
+        pgx_i_cmd(PGX_CMD_HOLD | PGX_REG_DRAW_CMD, PGX_DRAW_RECT);
+    }
+    q->changed = false;
+    q->epoch = pgx_i.epoch;
+    pgx_i_tex_regs(0, &pgx_i.tex[0]);
+    pgx_i_set(PGX_REG_CLIPMIN, pgx_i_yx(pgx_i.clip[0], pgx_i.clip[1]));
+    pgx_i_set(PGX_REG_CLIPMAX, pgx_i_yx(pgx_i.clip[2], pgx_i.clip[3]));
+    g.lost |= LOST | PGX_LOST_GRAD;
+    return true;
+}
+
+#define DIST 128
+static bool distances(void)
+{
+    if (pgx_v.dist.base_virt) return true;
+    pgx_v.dist = pgx_buffer_create(DIST * DIST);
+    uint8_t *p = pgx_buffer_map(&pgx_v.dist);
+    if (!pgx_v.dist.base_virt || !p) { pgx_v_error(PGX_VG_ERR_BAD_BUFFER); return false; }
+    for (int y = 0; y < DIST; y++) for (int x = 0; x < DIST; x++) {
+        float d = hypotf((float)x - 0.5f * (DIST - 1), (float)y - 0.5f * (DIST - 1)) / (0.5f * DIST - 2) * 256 - 0.5f;
+        p[y * DIST + x] = (uint8_t)(d < 0 ? 0 : d > 255 ? 255 : d + 0.5f);
+    }
+    pgx_buffer_flush(&pgx_v.dist);
+    pgx_buffer_unmap(&pgx_v.dist);
+    return true;
+}
+
+/* ------------------------------------------------------------------ paint */
+typedef struct {
+    bool     texel, lookup;     /* r0 comes from texture 1; and is an index into texture 2 */
+    bool     premultiply;
+    bool     scale;             /* coverage has to multiply r, g, b too */
+    bool     lerp;              /* the program mixes with the target, since the ROP cannot */
+    bool     sectors;           /* conical */
+    uint32_t color;             /* for the constant, opacity in alpha if texel */
+    uint32_t rop;
+    int      fs, fd;
+} painting;
+
+static uint32_t scale_color(uint32_t c, float rgb, float a)
+{
+    uint32_t r = (uint32_t)pgx_i_round((float)(c >> 24) * a) << 24;
+    for (int i = 0; i < 24; i += 8) r |= (uint32_t)pgx_i_round((float)(c >> i & 255) * rgb) << i;
+    return r;
+}
+
+static bool opaque(const pgx_v_paint *q, float alpha)
+{
+    if (alpha * q->opacity < 0.999f) return false;
+    if (q->type == PGX_VG_PAINT_COLOR) return q->color >> 24 == 255;
+    if (q->type == PGX_VG_PAINT_TEXTURE) return false;
+    for (int i = 0; i < q->grad->n; i++) if (q->grad->col[i].a < 254.5f) return false;
+    return true;
+}
+
+/* Everything a paint needs except the program. m: matrix of the path including the global one */
+static bool paint(const pgx_v_paint *q, const float *m, float alpha, painting *p)
+{
+    memset(p, 0, sizeof *p);
+    uint32_t mode = pgx_v.blend;
+    p->fs = (int)(mode & 15);
+    p->fd = (int)(mode >> 8 & 15);
+    if (p->fs == PGX_BF_ONE && p->fd == PGX_BF_ZERO && opaque(q, alpha)) p->fd = PGX_BF_INVSRCALPHA;
+    p->rop = (uint32_t)(p->fs | p->fd << 8);
+    p->lerp = p->fd == PGX_BF_ZERO || p->fd == PGX_BF_SRCALPHA;
+    p->scale = p->fs != PGX_BF_SRCALPHA || p->lerp;
+    p->premultiply = (mode & PGX_BLOP_SRC_PREMULT) != 0;
+    float op = pgx_i_maxf(0, pgx_i_minf(1, q->opacity * alpha));
+
+    if (q->type == PGX_VG_PAINT_COLOR) {
+        float a = (float)(q->color >> 24) / 255 * op;
+        p->color = scale_color(q->color, p->premultiply ? a : p->scale ? op : 1, op);
+        p->premultiply = false;
+        return true;
+    }
+    p->texel = true;
+    p->color = scale_color(0xffffffffu, 1, op);
+    float inv[9], t[9] = { 0, 0, 0.5f, 0, 0, 0, 0, 0, 1 };
+    if (!q->locked) pgx_v_total(0, inv);
+    if (!inverse(q->locked ? m : inv, inv)) { pgx_v_error(PGX_VG_ERR_NON_INVERTIBLE_MATRIX); return false; }
+
+    if (q->type == PGX_VG_PAINT_TEXTURE) {
+        const pgx_img_obj_t *a = q->indices ? q->indices : q->tex;
+        if (!a) { pgx_v_error(PGX_VG_ERR_BAD_HANDLE); return false; }
+        pgx_i_tex x = { (uint32_t)a->bo.base_phys, a->format, a->sampling_mode, a->w, a->h, a->stride };
+        if (x.stride < 0) x.stride = pgx_stride_size(a->format, a->sampling_mode, a->w);
+        if (q->indices) {
+            pgx_i_tex c = { (uint32_t)q->tex->bo.base_phys, q->tex->format, PGX_TEX_REPEAT, 256, 1, pgx_stride_size(q->tex->format, 0, 256) };
+            x.mode &= ~PGX_FILTER_BL;
+            p->lookup = true;
+            pgx_i_tex_regs(2, &c);
+        }
+        pgx_i_set(PGX_REG_TEX_COLOR, a->color);
+        pgx_i_tex_regs(1, &x);
+        if (!inverse(q->tm, t)) { pgx_v_error(PGX_VG_ERR_NON_INVERTIBLE_MATRIX); return false; }
+    } else {
+        const pgx_v_grad *c = q->grad;
+        float n = (float)c->size;
+        pgx_i_tex x = { (uint32_t)c->bo.base_phys, PGX_RGBA8888, (uint32_t)(q->wrap | PGX_FILTER_BL), 1, c->size, 4 };
+        if (q->type == PGX_VG_PAINT_GRAD_CONICAL) p->sectors = true;
+        else if (q->type == PGX_VG_PAINT_GRAD_LINEAR) {
+            float dx = q->g[2] - q->g[0], dy = q->g[3] - q->g[1], l = dx * dx + dy * dy;
+            if (l > 0) { t[3] = n * dx / l; t[4] = n * dy / l; t[5] = -(t[3] * q->g[0] + t[4] * q->g[1]); }
+            else t[5] = n;                                      /* no length: the last colour, as in SVG */
+        } else {
+            float k = pgx_i_dev.radial ? n : 0.5f * DIST - 2, rx = pgx_i_maxf(q->g[2], 1e-6f), ry = pgx_i_maxf(q->g[3], 1e-6f), o = pgx_i_dev.radial ? 0 : 0.5f * DIST;
+            t[0] = k / rx; t[2] = o - t[0] * q->g[0];
+            t[4] = k / ry; t[5] = o - t[4] * q->g[1];
+            if (pgx_i_dev.radial) x.mode |= PGX_TEX_RADIAL;
+            else {
+                pgx_i_tex e = { x.base + 4 * (uint32_t)c->size, PGX_RGBA8888, PGX_TEX_REPEAT, 256, 1, 1024 };
+                pgx_i_tex_regs(2, &e);
+                x = (pgx_i_tex){ (uint32_t)pgx_v.dist.base_phys, PGX_L8, PGX_FILTER_BL, DIST, DIST, DIST };
+                p->lookup = true;
+            }
+        }
+        pgx_i_tex_regs(1, &x);
+    }
+    if (!p->sectors) { pgx_v_mul(t, inv, t); pgx_i_matrix(t); }
+    return true;
+}
+
+/* ------------------------------------------------------------------ programs that paint */
+typedef struct { pgx_word w[24]; int n; } program;
+static void put(program *p, uint32_t lo, uint32_t hi) { p->w[p->n].lo = lo; p->w[p->n].hi = hi; p->n++; }
+enum { A_COPY = 1, A_MAD = 2, A_MUL = 3, C_MAD = 1, C_B = 2 };
+
+static void run_program(program *p, uint32_t code, int unit)
+{
+    pgx_word *w = &p->w[p->n - 1];
+    w->lo = (w->lo & 0x7ff80000u) | LO_OUT | (uint32_t)unit << 7;
+    w->hi |= HI_END;
+    pgx_i_code(code | CODE(pgx_i_program(p->w, p->n)));
+}
+
+/* Without vector unit: the program makes r0 = coverage in r, g, b (r, g, b, a for the non-zero rule) out of the stencil value that it
+   finds there. A texel read into r3 is ready after the first word. C2 = 0x80, C3 = 0x20. */
+static void coverage_words(program *p, uint8_t rule, bool texel, bool lookup, bool target)
+{
+    put(p, texel ? LO_READ_R(1, 1, 3) : LO_IDLE, 0x120c8018u);          /* r2 = r0 - C2 */
+    put(p, lookup ? LO_READ_R(2, 3, 3) : LO_IDLE, 0x10082418u);         /* r0 = C2 - r0 */
+    put(p, LO_IDLE, 0x10008018u);                                       /* r0 = |stencil - 0x80| */
+    int first = p->n;
+    if (rule == PGX_VG_FILL_EVEN_ODD) {                                 /* distance to the next multiple of 32 */
+        put(p, LO_IDLE, 0x110bf012u);                                   /* r1 = 31 */
+        put(p, LO_IDLE, 0x10004009u);                                   /* r0 = r0 & r1 */
+        put(p, LO_IDLE, 0x11082618u);                                   /* r1 = C3 - r0 */
+        put(p, LO_IDLE, 0x0000081cu);                                   /* r0 = min(r0, r1) */
+    }
+    for (int i = 0; i < 4; i++) put(p, LO_IDLE, 0x10000018u);           /* r0 = r0 + r0 */
+    if (target) p->w[first].lo = LO_READ_XY(0, 2);                      /* r2 = target */
+}
+
+/* Program for the paint. how: 0 no coverage, 1 alpha of texture 3, 2 stencil without vector unit. false = too long */
+static bool paint_program(const painting *q, uint8_t rule, int how)
+{
+    program p;
+    p.n = 0;
+    uint32_t code = 0;
+    int T = 0, K = 1, F = 2, G = 3, mod = q->color >> 24 != 255;        /* texel or colour, coverage, target, free */
+    if (how == 0) {
+        if (!q->texel) { put(&p, LO_IDLE, HI_R0); run_program(&p, 0, 0); pgx_i_set(PGX_REG_ROP, q->rop); return true; }
+        code = CODE_PRELOAD(1, 0, 0);
+        if (q->lookup) put(&p, LO_READ_R(2, 0, 0), 0);
+        if (mod && q->premultiply) put(&p, LO_IDLE, HI(0, 0, 0, 0, 0, 0, A_MUL, 0, 0, 5, 0));
+        if (q->premultiply) put(&p, LO_IDLE, HI(C_MAD, 0, 0, 1, ZERO, 0, A_COPY, 0, 0, 0, 0));
+        else if (mod) put(&p, LO_IDLE, q->scale ? HI(C_MAD, 0, 1, 5, ZERO, 0, A_MUL, 0, 0, 5, 0) : HI(0, 0, 0, 0, 0, 0, A_MUL, 0, 0, 5, 0));
+        put(&p, LO_IDLE, HI_R0);
+        run_program(&p, code, 0);
+        pgx_i_set(PGX_REG_ROP, q->rop);
+        return true;
+    }
+    if (how == 2) {
+        T = 3; K = 0; G = 1;
+        code = CODE_PRELOAD(3, 1, 0);
+        coverage_words(&p, rule, q->texel, q->lookup, q->lerp);
+        if (!q->texel && !q->lerp) {
+            put(&p, LO_IDLE, q->scale ? HI(C_MAD, 0, 1, 4, ZERO, 0, A_MUL, 0, 10, 5, 0) : HI(C_B, 0, 1, 4, 0, 0, A_MUL, 0, 10, 5, 0));
+            goto done;
+        }
+        if (!q->texel) {
+            put(&p, LO_IDLE, HI(C_B, 0, 1, 4, 0, 3, A_COPY, 0, 10, 0, 0));          /* r3 = C1, r0.a = coverage */
+            put(&p, LO_IDLE, HI(0, 0, 0, 0, 0, 0, A_COPY, 0, 12, 0, 3));
+        } else put(&p, LO_IDLE, HI(q->premultiply ? C_MAD : 0, 3, 3, 1, ZERO, 3, mod ? A_MUL : A_COPY, 0, 10, 5, 0));
+    } else {
+        if (q->texel) {
+            code = CODE_PRELOAD(1, 0, 0);
+            put(&p, LO_READ_XY(3, 1), 0);
+            if (q->lookup) put(&p, LO_READ_R(2, 0, 0), 0);
+            if (q->lerp) p.w[p.n++] = (pgx_word){ LO_READ_XY(0, 2), 0 };
+            if (q->premultiply || mod) put(&p, LO_IDLE, HI(q->premultiply ? C_MAD : 0, 0, 0, 1, ZERO, 0, mod ? A_MUL : 0, 0, 1, 5, 1));
+        } else {
+            code = CODE_PRELOAD(3, 1, 1);
+            if (q->lerp) put(&p, LO_READ_XY(0, 2), 0);
+        }
+    }
+    if (q->lerp) {
+        /* out = source * fs * coverage + target * (1 - coverage * (1 - fd)) */
+        int Q = K;
+        if (q->fd == PGX_BF_SRCALPHA) { put(&p, LO_IDLE, HI(0, 0, 0, 0, 0, 0, A_MUL, 0, 4 + T, K, G)); Q = G; }
+        if (q->fs == PGX_BF_ZERO) put(&p, LO_IDLE, HI(C_MAD, F, Q, 3, ZERO, 0, A_MUL, 0, 4 + Q, F, 0));
+        else {
+            if (q->fs != PGX_BF_ONE) {
+                int fc, fa;
+                pgx_i_factor((uint32_t)q->fs, T, F, &fc, &fa);
+                put(&p, LO_IDLE, HI(C_MAD, T, fc & 15, fc >> 4, ZERO, T, A_MUL, 0, fa, T, T));
+            }
+            put(&p, LO_IDLE, HI(C_MAD, T, K, 1, ZERO, T, A_MUL, 0, T, K, T));
+            put(&p, LO_IDLE, HI(C_MAD, F, Q, 3, T, 0, A_MAD, F, 4 + Q, T, 0));
+        }
+    } else put(&p, LO_IDLE, HI(q->scale ? C_MAD : 0, T, K, 1, ZERO, 0, A_MUL, 0, T, K, 0));
+done:
+    if (p.n > pgx_i_dev.words) return false;
+    run_program(&p, code, 0);
+    pgx_i_set(PGX_REG_ROP, q->lerp ? 1u : q->rop);
+    return true;
+}
+
+/* ------------------------------------------------------------------ from the stencil to the picture */
+static pgx_i_tex stencil(uint32_t format) { return (pgx_i_tex){ (uint32_t)pgx_v.stencil.base_phys, format, 0, pgx_v.w, pgx_v.h, pgx_v.w }; }
+
+static void draw_box(void)
+{
+    pgx_i_cmd(PGX_REG_STARTXY, pgx_i_yx(g.box[0], g.box[1]));
+    pgx_i_cmd(PGX_REG_ENDXY, pgx_i_yx(g.box[2], g.box[3]));
+    pgx_i_cmd(PGX_CMD_HOLD | PGX_REG_DRAW_CMD, PGX_DRAW_RECT);
+}
+
+static void constants(uint32_t c1)
+{
+    pgx_i_set(PGX_REG_CONST(0), 0);
+    pgx_i_set(PGX_REG_CONST(1), c1);
+    if (!pgx_i_dev.vg) { pgx_i_set(PGX_REG_CONST(2), 0x80808080u); pgx_i_set(PGX_REG_CONST(3), 0x20202020u); }
+}
+
+/* The conical gradient consists of triangles around the centre. Inside each of them the colour depends on the tangent of the angle to
+   its middle line, which a matrix with perspective gives; for 16 triangles it differs from the angle by 0.05 degrees at most. */
+static void draw_sectors(const pgx_v_paint *q, const float *m)
+{
+    enum { N = 16 };
+    float base[9], inv[9], r = 1, n = (float)q->grad->size, half = 3.14159265f / N;
+    if (q->locked) memcpy(base, m, sizeof base);
+    else pgx_v_total(0, base);
+    if (!inverse(base, inv)) return;
+    for (int i = 0; i < 4; i++) {                               /* corner of the box that is farthest from the centre */
+        point p = apply(inv, (float)g.box[i & 1 ? 2 : 0], (float)g.box[i & 2 ? 3 : 1]);
+        r = pgx_i_maxf(r, hypotf(p.x - q->g[0], p.y - q->g[1]));
+    }
+    r *= 1.05f;
+    pgx_i_set(PGX_REG_CLIPMIN, pgx_i_yx(g.box[0], g.box[1]));
+    pgx_i_set(PGX_REG_CLIPMAX, pgx_i_yx(g.box[2], g.box[3]));
+    point c = apply(base, q->g[0], q->g[1]), a = { 0, 0 };
+    for (int i = 0; i <= N; i++) {
+        /* inner borders a little beside round angles, so that no centre of a pixel lies exactly on one and gets lost */
+        float w = 2 * half * (float)i + (i % N ? 0.013f : 0);
+        point b = apply(base, q->g[0] + r * cosf(w), q->g[1] + r * sinf(w));
+        if (i) {
+            float x0 = pgx_i_minf(c.x, pgx_i_minf(a.x, b.x)), x1 = pgx_i_maxf(c.x, pgx_i_maxf(a.x, b.x)), y0 = pgx_i_minf(c.y, pgx_i_minf(a.y, b.y)), y1 = pgx_i_maxf(c.y, pgx_i_maxf(a.y, b.y));
+            if (x0 < (float)g.box[2] && x1 > (float)g.box[0] && y0 < (float)g.box[3] && y1 > (float)g.box[1]) {
+                float mid = half * (float)(2 * i - 1), co = cosf(mid), si = sinf(mid), k = n / (2 * N) / tanf(half), v = n * ((float)i - 0.5f) / N;
+                float t[9] = { 0.5f * co, 0.5f * si, 0, v * co - k * si, v * si + k * co, 0, co, si, 0 };          /* (0.5, v + k * tan) */
+                for (int j = 0; j < 9; j += 3) t[j + 2] = -(t[j] * q->g[0] + t[j + 1] * q->g[1]);
+                pgx_v_mul(t, inv, t);
+                pgx_i_matrix(t);
+                set_vertex(0, c.x, c.y); set_vertex(1, a.x, a.y); set_vertex(2, b.x, b.y);
+                pgx_i_cmd(PGX_CMD_HOLD | PGX_REG_DRAW_CMD, PGX_DRAW_TRIANGLE);
+            }
+        }
+        a = b;
+    }
+    g.lost |= PGX_LOST_CLIP;
+}
+
+/* The stencil becomes an image of the coverage, multiplied by the mask if there is one. A8 cannot be written, but grey as L8. */
+static void convert(uint8_t rule, const pgx_img_obj_t *mask)
+{
+    program p;
+    p.n = 0;
+    pgx_i_tex s = stencil(PGX_L8);
+    pgx_i_tex_regs(0, &s);
+    if (mask) {
+        pgx_i_tex t = { (uint32_t)mask->bo.base_phys, mask->format, (uint32_t)(mask->sampling_mode & ~0xcu) | PGX_TEX_BORDER, mask->w, mask->h, mask->stride };
+        if (t.stride < 0) t.stride = pgx_stride_size(mask->format, mask->sampling_mode, mask->w);
+        const float m[9] = { 1, 0, -pgx_v.mask_x, 0, 1, -pgx_v.mask_y, 0, 0, 1 };
+        pgx_i_tex_regs(1, &t);
+        pgx_i_set(PGX_REG_TEX_COLOR, 0);                        /* outside: nothing */
+        pgx_i_matrix(m);
+    }
+    pgx_i_set(PGX_REG_ROP, 1);
+    if (pgx_i_dev.vg) {
+        put(&p, LO_READ_XY(3, 1), 0);
+        if (mask) put(&p, LO_IDLE, HI(C_B, 0, 0, 1, 0, 3, 0, 0, 0, 0, 0));      /* r3 = alpha of the mask */
+        put(&p, LO_IDLE, mask ? HI(C_MAD, 3, 1, 1, ZERO, 0, 0, 0, 0, 0, 0) : HI(C_B, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0));
+        run_program(&p, mask ? CODE_PRELOAD(1, 0, 0) : 0, 0);
+    } else {
+        coverage_words(&p, rule, mask != 0, false, false);
+        put(&p, LO_IDLE, mask ? HI(C_MAD, 0, 3, 1, ZERO, 0, 0, 0, 0, 0, 0) : HI_R0);
+        run_program(&p, CODE_PRELOAD(3, 1, 0), 0);
+    }
+    draw_box();
+    pgx_i_tex_regs(0, &pgx_i.tex[0]);
+}
+
+static uint32_t enter(void)
+{
+    if (!pgx_v.ready) return pgx_v_error(PGX_VG_ERR_NO_INIT);
+    if (!pgx_i.cl) return pgx_v_error(PGX_VG_ERR_NO_BOUND_CL);
+    pgx_i_restore(PGX_LOST_CLIP | PGX_LOST_TEX(0));
+    g.lost = pgx_i.lost;
+    pgx_i.lost = 0;
+    return 0;
+}
+static void leave(void) { pgx_i.lost = g.lost | LOST; }
+
+/* Pixels that a box in the coordinates of m can touch, inside clip rectangle, target and stencil */
+static bool visible(const float *box, const float *m, float grow)
+{
+    float b[4] = { box[0] - grow, box[1] - grow, box[2] + grow, box[3] + grow };
+    if (!(b[0] <= b[2]) || !(b[1] <= b[3])) return false;
+    box_reset();
+    for (int i = 0; i < 4; i++) box_point(apply(m, b[i & 1 ? 2 : 0], b[i & 2 ? 3 : 1]));
+    if (!(bb[0] >= -1e9f && bb[1] >= -1e9f && bb[2] <= 1e9f && bb[3] <= 1e9f)) { pgx_v_error(PGX_VG_ERR_COORDS_OUT_OF_RANGE); return false; }
+    int w = pgx_i_min(pgx_i_min(pgx_i.clip[2], pgx_i.tex[0].w), pgx_v.w), h = pgx_i_min(pgx_i_min(pgx_i.clip[3], pgx_i.tex[0].h), pgx_v.h);
+    g.box[0] = pgx_i_max(pgx_i.clip[0], pgx_i_floor(bb[0]) - 1);
+    g.box[1] = pgx_i_max(pgx_i.clip[1], pgx_i_floor(bb[1]) - 1);
+    g.box[2] = pgx_i_min(w, pgx_i_ceil(bb[2]) + 1);
+    g.box[3] = pgx_i_min(h, pgx_i_ceil(bb[3]) + 1);
+    if (g.box[0] >= g.box[2] || g.box[1] >= g.box[3]) { pgx_v_error(PGX_VG_ERR_DRAW_OUT_OF_BOUNDS); return false; }
+    g.cut = bb[0] < -GUARD || bb[1] < -GUARD || bb[2] > GUARD || bb[3] > GUARD;
+    for (int i = 0; i < 4; i++) g.guard[i] = (float)g.box[i] + (i < 2 ? -4.0f : 4.0f);
+    /* The centre of the fan must not lie on an edge, whose smoothing would be lost; hence the odd fractions. */
+    g.fan[0] = (g.cut ? 0.5f * (g.guard[0] + g.guard[2]) : 0.5f * (bb[0] + bb[2])) + 0.137f;
+    g.fan[1] = (g.cut ? 0.5f * (g.guard[1] + g.guard[3]) : 0.5f * (bb[1] + bb[3])) + 0.219f;
+    g.aa = pgx_v.quality & PGX_VG_QUALITY_NON_AA ? 0 : PGX_AA_ALL;
+    int f = pgx_v.quality & 3;
+    g.tol = f == PGX_VG_QUALITY_FASTER ? 0.25f : f == PGX_VG_QUALITY_MAXIMUM ? 0.05f : 0.1f;
+    return true;
+}
+
+static bool ready_paint(const pgx_v_paint *q)
+{
+    if (!q) { pgx_v_error(PGX_VG_ERR_BAD_HANDLE); return false; }
+    if (q->type == PGX_VG_PAINT_COLOR || q->type == PGX_VG_PAINT_TEXTURE) return true;
+    if (!q->grad) { pgx_v_error(PGX_VG_ERR_BAD_HANDLE); return false; }
+    if (!table(q->grad)) return false;
+    return q->type != PGX_VG_PAINT_GRAD_RADIAL || pgx_i_dev.radial || distances();
+}
+
+bool pgx_v_begin(const float *box, const float *m, float grow, const pgx_v_paint *q)
+{
+    if (enter()) return false;
+    if (!visible(box, m, grow) || !ready_paint(q)) { leave(); return false; }
+    static const pgx_word value = { 0x000c0182u, 0x90280011u };                 /* TEX3[pixel] = colour */
+    pgx_i_tex s = stencil(PGX_L8);
+    pgx_i_tex_regs(3, &s);
+    pgx_i_code(CODE(pgx_i_program(&value, 1)));
+    pgx_i_set(PGX_REG_ROP, 1);
+    pgx_i_set(PGX_REG_DRAW_COLOR, 0x80808080u);
+    draw_box();
+    return true;
+}
+
+/* programs that add to the stencil: r1 = stencil, r3 = coverage */
+static void start_adding(bool stroke)
+{
+    if (pgx_i_dev.vg) {
+        static const pgx_word fill[2] = { { 0x080c0182u, 0x8a9f5a24u }, { 0x080c0182u, 0x8a9f5a34u } };     /* r1 + r3, r1 - r3 */
+        /* A stroke adds many overlapping pieces. Its sum must stay below the value where the format begins to count backwards. */
+        static const pgx_word add[2] = { { LO_IDLE, 0x1100c218u }, { 0x000c0182u, HI_END | HI(7, 0, 1, 0, 7, 0, 0, 0, 0, 0, 0) } };       /* r1 = r1 + r3; out = min(r1, C3) */
+        uint32_t c = CODE_PRELOAD(3, 1, 1);
+        if (stroke) {
+            pgx_i_set(PGX_REG_CONST(3), 0xf0f0f0f0u);
+            g.step[0] = g.step[1] = c | CODE(pgx_i_program(add, 2));
+        } else {
+            int a = pgx_i_program(fill, 2);
+            g.step[0] = c | CODE(a);
+            g.step[1] = c | CODE(a + 1);
+            pgx_i_set(PGX_REG_FAN_X, (uint32_t)pgx_f2fx(g.fan[0]));
+            pgx_i_set(PGX_REG_FAN_Y, (uint32_t)pgx_f2fx(g.fan[1]));
+        }
+        pgx_i_set(PGX_REG_CODEPTR, g.step[0]);
+        pgx_i_set(PGX_REG_CODEPTR2, g.step[1]);
+        pgx_i_set(PGX_REG_ROP, 0x00010001u);
+        pgx_i_set(PGX_REG_VERTEX_MODE, 1);
+    } else {
+        static const pgx_word step[2] = { { 0x000c0182u, 0x9004c218u }, { 0x000c0182u, 0x900cc218u } };     /* r1 + C3, r1 - C3 */
+        int a = pgx_i_program(step, 2);
+        g.step[0] = CODE_PRELOAD(3, 1, 1) | CODE(a);
+        g.step[1] = CODE_PRELOAD(3, 1, 1) | CODE(a + 1);
+        pgx_i_set(PGX_REG_CONST(3), 0x10101010u);
+        pgx_i_set(PGX_REG_ROP, 1);
+        pgx_i_set(PGX_REG_CODEPTR, g.step[0]);
+    }
+}
+
+void pgx_v_add_fill(const pgx_v_shape *s, const float *m)
+{
+    static const sink k = { fill_move, fill_line, fill_quad, fill_cubic, fill_close };
+    start_adding(false);
+    memcpy(g.m, m, sizeof g.m);
+    g.curves = pgx_i_dev.vg && !g.cut && affine(m);
+    g.open = false;
+    if (!walk(s, &k)) pgx_v_error(PGX_VG_ERR_INVALID_VERTEX_DATA);
+    fill_close();
+}
+
+void pgx_v_end(uint8_t rule, const pgx_v_paint *q, const float *m, float alpha)
+{
+    painting p;
+    int how = pgx_i_dev.vg ? 1 : 2;
+    pgx_i_tex s = stencil(PGX_L8);
+    if (pgx_i_dev.vg) s.format = rule == PGX_VG_FILL_EVEN_ODD ? PGX_COV_EVENODD : PGX_COV_NONZERO;
+    pgx_i_tex_regs(3, &s);
+    if (pgx_v.masking) {
+        if (!pgx_v.mask) pgx_v_error(PGX_VG_ERR_INVALID_MASKING_OBJ);
+        else { constants(0); convert(rule, pgx_v.mask); how = 1; s.format = PGX_A8; pgx_i_tex_regs(3, &s); }
+    }
+    if (paint(q, m, alpha, &p)) {
+        constants(p.color);
+        if (!p.texel) pgx_i_set(PGX_REG_DRAW_COLOR, p.color);
+        if (!paint_program(&p, rule, how)) {                    /* too long: in two passes */
+            convert(rule, 0);
+            s.format = PGX_A8;
+            pgx_i_tex_regs(3, &s);
+            paint(q, m, alpha, &p);
+            paint_program(&p, rule, 1);
+        }
+        if (p.sectors) draw_sectors(q, m); else draw_box();
+    }
+    leave();
+}
+
+/* ------------------------------------------------------------------ strokes */
+/* A stroke is a union of convex pieces, each of which is added to the stencil: a rectangle for each chord, joins, caps */
+/* Opaque strokes need no stencil: the pieces are painted directly, and it does no harm that they overlap. Edges between neighbours
+   are then not smoothed, as the picture would shine through there, but overlap by pen.over. inner: these edges. */
+static PGX_THREAD_LOCAL struct {
+    float h, round;             /* half width; angle of one step on round parts */
+    float over;                 /* overlap of neighbours; 0 = stencil */
+    bool  any, closed;
+    bool  waiting, begins;      /* the piece from a to b has not been drawn yet; it is the first one */
+    point a, b;
+    point first, p, d0, d;      /* first and last point, first and last direction */
+} pen;
+
+static void piece(const point *v, int n, uint32_t inner)
+{
+    static const uint32_t edges[4] = { PGX_AA_E0, PGX_AA_E1, PGX_AA_E2, PGX_AA_E3 };
+    uint32_t smooth = g.aa & ~(pen.over > 0 ? inner : 0);
+    bool f[12];                                                 /* edge from corner i to the next one is smooth */
+    float q[24], x0 = 1e30f, y0 = 1e30f, x1 = -1e30f, y1 = -1e30f;
+    bool far = false;
+    for (int i = 0; i < n; i++) {
+        point p = apply(g.m, v[i].x, v[i].y);
+        q[2 * i] = p.x; q[2 * i + 1] = p.y;
+        x0 = pgx_i_minf(x0, p.x); x1 = pgx_i_maxf(x1, p.x); y0 = pgx_i_minf(y0, p.y); y1 = pgx_i_maxf(y1, p.y);
+        far = far || fabsf(p.x) > GUARD || fabsf(p.y) > GUARD;
+    }
+    if (x1 < (float)g.box[0] || y1 < (float)g.box[1] || x0 > (float)g.box[2] || y0 > (float)g.box[3]) return;
+    if (!far) {
+        for (int i = 0; i < n; i++) set_vertex(i, q[2 * i], q[2 * i + 1]);
+        pgx_i_cmd(PGX_CMD_HOLD | PGX_REG_DRAW_CMD, (n == 4 ? PGX_DRAW_QUAD : PGX_DRAW_TRIANGLE) | (n == 3 && smooth & PGX_AA_E2 ? smooth | PGX_AA_E3 : n == 3 ? smooth & ~PGX_AA_E3 : smooth));
+        return;
+    }
+    for (int i = 0; i < n; i++) f[i] = (smooth & edges[i]) != 0;
+    for (int s = 0; s < 4; s++) {                               /* cut at the four sides of the guard rectangle, outside of the box */
+        bool h[12];
+        float r[24], c = g.guard[s], sg = s < 2 ? 1.0f : -1.0f;
+        int k = 0, ax = s & 1;
+        for (int i = 0; i < n; i++) {
+            const float *a = &q[2 * i], *b = &q[2 * ((i + 1) % n)];
+            float da = (a[ax] - c) * sg, db = (b[ax] - c) * sg;
+            if (da >= 0) { r[2 * k] = a[0]; r[2 * k + 1] = a[1]; h[k++] = f[i]; }
+            if ((da >= 0) != (db >= 0)) { float t = da / (da - db); r[2 * k] = a[0] + t * (b[0] - a[0]); r[2 * k + 1] = a[1] + t * (b[1] - a[1]); h[k++] = da < 0 && f[i]; }
+        }
+        n = k;
+        memcpy(q, r, sizeof q);
+        memcpy(f, h, sizeof f);
+        if (n < 3) return;
+    }
+    for (int i = 1; i + 1 < n; i++) {
+        set_vertex(0, q[0], q[1]); set_vertex(1, q[2 * i], q[2 * i + 1]); set_vertex(2, q[2 * i + 2], q[2 * i + 3]);
+        uint32_t aa = (f[i] ? PGX_AA_E1 : 0) | (i == 1 && f[0] ? PGX_AA_E0 : 0) | (i + 2 == n && f[n - 1] ? PGX_AA_E2 | PGX_AA_E3 : 0);
+        pgx_i_cmd(PGX_CMD_HOLD | PGX_REG_DRAW_CMD, PGX_DRAW_TRIANGLE | aa);
+    }
+}
+
+static void round_part(point c, float a, float da)
+{
+    int n = pgx_i_max(1, pgx_i_ceil(fabsf(da) / pen.round));
+    point v[4];
+    v[0] = c;
+    v[1] = (point){ c.x + pen.h * cosf(a), c.y + pen.h * sinf(a) };
+    for (int i = 0; i < n; i += 2) {                            /* two steps in one quad */
+        int k = pgx_i_min(2, n - i);
+        for (int j = 1; j <= k; j++) {
+            float w = a + da * (float)(i + j) / (float)n;
+            v[1 + j] = (point){ c.x + pen.h * cosf(w), c.y + pen.h * sinf(w) };
+        }
+        piece(v, 2 + k, PGX_AA_E0 | (k == 2 ? PGX_AA_E3 : PGX_AA_E2 | PGX_AA_E3));
+        float back = a + da * ((float)(i + k) / (float)n - (pen.over > 0 ? 0.05f / (float)n : 0));                 /* overlap */
+        v[1] = (point){ c.x + pen.h * cosf(back), c.y + pen.h * sinf(back) };
+    }
+}
+
+static void join(point c, point a, point b, bool smooth)
+{
+    float cr = a.x * b.y - a.y * b.x, co = a.x * b.x + a.y * b.y, s = cr > 0 ? -pen.h : pen.h;                 /* outer side */
+    if (fabsf(cr) < 1e-3f && co > 0) return;
+    int kind = smooth ? (co > 0.9f ? PGX_VG_JOIN_BEVEL : PGX_VG_JOIN_ROUND) : pgx_v.join;
+    if (kind == PGX_VG_JOIN_ROUND) { round_part(c, atan2f(s * a.x, -s * a.y), atan2f(cr, co)); return; }
+    point v[4] = { c, { c.x - s * a.y, c.y + s * a.x }, { c.x - s * b.y, c.y + s * b.x }, { 0, 0 } };
+    float q = 0.5f * (1 + co);                                  /* (width / miter length) ^ 2 */
+    if (kind == PGX_VG_JOIN_MITER && q * pgx_v.miter * pgx_v.miter >= 1 && q > 1e-4f) {
+        v[3] = v[2];
+        v[2] = (point){ c.x + (v[1].x + v[3].x - 2 * c.x) / (2 * q), c.y + (v[1].y + v[3].y - 2 * c.y) / (2 * q) };
+        piece(v, 4, PGX_AA_E0 | PGX_AA_E3);
+    } else if (co > -0.9999f) piece(v, 3, PGX_AA_E0 | PGX_AA_E2 | PGX_AA_E3);
+}
+
+static void cap(point c, point d, int kind)                    /* d points outwards */
+{
+    float h = pen.h;
+    if (kind == PGX_VG_CAP_ROUND) round_part(c, atan2f(-d.x, d.y), 3.14159265f);
+    else if (kind == PGX_VG_CAP_SQUARE) {
+        point v[4] = { { c.x + h * d.y, c.y - h * d.x }, { c.x + h * (d.y + d.x), c.y + h * (d.y - d.x) }, { c.x + h * (d.x - d.y), c.y + h * (d.y + d.x) }, { c.x - h * d.y, c.y + h * d.x } };
+        piece(v, 4, PGX_AA_E3);
+    }
+}
+
+static void chord(point a, point b, point d, bool open_a, bool open_b)       /* open: nothing follows at this end */
+{
+    float nx = pen.h * d.y, ny = -pen.h * d.x;
+    if (!open_a) { a.x -= pen.over * d.x; a.y -= pen.over * d.y; }
+    if (!open_b) { b.x += pen.over * d.x; b.y += pen.over * d.y; }
+    const point v[4] = { { a.x + nx, a.y + ny }, { b.x + nx, b.y + ny }, { b.x - nx, b.y - ny }, { a.x - nx, a.y - ny } };
+    piece(v, 4, (open_b ? 0 : PGX_AA_E1) | (open_a ? 0 : PGX_AA_E3));
+}
+static void pen_flush(bool open)                               /* the end of a chord is known to be open or not only when the next one comes */
+{
+    if (pen.waiting) chord(pen.a, pen.b, pen.d, !pen.closed && pgx_v.cap0 == PGX_VG_CAP_BUTT && pen.begins, open);
+    pen.waiting = false;
+}
+static void pen_start(point p, bool closed) { pen.first = pen.p = p; pen.any = pen.waiting = false; pen.closed = closed; }
+static void pen_line(point q, bool smooth)                     /* smooth: the start of this chord lies inside a curve */
+{
+    float dx = q.x - pen.p.x, dy = q.y - pen.p.y, l = hypotf(dx, dy);
+    if (l < 1e-6f) return;
+    point d = { dx / l, dy / l };
+    pen_flush(false);
+    if (pen.any) join(pen.p, pen.d, d, smooth); else pen.d0 = d;
+    pen.a = pen.p; pen.b = q; pen.waiting = true; pen.begins = !pen.any;
+    pen.any = true; pen.d = d; pen.p = q;
+}
+static void pen_stop(point dir)                                /* dir: direction of a dot */
+{
+    pen_flush(!pen.closed && pgx_v.cap1 == PGX_VG_CAP_BUTT);
+    if (!pen.any) {                                             /* a point: only its caps */
+        if (pen.over > 0 && (pgx_v.cap0 != PGX_VG_CAP_BUTT || pgx_v.cap1 != PGX_VG_CAP_BUTT)) chord(pen.p, pen.p, dir, false, false);
+        cap(pen.p, (point){ -dir.x, -dir.y }, pgx_v.cap0);
+        cap(pen.p, dir, pgx_v.cap1);
+    } else if (pen.closed) join(pen.p, pen.d, pen.d0, false);
+    else {
+        cap(pen.first, (point){ -pen.d0.x, -pen.d0.y }, pgx_v.cap0);
+        cap(pen.p, pen.d, pgx_v.cap1);
+    }
+}
+
+/* the chords of one part of the path */
+static bool store(point p, bool smooth)
+{
+    if (pgx_v.npts && pgx_v.pts[3 * pgx_v.npts - 3] == p.x && pgx_v.pts[3 * pgx_v.npts - 2] == p.y) return true;
+    if (pgx_v.npts == pgx_v.maxpts) {
+        int n = pgx_v.maxpts ? 2 * pgx_v.maxpts : 128;
+        float *q = pgx_host_malloc((size_t)n * 3 * sizeof *q);
+        if (!q) { pgx_i_error(PGX_ERR_OUT_OF_HOST_MEMORY); return false; }
+        if (pgx_v.pts) { memcpy(q, pgx_v.pts, (size_t)pgx_v.npts * 3 * sizeof *q); pgx_host_free(pgx_v.pts); }
+        pgx_v.pts = q;
+        pgx_v.maxpts = n;
+    }
+    float *q = &pgx_v.pts[3 * pgx_v.npts++];
+    q[0] = p.x; q[1] = p.y; q[2] = smooth;
+    return true;
+}
+#define PTS(i) (point){ pgx_v.pts[3 * (i)], pgx_v.pts[3 * (i) + 1] }
+
+static PGX_THREAD_LOCAL struct { float phase, total; } dash;    /* position in the pattern at the start of the next part */
+
+static void stroke_part(bool closed)
+{
+    int n = pgx_v.npts;
+    if (!n) return;
+    if (closed && n > 1) {                                      /* the last point is the first one again */
+        point a = PTS(0), b = PTS(n - 1);
+        if (a.x != b.x || a.y != b.y) { if (!store(a, false)) return; n++; }
+    }
+    if (dash.total <= 0) {
+        pen_start(PTS(0), closed && n > 2);
+        for (int i = 1; i < n; i++) pen_line(PTS(i), pgx_v.pts[3 * i - 1] != 0);
+        pen_stop((point){ 1, 0 });
+        pgx_v.npts = 0;
+        return;
+    }
+    int k = 0, turns = 0;
+    size_t nd = pgx_v.dashes & ~(size_t)1;
+    float left = dash.phase, ahead = 0;                         /* rest of the entry k of the pattern */
+    while (left >= pgx_v.dash[k]) { left -= pgx_v.dash[k]; k = (int)((size_t)(k + 1) % nd); }
+    left = pgx_v.dash[k] - left;
+    bool on = !(k & 1), skip = closed && on;                    /* the first dash of a closed part is drawn last, joined to the end */
+    float skipped = 0;
+    if (skip) ahead = left;
+    else if (on) pen_start(PTS(0), false);
+    float len = 0;
+    for (int i = 1; i < n; i++) len += hypotf(PTS(i).x - PTS(i - 1).x, PTS(i).y - PTS(i - 1).y);
+    if (skip && ahead >= len) {                                 /* one dash covers everything */
+        dash.phase = fmodf(dash.phase + len, dash.total);
+        pen_start(PTS(0), true);
+        for (int i = 1; i < n; i++) pen_line(PTS(i), pgx_v.pts[3 * i - 1] != 0);
+        pen_stop((point){ 1, 0 });
+        pgx_v.npts = 0;
+        return;
+    }
+    float after = fmodf(dash.phase + len, dash.total);
+    point dir = { 1, 0 };
+    for (int pass = 0; pass < 2; pass++) {
+        if (pass) {                                             /* once more over the start for the first dash */
+            if (!skip) break;
+            if (!on) { pen_start(PTS(0), false); on = true; }
+            left = ahead;
+        }
+        for (int i = 1; i < n; i++) {
+            point a = PTS(i - 1), b = PTS(i);
+            float l = hypotf(b.x - a.x, b.y - a.y), at = 0;
+            if (l <= 0) continue;
+            dir = (point){ (b.x - a.x) / l, (b.y - a.y) / l };
+            bool smooth = pgx_v.pts[3 * i - 1] != 0;
+            while (l - at > left) {
+                at += left;
+                point c = { a.x + dir.x * at, a.y + dir.y * at };
+                if (pass) { pen_line(c, smooth); pen_stop(dir); goto done; }
+                if (on) { if (skipped >= ahead || !skip) { pen_line(c, smooth); pen_stop(dir); } skipped = ahead; }
+                k = (int)((size_t)(k + 1) % nd);
+                left = pgx_v.dash[k];
+                on = !on;
+                if (on) pen_start(c, false);
+                smooth = false;
+                if (++turns > 20000) goto done;                 /* a pattern far too small to be seen */
+            }
+            left -= l - at;
+            if (on && (skipped >= ahead || !skip || pass)) pen_line(b, smooth);
+        }
+    }
+    if (on) pen_stop(dir);
+done:
+    dash.phase = after;
+    pgx_v.npts = 0;
+}
+
+static void stroke_move(point p) { stroke_part(false); store(p, false); }
+static void stroke_line(point p) { store(p, false); }
+/* the third value of a point says whether a curve goes on through it */
+static void stroke_quad(point a, point e)
+{
+    if (!pgx_v.npts) return;
+    point p = PTS(pgx_v.npts - 1);
+    float k = largest_scale(g.m);
+    int n = chords((p.x - 2 * a.x + e.x) * k, (p.y - 2 * a.y + e.y) * k, 2);
+    for (int i = 1; i <= n; i++) {
+        float t = (float)i / (float)n, u = 1 - t;
+        if (!store(i == n ? e : (point){ u * u * p.x + 2 * u * t * a.x + t * t * e.x, u * u * p.y + 2 * u * t * a.y + t * t * e.y }, i < n)) return;
+    }
+}
+static void stroke_cubic(point a, point b, point e)
+{
+    if (!pgx_v.npts) return;
+    point p = PTS(pgx_v.npts - 1);
+    float k = largest_scale(g.m);
+    int n = pgx_i_max(chords((p.x - 2 * a.x + b.x) * k, (p.y - 2 * a.y + b.y) * k, 6), chords((a.x - 2 * b.x + e.x) * k, (a.y - 2 * b.y + e.y) * k, 6));
+    for (int i = 1; i <= n; i++) {
+        float t = (float)i / (float)n, u = 1 - t, k0 = u * u * u, k1 = 3 * u * u * t, k2 = 3 * u * t * t, k3 = t * t * t;
+        if (!store(i == n ? e : (point){ k0 * p.x + k1 * a.x + k2 * b.x + k3 * e.x, k0 * p.y + k1 * a.y + k2 * b.y + k3 * e.y }, i < n)) return;
+    }
+}
+static void stroke_close(void) { stroke_part(true); }
+
+float pgx_v_stroke_grow(float width)
+{
+    float k = pgx_v.join == PGX_VG_JOIN_MITER ? pgx_i_maxf(1.5f, pgx_v.miter) : 1.5f;
+    return 0.5f * width * k;
+}
+
+static void stroke(const pgx_v_shape *s, const float *m, float width)
+{
+    static const sink k = { stroke_move, stroke_line, stroke_quad, stroke_cubic, stroke_close };
+    memcpy(g.m, m, sizeof g.m);
+    pen.h = 0.5f * width;
+    float r = pen.h * largest_scale(m);
+    pen.round = r > g.tol ? 2 * acosf(1 - g.tol / r) : 1.6f;
+    dash.total = 0;
+    dash.phase = 0;
+    size_t nd = pgx_v.dashes & ~(size_t)1;
+    for (size_t i = 0; i < nd; i++) dash.total += pgx_v.dash[i];
+    if (dash.total > 0) { dash.phase = fmodf(pgx_v.dash_phase, dash.total); if (dash.phase < 0) dash.phase += dash.total; }
+    pgx_v.npts = 0;
+    if (!walk(s, &k)) pgx_v_error(PGX_VG_ERR_INVALID_VERTEX_DATA);
+    stroke_part(false);
+}
+void pgx_v_add_stroke(const pgx_v_shape *s, const float *m, float width)
+{
+    start_adding(true);
+    pen.over = 0;
+    stroke(s, m, width);
+}
+
+/* ------------------------------------------------------------------ a complete shape */
+/* paint a shape without stencil: everything up to the draw commands */
+static bool start_direct(const float *box, const float *m, float grow, const pgx_v_paint *q)
+{
+    painting p;
+    if (enter()) return false;
+    if (!visible(box, m, grow) || !ready_paint(q) || !paint(q, m, 1, &p)) { leave(); return false; }
+    if (p.lerp) p.rop = (uint32_t)(p.fs | p.fd << 8);           /* the ROP mixes edges with the target whatever the mode */
+    constants(p.color);
+    if (!p.texel) pgx_i_set(PGX_REG_DRAW_COLOR, p.color);
+    paint_program(&p, 0, 0);
+    if (pgx_i_dev.vg) pgx_i_set(PGX_REG_VERTEX_MODE, 1);
+    memcpy(g.m, m, sizeof g.m);
+    pen.over = 0;
+    return true;
+}
+/* painting twice gives the same as painting once */
+static bool covering(const pgx_v_paint *q, float alpha)
+{
+    uint32_t fs = pgx_v.blend & 15, fd = pgx_v.blend >> 8 & 15;
+    return q && !pgx_v.masking && q->type != PGX_VG_PAINT_GRAD_CONICAL && (q->type == PGX_VG_PAINT_COLOR || q->type == PGX_VG_PAINT_TEXTURE || q->grad)
+        && opaque(q, alpha) && ((fs == PGX_BF_ONE && fd == PGX_BF_ZERO) || ((fs == PGX_BF_ONE || fs == PGX_BF_SRCALPHA) && fd == PGX_BF_INVSRCALPHA));
+}
+
+uint32_t pgx_v_draw(const pgx_v_shape *s, const float *box, const float *m, const pgx_v_paint *q, uint8_t rule)
+{
+    uint32_t old = pgx_v.error;
+    float alpha = 1, width = pgx_v.width;
+    pgx_v.error = 0;
+    if (rule == PGX_VG_STROKE) {
+        float k = pgx_v_scale(m) * width;
+        if (k < 1 && k > 0) { alpha = k; width /= k; }          /* thinner than a pixel */
+        if (covering(q, alpha)) {
+            if (start_direct(box, m, pgx_v_stroke_grow(width), q)) {
+                pen.over = 0.0625f / pgx_i_maxf(largest_scale(m), 1e-6f);
+                stroke(s, m, width);
+                leave();
+            }
+        } else if (pgx_v_begin(box, m, pgx_v_stroke_grow(width), q)) {
+            pgx_v_add_stroke(s, m, width);
+            pgx_v_end(PGX_VG_FILL_NON_ZERO, q, m, alpha);
+        }
+    } else if (pgx_v_begin(box, m, 0, q)) {
+        pgx_v_add_fill(s, m);
+        pgx_v_end(rule, q, m, 1);
+    }
+    uint32_t e = pgx_v.error;
+    pgx_v.error |= old;
+    return e;
+}
+
+/* Shape that can be seen completely from its centre, given by its outline (closed, n points): no stencil needed */
+static uint32_t draw_direct(const point *v, int n, point c, const float *m, const pgx_v_paint *q)
+{
+    float box[4];
+    uint32_t old = pgx_v.error, e;
+    pgx_v.error = 0;
+    box_reset();
+    for (int i = 0; i < n; i++) box_point(v[i]);
+    memcpy(box, bb, sizeof box);
+    if (start_direct(box, m, 0, q)) {
+        if (n == 4) piece(v, 4, 0);
+        else {
+            point o = apply(m, c.x, c.y), a = apply(m, v[n - 1].x, v[n - 1].y);
+            for (int i = 0; i < n; i++) {
+                point b = apply(m, v[i].x, v[i].y);
+                set_vertex(0, o.x, o.y); set_vertex(1, a.x, a.y); set_vertex(2, b.x, b.y);
+                pgx_i_cmd(PGX_CMD_HOLD | PGX_REG_DRAW_CMD, PGX_DRAW_TRIANGLE | (g.aa & PGX_AA_E1));
+                a = b;
+            }
+        }
+        leave();
+    }
+    e = pgx_v.error;
+    pgx_v.error |= old;
+    return e;
+}
+
+static bool direct(const float *m, const pgx_v_paint *q, const float *box)
+{
+    if (pgx_v.rule == PGX_VG_STROKE || pgx_v.masking || !affine(m) || !q || q->type == PGX_VG_PAINT_GRAD_CONICAL) return false;
+    for (int i = 0; i < 4; i++) {                               /* no coordinates that would have to be cut */
+        point p = apply(m, box[i & 1 ? 2 : 0], box[i & 2 ? 3 : 1]);
+        if (!(fabsf(p.x) < GUARD && fabsf(p.y) < GUARD)) return false;
+    }
+    return true;
+}
+
+uint32_t pgx_vg_draw_path(PGX_VG_PATH_HANDLE path, PGX_VG_PAINT_HANDLE paint_)
+{
+    const pgx_v_path *p = path;
+    float m[9];
+    if (!p || !paint_) return pgx_v_error(PGX_VG_ERR_BAD_HANDLE);
+    if (!p->s.ns) return 0;
+    pgx_v_total(p->m, m);
+    return pgx_v_draw(&p->s, p->box, m, paint_, pgx_v.rule);
+}
+
+uint32_t pgx_vg_draw_line(float x1, float y1, float x2, float y2, pgx_matrix3x3_t m, PGX_VG_PAINT_HANDLE q)
+{
+    static const uint8_t seg[2] = { PGX_VG_PRIM_MOVE, PGX_VG_PRIM_LINE };
+    const float d[4] = { x1, y1, x2, y2 }, box[4] = { pgx_i_minf(x1, x2), pgx_i_minf(y1, y2), pgx_i_maxf(x1, x2), pgx_i_maxf(y1, y2) };
+    const pgx_v_shape s = { seg, 2, d, 4, 1, 1, 0, 0 };
+    float t[9];
+    if (!q) return pgx_v_error(PGX_VG_ERR_BAD_HANDLE);
+    pgx_v_total(m ? &m[0][0] : 0, t);
+    return pgx_v_draw(&s, box, t, q, PGX_VG_STROKE);
+}
+
+uint32_t pgx_vg_draw_rect(float x, float y, float w, float h, pgx_matrix3x3_t m, PGX_VG_PAINT_HANDLE q)
+{
+    static const uint8_t seg[5] = { PGX_VG_PRIM_MOVE, PGX_VG_PRIM_HLINE, PGX_VG_PRIM_VLINE, PGX_VG_PRIM_HLINE, PGX_VG_PRIM_CLOSE };
+    const float d[5] = { x, y, x + w, y + h, x }, box[4] = { x, y, x + w, y + h };
+    const pgx_v_shape s = { seg, 5, d, 5, 1, 1, 0, 0 };
+    float t[9];
+    if (!q) return pgx_v_error(PGX_VG_ERR_BAD_HANDLE);
+    if (!(w > 0) || !(h > 0)) return pgx_v_error(PGX_VG_ERR_INVALID_ARGUMENTS);
+    pgx_v_total(m ? &m[0][0] : 0, t);
+    if (direct(t, q, box)) {
+        const point v[4] = { { x, y }, { x + w, y }, { x + w, y + h }, { x, y + h } };
+        return draw_direct(v, 4, v[0], t, q);
+    }
+    return pgx_v_draw(&s, box, t, q, pgx_v.rule);
+}
+
+uint32_t pgx_vg_draw_rounded_rect(float x, float y, float w, float h, float rx, float ry, pgx_matrix3x3_t m, PGX_VG_PAINT_HANDLE q)
+{
+    float t[9];
+    if (!q) return pgx_v_error(PGX_VG_ERR_BAD_HANDLE);
+    if (!(w > 0) || !(h > 0)) return pgx_v_error(PGX_VG_ERR_INVALID_ARGUMENTS);
+    rx = pgx_i_minf(fabsf(rx), 0.5f * w);
+    ry = pgx_i_minf(fabsf(ry), 0.5f * h);
+    if (rx <= 0 || ry <= 0) return pgx_vg_draw_rect(x, y, w, h, m, q);
+    const float box[4] = { x, y, x + w, y + h };
+    pgx_v_total(m ? &m[0][0] : 0, t);
+    if (direct(t, q, box)) {
+        enum { MAX = 32 };
+        point v[4 * (MAX + 1)];
+        float r = pgx_i_maxf(rx, ry) * largest_scale(t);
+        int n = pgx_i_min(MAX, pgx_i_max(1, pgx_i_ceil(1.5707963f / (r > 0.1f ? 2 * acosf(1 - 0.05f / r) : 1.6f)))), k = 0;
+        for (int c = 0; c < 4; c++) for (int i = 0; i <= n; i++) {
+            float a = 1.5707963f * ((float)c + (float)i / (float)n);
+            v[k].x = (c == 0 || c == 3 ? x + w - rx : x + rx) + rx * cosf(a);
+            v[k++].y = (c < 2 ? y + h - ry : y + ry) + ry * sinf(a);
+        }
+        return draw_direct(v, k, (point){ x + 0.5f * w, y + 0.5f * h }, t, q);
+    }
+    static const uint8_t seg[10] = { PGX_VG_PRIM_MOVE, PGX_VG_PRIM_HLINE, PGX_VG_PRIM_SCWARC, PGX_VG_PRIM_VLINE, PGX_VG_PRIM_SCWARC, PGX_VG_PRIM_HLINE, PGX_VG_PRIM_SCWARC,
+                                     PGX_VG_PRIM_VLINE, PGX_VG_PRIM_SCWARC, PGX_VG_PRIM_CLOSE };
+    const float d[26] = { x + rx, y, x + w - rx, rx, ry, 0, x + w, y + ry, y + h - ry, rx, ry, 0, x + w - rx, y + h, x + rx, rx, ry, 0, x, y + h - ry, y + ry, rx, ry, 0, x + rx, y };
+    const pgx_v_shape s = { seg, 10, d, 26, 1, 1, 0, 0 };
+    return pgx_v_draw(&s, box, t, q, pgx_v.rule);
+}
+
+uint32_t pgx_vg_draw_ellipse(float cx, float cy, float rx, float ry, pgx_matrix3x3_t m, PGX_VG_PAINT_HANDLE q)
+{
+    if (!(rx > 0) || !(ry > 0)) return pgx_v_error(PGX_VG_ERR_INVALID_ARGUMENTS);
+    if (pgx_v.rule != PGX_VG_STROKE) return pgx_vg_draw_rounded_rect(cx - rx, cy - ry, 2 * rx, 2 * ry, rx, ry, m, q);
+    /* from the right end clockwise, which matters for dashes */
+    static const uint8_t seg[4] = { PGX_VG_PRIM_MOVE, PGX_VG_PRIM_SCWARC, PGX_VG_PRIM_SCWARC, PGX_VG_PRIM_CLOSE };
+    const float d[12] = { cx + rx, cy, rx, ry, 0, cx - rx, cy, rx, ry, 0, cx + rx, cy }, box[4] = { cx - rx, cy - ry, cx + rx, cy + ry };
+    const pgx_v_shape s = { seg, 4, d, 12, 1, 1, 0, 0 };
+    float t[9];
+    if (!q) return pgx_v_error(PGX_VG_ERR_BAD_HANDLE);
+    pgx_v_total(m ? &m[0][0] : 0, t);
+    return pgx_v_draw(&s, box, t, q, PGX_VG_STROKE);
+}
+uint32_t pgx_vg_draw_circle(float cx, float cy, float r, pgx_matrix3x3_t m, PGX_VG_PAINT_HANDLE q) { return pgx_vg_draw_ellipse(cx, cy, r, r, m, q); }
+
+static uint32_t ring(float cx, float cy, float r, float a0, float a1, const pgx_v_paint *q, int cap0, int cap1)
+{
+    float w = pgx_v.width, t[9];
+    if (!q) return pgx_v_error(PGX_VG_ERR_BAD_HANDLE);
+    if (!(r > 0)) return pgx_v_error(PGX_VG_ERR_INVALID_ARGUMENTS);
+    if (!(a1 > a0)) return 0;
+    bool full = a1 - a0 >= 360;
+    if (full) a1 = a0 + 360;
+    float co0 = pgx_cos(a0), si0 = pgx_sin(a0), co1 = pgx_cos(a1), si1 = pgx_sin(a1), am = 0.5f * (a0 + a1), com = pgx_cos(am), sim = pgx_sin(am);
+    const uint8_t seg[4] = { PGX_VG_PRIM_MOVE, PGX_VG_PRIM_SCWARC, PGX_VG_PRIM_SCWARC, PGX_VG_PRIM_CLOSE };
+    const float d[12] = { cx + r * co0, cy + r * si0, r, r, 0, cx + r * com, cy + r * sim, r, r, 0, cx + r * co1, cy + r * si1 };     /* two arcs, each of 180 degrees at most */
+    const pgx_v_shape s = { seg, full ? 4u : 3u, d, 12, 1, 1, 0, 0 };
+    const float box[4] = { cx - r, cy - r, cx + r, cy + r };
+    uint8_t old0 = pgx_v.cap0, old1 = pgx_v.cap1;
+    size_t dashes = pgx_v.dashes;
+    pgx_v.cap0 = (uint8_t)cap0; pgx_v.cap1 = (uint8_t)cap1; pgx_v.dashes = 0; pgx_v.width = w;
+    pgx_v_total(0, t);
+    uint32_t e = pgx_v_draw(&s, box, t, q, PGX_VG_STROKE);
+    pgx_v.cap0 = old0; pgx_v.cap1 = old1; pgx_v.dashes = dashes;
+    return e;
+}
+uint32_t pgx_vg_draw_ring(float cx, float cy, float r, float a0, float a1, PGX_VG_PAINT_HANDLE q) { return ring(cx, cy, r, a0, a1, q, pgx_v.cap0, pgx_v.cap1); }
+uint32_t pgx_vg_draw_ring_generic(float cx, float cy, float r, float a0, float a1, PGX_VG_PAINT_HANDLE q, uint8_t caps)
+{
+    int c = caps ? PGX_VG_CAP_ROUND : PGX_VG_CAP_BUTT;
+    return ring(cx, cy, r, a0, a1, q, c, c);
+}
+
+/* ------------------------------------------------------------------ start */
+static void defaults(void)
+{
+    pgx_v.rule = PGX_VG_FILL_EVEN_ODD;
+    pgx_v.width = 1;
+    pgx_v.miter = 4;
+    pgx_v.blend = PGX_BL_SRC_OVER | PGX_BLOP_SRC_PREMULT;
+    pgx_v.grad_size = 256;
+    pgx_v.font_scale = 1;
+}
+
+static void drop_stencil(void)
+{
+    if (pgx_v.own_stencil && pgx_v.stencil.base_virt) pgx_buffer_destroy(&pgx_v.stencil);
+    memset(&pgx_v.stencil, 0, sizeof pgx_v.stencil);
+    pgx_v.own_stencil = pgx_v.ready = false;
+}
+
+void pgx_vg_bind_stencil_prealloc(int width, int height, pgx_buffer_t bo)
+{
+    drop_stencil();
+    width = (width + 3) & ~3;
+    height = (height + 3) & ~3;
+    if (width <= 0 || height <= 0 || width > 0x7ffc || height > 0x7ffc) { pgx_v_error(PGX_VG_ERR_INVALID_STENCIL_SIZE); return; }
+    if (!bo.base_virt || (bo.size && bo.size < width * height)) { pgx_v_error(PGX_VG_ERR_BAD_BUFFER); return; }
+    pgx_v.stencil = bo;
+    pgx_v.w = width;
+    pgx_v.h = height;
+    pgx_v.ready = true;
+}
+
+void pgx_vg_bind_stencil_pool(int width, int height, int pool)
+{
+    drop_stencil();
+    int w = (width + 3) & ~3, h = (height + 3) & ~3;
+    if (width <= 0 || height <= 0 || w > 0x7ffc || h > 0x7ffc) { pgx_v_error(PGX_VG_ERR_INVALID_STENCIL_SIZE); return; }
+    pgx_buffer_t b = pgx_buffer_create_pool(pool, w * h);
+    pgx_vg_bind_stencil_prealloc(width, height, b);
+    pgx_v.own_stencil = pgx_v.ready;
+}
+void pgx_vg_bind_stencil(int width, int height) { pgx_vg_bind_stencil_pool(width, height, 0); }
+
+void pgx_vg_thread_init(void) { memset(&pgx_v, 0, sizeof pgx_v); defaults(); }
+void pgx_vg_init_stencil_pool(int width, int height, int pool) { pgx_vg_deinit(); defaults(); pgx_vg_bind_stencil_pool(width, height, pool); }
+void pgx_vg_init_stencil_prealloc(int width, int height, pgx_buffer_t bo) { pgx_vg_deinit(); defaults(); pgx_vg_bind_stencil_prealloc(width, height, bo); }
+void pgx_vg_init(int width, int height) { pgx_vg_init_stencil_pool(width, height, 0); }
+void pgx_vg_reinit(void) { pgx_i_forget(); }
+void pgx_vg_deinit(void)
+{
+    drop_stencil();
+    if (pgx_v.dist.base_virt) pgx_buffer_destroy(&pgx_v.dist);
+    if (pgx_v.pts) pgx_host_free(pgx_v.pts);
+    pgx_vg_grad_destroy(pgx_v.tsvg_grad);
+    memset(&pgx_v, 0, sizeof pgx_v);
+}
+
+/* ------------------------------------------------------------------ settings */
+uint32_t pgx_vg_set_global_matrix(pgx_matrix3x3_t m)
+{
+    if (!m) return pgx_v_error(PGX_VG_ERR_INVALID_ARGUMENTS);
+    memcpy(pgx_v.global, m, sizeof pgx_v.global);
+    pgx_v.has_global = true;
+    return 0;
+}
+void pgx_vg_reset_global_matrix(void) { pgx_v.has_global = false; }
+void pgx_vg_set_fill_rule(uint8_t r) { if (r > PGX_VG_FILL_NON_ZERO) pgx_v_error(PGX_VG_ERR_INVALID_FILL_RULE); else pgx_v.rule = r; }
+void pgx_vg_set_blend(uint32_t blend) { pgx_v.blend = blend; }
+void pgx_vg_set_quality(uint8_t quality) { pgx_v.quality = quality; }
+void pgx_vg_stroke_set_width(float width) { if (!(width > 0)) pgx_v_error(PGX_VG_ERR_INVALID_STROKE_WIDTH); else pgx_v.width = width; }
+void pgx_vg_stroke_set_cap_style(uint8_t a, uint8_t b)
+{
+    if (a >= PGX_VG_CAP_MAX || b >= PGX_VG_CAP_MAX) { pgx_v_error(PGX_VG_ERR_INVALID_CAP_STYLE); return; }
+    pgx_v.cap0 = a; pgx_v.cap1 = b;
+}
+void pgx_vg_stroke_set_join_style(uint8_t j) { if (j >= PGX_VG_JOIN_MAX) pgx_v_error(PGX_VG_ERR_INVALID_JOIN_STYLE); else pgx_v.join = j; }
+void pgx_vg_stroke_set_miter_limit(float l) { pgx_v.miter = l; }
+void pgx_vg_stroke_set_dash_pattern(const float *pattern, size_t n)
+{
+    pgx_v.dashes = 0;
+    if (!pattern) return;
+    for (size_t i = 0; i < n; i++) if (!(pattern[i] >= 0)) { pgx_v_error(PGX_VG_ERR_INVALID_ARGUMENTS); return; }
+    pgx_v.dash = pattern;
+    pgx_v.dashes = n & ~(size_t)1;
+}
+void pgx_vg_stroke_set_dash_phase(float phase) { pgx_v.dash_phase = phase; }
+void pgx_vg_stroke_reset_dash_phase(uint8_t enable) { pgx_v.dash_reset = enable != 0; }
+
+void pgx_vg_masking(uint8_t masking) { pgx_v.masking = masking != 0; }
+uint32_t pgx_vg_set_mask(pgx_img_obj_t *mask)
+{
+    if (!mask) return pgx_v_error(PGX_VG_ERR_INVALID_MASKING_OBJ);
+    switch (mask->format) {
+    case PGX_A1: case PGX_A2: case PGX_A4: case PGX_A8: case PGX_A1LE: case PGX_A2LE: case PGX_A4LE: pgx_v.mask = mask; return 0;
+    default: return pgx_v_error(PGX_VG_ERR_INVALID_MASKING_FORMAT);
+    }
+}
+void pgx_vg_set_mask_translation(float x, float y) { pgx_v.mask_x = x; pgx_v.mask_y = y; }
+
+void pgx_vg_handle_large_coords(uint8_t enable, uint8_t alloc) { (void)enable; (void)alloc; }
+uint32_t pgx_vg_bind_clip_coords_buffer(void *segs, uint32_t ns, void *data, uint32_t nd) { return segs && data && ns && nd ? 0 : pgx_v_error(PGX_VG_ERR_INVALID_ARGUMENTS); }
+uint32_t pgx_vg_bind_clip_coords_buf(void *segs, uint32_t ns, void *data, uint32_t nd) { return pgx_vg_bind_clip_coords_buffer(segs, ns, data, nd); }
+void pgx_vg_unbind_clip_coords_buf(void) { }
+void pgx_vg_get_coord_limits(float *a, float *b) { if (a) *a = -1e9f; if (b) *b = 1e9f; }
+
+/* ------------------------------------------------------------------ objects */
+PGX_VG_PATH_HANDLE pgx_vg_path_create(void)
+{
+    pgx_v_path *p = pgx_i_alloc(sizeof *p);
+    if (p) pgx_vg_path_clear(p);
+    return p;
+}
+void pgx_vg_path_destroy(PGX_VG_PATH_HANDLE p) { if (p) pgx_host_free(p); }
+void pgx_vg_path_clear(PGX_VG_PATH_HANDLE path)
+{
+    pgx_v_path *p = path;
+    if (!p) { pgx_v_error(PGX_VG_ERR_BAD_HANDLE); return; }
+    memset(p, 0, sizeof *p);
+    memcpy(p->m, identity, sizeof p->m);
+    p->s.sx = p->s.sy = 1;
+}
+void pgx_vg_path_set_shape_and_bbox(PGX_VG_PATH_HANDLE path, const size_t ns, const uint8_t *seg, const size_t nd, const float *data, const float *bbox)
+{
+    pgx_v_path *p = path;
+    if (!p) { pgx_v_error(PGX_VG_ERR_BAD_HANDLE); return; }
+    if (!seg || (!data && nd)) { pgx_v_error(PGX_VG_ERR_INVALID_ARGUMENTS); return; }
+    p->s.seg = seg; p->s.ns = ns; p->s.data = data; p->s.nd = nd;
+    if (bbox) memcpy(p->box, bbox, sizeof p->box);
+    else if (!pgx_v_bounds(&p->s, p->box)) pgx_v_error(PGX_VG_ERR_INVALID_VERTEX_DATA);
+}
+void pgx_vg_path_set_shape(PGX_VG_PATH_HANDLE path, const size_t ns, const uint8_t *seg, const size_t nd, const float *data) { pgx_vg_path_set_shape_and_bbox(path, ns, seg, nd, data, 0); }
+void pgx_vg_path_set_matrix(PGX_VG_PATH_HANDLE path, pgx_matrix3x3_t m)
+{
+    pgx_v_path *p = path;
+    if (!p) { pgx_v_error(PGX_VG_ERR_BAD_HANDLE); return; }
+    memcpy(p->m, m ? &m[0][0] : identity, sizeof p->m);
+}
+uint32_t pgx_vg_verify_path(PGX_VG_PATH_HANDLE path)
+{
+    const pgx_v_path *p = path;
+    if (!p) return PGX_VG_ERR_BAD_HANDLE;
+    for (size_t i = 0; i < p->s.nd; i++) if ((pgx_i_bits(p->s.data[i]) & 0x7fffffffu) > 0x7f800000u) return PGX_VG_ERR_INVALID_ARGUMENTS;
+    return 0;
+}
+
+void pgx_v_paint_init(pgx_v_paint *q)
+{
+    memset(q, 0, sizeof *q);
+    q->locked = true;
+    q->color = 0xff000000u;
+    q->opacity = 1;
+    memcpy(q->tm, identity, sizeof q->tm);
+}
+#define PAINT pgx_v_paint *q = paint_; if (!q) { pgx_v_error(PGX_VG_ERR_BAD_HANDLE); return; }
+PGX_VG_PAINT_HANDLE pgx_vg_paint_create(void)
+{
+    pgx_v_paint *q = pgx_i_alloc(sizeof *q);
+    if (q) pgx_v_paint_init(q);
+    return q;
+}
+void pgx_vg_paint_destroy(PGX_VG_PAINT_HANDLE q) { if (q) pgx_host_free(q); }
+void pgx_vg_paint_clear(PGX_VG_PAINT_HANDLE paint_) { PAINT pgx_v_paint_init(q); }
+void pgx_vg_paint_set_type(PGX_VG_PAINT_HANDLE paint_, uint8_t type) { PAINT if (type > PGX_VG_PAINT_GRAD_CONICAL) pgx_v_error(PGX_VG_ERR_INVALID_PAINT_TYPE); else q->type = type; }
+void pgx_vg_paint_lock_tran_to_path(PGX_VG_PAINT_HANDLE paint_, int locked) { PAINT q->locked = locked != 0; }
+void pgx_vg_paint_set_paint_color(PGX_VG_PAINT_HANDLE paint_, uint32_t rgba) { PAINT q->color = rgba; }
+void pgx_vg_paint_set_opacity(PGX_VG_PAINT_HANDLE paint_, float o) { PAINT if (!(o >= 0 && o <= 1)) pgx_v_error(PGX_VG_ERR_INVALID_OPACITY); else q->opacity = o; }
+void pgx_vg_paint_set_stroke_width(PGX_VG_PAINT_HANDLE paint_, float w) { PAINT pgx_vg_stroke_set_width(w); }
+void pgx_vg_paint_set_tex_matrix(PGX_VG_PAINT_HANDLE paint_, pgx_matrix3x3_t m) { PAINT memcpy(q->tm, m ? &m[0][0] : identity, sizeof q->tm); }
+void pgx_vg_paint_set_tex(PGX_VG_PAINT_HANDLE paint_, pgx_img_obj_t *tex) { PAINT q->tex = tex; q->indices = 0; }
+void pgx_vg_paint_set_lut_tex(PGX_VG_PAINT_HANDLE paint_, pgx_img_obj_t *palette, pgx_img_obj_t *indices)
+{
+    PAINT
+    if (!palette || !indices) { pgx_v_error(PGX_VG_ERR_BAD_HANDLE); return; }
+    switch (indices->format) {
+    case PGX_L8: case PGX_L4: case PGX_L2: case PGX_L1: case PGX_L4LE: case PGX_L2LE: case PGX_L1LE: q->tex = palette; q->indices = indices; break;
+    default: pgx_v_error(PGX_VG_ERR_INVALID_LUT_IDX_FORMAT);
+    }
+}
+static void set_gradient(void *paint_, void *grad, float a, float b, float c, float d, int mode)
+{
+    PAINT
+    q->grad = grad;
+    q->g[0] = a; q->g[1] = b; q->g[2] = c; q->g[3] = d;
+    q->wrap = (uint8_t)(mode & 0xc);
+    if (q->wrap == PGX_TEX_BORDER) q->wrap = PGX_TEX_CLAMP;
+}
+void pgx_vg_paint_set_grad_linear(PGX_VG_PAINT_HANDLE q, PGX_VG_GRAD_HANDLE grad, float x0, float y0, float x1, float y1, pgx_tex_mode_t mode) { set_gradient(q, grad, x0, y0, x1, y1, mode); }
+void pgx_vg_paint_set_grad_conical(PGX_VG_PAINT_HANDLE q, PGX_VG_GRAD_HANDLE grad, float cx, float cy, pgx_tex_mode_t mode) { set_gradient(q, grad, cx, cy, 0, 0, mode); }
+void pgx_vg_paint_set_grad_radial(PGX_VG_PAINT_HANDLE q, PGX_VG_GRAD_HANDLE grad, float x, float y, float r, pgx_tex_mode_t mode) { set_gradient(q, grad, x, y, r, r, mode); }
+void pgx_vg_paint_set_grad_radial2(PGX_VG_PAINT_HANDLE q, PGX_VG_GRAD_HANDLE grad, float x, float y, float rx, float ry, pgx_tex_mode_t mode) { set_gradient(q, grad, x, y, rx, ry, mode); }
+
+void pgx_vg_set_grad_quality(uint32_t quality, uint8_t algo)
+{
+    (void)algo;                                                 /* there is one way, and it is accurate */
+    int n = 256;
+    while (n < 1024 && (uint32_t)n < quality) n *= 2;           /* a power of two for repeat and mirror */
+    pgx_v.grad_size = n;
+}
+PGX_VG_GRAD_HANDLE pgx_vg_grad_create(void) { return pgx_i_alloc(sizeof(pgx_v_grad)); }
+void pgx_vg_grad_destroy(PGX_VG_GRAD_HANDLE grad)
+{
+    pgx_v_grad *q = grad;
+    if (!q) return;
+    if (q->bo.base_virt) pgx_buffer_destroy(&q->bo);
+    pgx_host_free(q);
+}
+void pgx_vg_grad_set_accurate(PGX_VG_GRAD_HANDLE grad, int n, const float *stops, const pgx_color_var_t *colors)
+{
+    pgx_v_grad *q = grad;
+    if (!q) { pgx_v_error(PGX_VG_ERR_BAD_HANDLE); return; }
+    if (n < 1 || n > PGX_VG_PAINT_MAX_GRAD_STOPS || !stops || !colors) { pgx_v_error(PGX_VG_ERR_INVALID_GRAD_STOPS); return; }
+    float low = 0;
+    for (int i = 0; i < n; i++) {
+        low = pgx_i_minf(1, pgx_i_maxf(low, stops[i]));         /* not below the one before */
+        q->pos[i] = low;
+        q->col[i] = colors[i];
+    }
+    q->n = n;
+    q->want = pgx_v.grad_size ? pgx_v.grad_size : 256;
+    q->changed = true;
+}
+void pgx_vg_grad_set(PGX_VG_GRAD_HANDLE grad, int n, float *stops, pgx_color_var_t *colors) { pgx_vg_grad_set_accurate(grad, n, stops, colors); }

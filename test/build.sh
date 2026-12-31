@@ -1,0 +1,26 @@
+#!/bin/sh
+# Builds the simulator and the test programs for both chips into build/. With VENDOR set to the directory that holds the
+# vendor's packages (NemaGFX_...), the same tests are built with the vendor library as well.
+#   ARM_GCC   directory of arm-none-eabi-gcc     HOST_GCC   directory of a gcc for the PC (makes a DLL)
+cd "$(dirname "$0")/.." || exit 1
+mkdir -p build
+PATH="$HOST_GCC:$PATH" gcc -std=c99 -O2 -Wall -Wextra -shared -o build/pgx_sim.dll sim/pgx_sim.c -lm || exit 1
+FLAGS="-mthumb -mfloat-abi=hard -mfpu=fpv5-sp-d16 -std=gnu11 -Os -ffunction-sections"
+LINK="-nostartfiles -Wl,-Ttext=0x08000000 -Wl,-Tdata=0x20000000 -Wl,-emain -lm --specs=nosys.specs"
+own() {
+    rm -rf "build/obj_$1"; mkdir -p "build/obj_$1"
+    for f in src/*.c; do
+        "$ARM_GCC/arm-none-eabi-gcc" $2 $FLAGS -Wall -Wextra -Wshadow -Wdouble-promotion -Iinclude -c "$f" -o "build/obj_$1/$(basename "$f" .c).o" || return 1
+    done
+    "$ARM_GCC/arm-none-eabi-gcc" $2 $FLAGS -Wall $TEST_FLAGS -Icompat -Iinclude -Itest test/*.c "build/obj_$1"/*.o $LINK -o "build/own_$1.elf" 2>&1 | grep -E "error|warning: [^_]|undefined" | grep -v "not implemented"
+}
+vendor() {
+    "$ARM_GCC/arm-none-eabi-gcc" $2 $FLAGS -w $TEST_FLAGS "-I$VENDOR/$3/include" -Itest test/*.c -Wl,--whole-archive "$VENDOR/$3/lib/core/$4/gcc/libnemagfx-float-abi-hard.a" -Wl,--no-whole-archive $LINK -o "build/vendor_$1.elf" 2>&1 | grep -E "error|undefined"
+}
+own h7s7 -mcpu=cortex-m7 & own u5g9 -mcpu=cortex-m33 &
+if [ -n "$VENDOR" ]; then
+    vendor h7s7 -mcpu=cortex-m7 NemaGFX_NemaP_m7_r01 cortex_m7 &
+    vendor u5g9 -mcpu=cortex-m33 NemaGFX_NemaPVG_m33_r01 cortex_m33 &
+fi
+wait
+ls build/*.elf

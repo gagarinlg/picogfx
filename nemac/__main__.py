@@ -1,0 +1,45 @@
+"""python -m nemac shader.frag [...] [-o shaders.h]   |   python -m nemac --dis HHHHHHHH_LLLLLLLL ..."""
+import argparse
+import os
+import re
+import sys
+import time
+from . import isa
+from .compiler import CHIPS, PROLOGUE, compile_source
+from .glsl import ShaderError
+
+
+def main():
+    a = argparse.ArgumentParser(prog='nemac', description='Optimizing shader compiler for Nema pico (GPU2D)')
+    a.add_argument('files', nargs='*')
+    a.add_argument('-o', '--output', help='write a C header')
+    a.add_argument('--chip', choices=sorted(CHIPS), default='h7s7', help='h7s7: at most 16 words, the result runs on every known chip (default); u5g9: up to 32 words and v_coverage')
+    a.add_argument('--dis', nargs='+', metavar='WORD', help='disassemble 64-bit words')
+    a.add_argument('--width', type=int, default=150, help='search width: larger is slower, sometimes shorter programs')
+    a.add_argument('--seconds', type=float, default=20, help='time per shader before the search narrows')
+    a.add_argument('--max-error', type=float, default=6, help='fail if a channel is off by more than this many 1/255 steps')
+    o = a.parse_args()
+    if o.dis:
+        for w in o.dis: print(w, ' ', isa.dis(int(w.replace('_', ''), 16)))
+        return 0
+    if not o.files: a.error('no input')
+    out, bad = [], 0
+    for f in o.files:
+        name = re.sub(r'\W', '_', os.path.splitext(os.path.basename(f))[0])
+        t = time.time()
+        try:
+            p = compile_source(open(f, encoding='utf8').read(), name, o.width, o.seconds, chip=o.chip)
+            worst, mean, drop, n = p.verify()
+        except ShaderError as e:
+            print(f'{f}: error: {e}', file=sys.stderr); bad = 1; continue
+        print(p.listing())
+        print(f'; checked on the model: {n} random pixels, largest error {worst:.1f}/255, mean {mean:.2f}/255, {time.time() - t:.1f} s\n')
+        if worst > o.max_error: print(f'{f}: error: largest error {worst:.1f} is above --max-error {o.max_error}', file=sys.stderr); bad = 1
+        out.append(p.header())
+    if o.output and not bad:
+        g = re.sub(r'\W', '_', os.path.basename(o.output)).upper()
+        with open(o.output, 'w', encoding='utf8', newline='\n') as h: h.write(PROLOGUE.format(guard=g) + '\n' + '\n\n'.join(out) + '\n#endif\n')
+    return bad
+
+
+sys.exit(main())

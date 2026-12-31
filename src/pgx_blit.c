@@ -1,0 +1,265 @@
+/* Images, interpolation of attributes, transitions. */
+#include "pgx_internal.h"
+
+static const pgx_i_tex *source(void) { return &pgx_i.tex[pgx_i.fg >= 0 ? pgx_i.fg : 1]; }
+
+/* u = a x + b y + c, v = d x + e y + f */
+static void affine(float a, float b, float c, float d, float e, float f) { const float m[9] = { a, b, c, d, e, f, 0, 0, 1 }; pgx_i_matrix(m); }
+
+void pgx_blit_subrect(int dst_x, int dst_y, int w, int h, int src_x, int src_y)
+{
+    affine(1, 0, (float)(src_x - dst_x), 0, 1, (float)(src_y - dst_y));
+    pgx_raster_rect(dst_x, dst_y, w, h);
+}
+void pgx_blit_rect(int x, int y, int w, int h) { pgx_blit_subrect(x, y, w, h, 0, 0); }
+void pgx_blit(int x, int y) { pgx_blit_subrect(x, y, source()->w, source()->h, 0, 0); }
+
+void pgx_blit_rounded(int x, int y, int r)
+{
+    affine(1, 0, (float)-x, 0, 1, (float)-y);
+    pgx_raster_rounded_rect(x, y, source()->w, source()->h, r);
+}
+
+void pgx_blit_subrect_fit(int dst_x, int dst_y, int dst_w, int dst_h, int src_x, int src_y, int src_w, int src_h)
+{
+    if (dst_w <= 0 || dst_h <= 0) return;
+    float a = (float)src_w / (float)dst_w, e = (float)src_h / (float)dst_h;
+    affine(a, 0, (float)src_x - a * (float)dst_x, 0, e, (float)src_y - e * (float)dst_y);
+    pgx_raster_rect(dst_x, dst_y, dst_w, dst_h);
+}
+void pgx_blit_rect_fit(int x, int y, int w, int h) { pgx_blit_subrect_fit(x, y, w, h, 0, 0, source()->w, source()->h); }
+
+void pgx_blit_rotate_partial(int sx, int sy, int sw, int sh, int x, int y, uint32_t rotation)
+{
+    bool turned = rotation & 1u;
+    int w = turned ? sh : sw, h = turned ? sw : sh;
+    /* position in the target rectangle (p, q), mirrored if requested; then the turn */
+    float px = 1, pc = (float)-x, qy = 1, qc = (float)-y;
+    if (rotation & PGX_MIR_HOR)  { px = -1; pc = (float)(x + w); }
+    if (rotation & PGX_MIR_VERT) { qy = -1; qc = (float)(y + h); }
+    float ox = (float)sx, oy = (float)sy, fw = (float)sw, fh = (float)sh;
+    switch (rotation & 3u) {
+    case PGX_ROT_000_CCW: affine(px, 0, ox + pc, 0, qy, oy + qc); break;
+    case PGX_ROT_090_CCW: affine(0, -qy, ox + fw - qc, px, 0, oy + pc); break;
+    case PGX_ROT_180_CCW: affine(-px, 0, ox + fw - pc, 0, -qy, oy + fh - qc); break;
+    default:              affine(0, qy, ox + qc, -px, 0, oy + fh - pc); break;
+    }
+    pgx_raster_rect(x, y, w, h);
+}
+void pgx_blit_rotate(int x, int y, uint32_t rotation) { pgx_blit_rotate_partial(0, 0, source()->w, source()->h, x, y, rotation); }
+
+/* The point px, py of the image comes to cx, cy; the image is turned about it. */
+void pgx_blit_rotate_pivot(float cx, float cy, float px, float py, float degrees_cw)
+{
+    float c = pgx_cos(degrees_cw), s = pgx_sin(degrees_cw), w = (float)source()->w, h = (float)source()->h, v[8];
+    for (int i = 0; i < 4; i++) {
+        float dx = (i == 1 || i == 2 ? w : 0) - px, dy = (i >= 2 ? h : 0) - py;
+        v[2 * i] = cx + c * dx - s * dy;
+        v[2 * i + 1] = cy + s * dx + c * dy;
+    }
+    affine(c, s, px - c * cx - s * cy, -s, c, py + s * cx - c * cy);
+    pgx_i_quad(v, pgx_i.aa);
+}
+
+/* Matrix for a triangle: attribute / w and 1 / w are linear on the screen. t: attribute pairs, w: per vertex. */
+static bool triangle_matrix(const float *v, const float *w, const float *t, float m[9])
+{
+    float x1 = v[2] - v[0], y1 = v[3] - v[1], x2 = v[4] - v[0], y2 = v[5] - v[1], det = x1 * y2 - x2 * y1;
+    if (!(fabsf(det) > 1e-6f)) return false;
+    det = 1.0f / det;
+    for (int r = 0; r < 3; r++) {
+        float f[3];
+        for (int i = 0; i < 3; i++) f[i] = (r < 2 ? t[2 * i + r] : 1.0f) / w[i];
+        float d1 = f[1] - f[0], d2 = f[2] - f[0], a = (d1 * y2 - d2 * y1) * det, b = (d2 * x1 - d1 * x2) * det;
+        m[3 * r] = a;
+        m[3 * r + 1] = b;
+        m[3 * r + 2] = f[0] - a * v[0] - b * v[1];
+    }
+    return true;
+}
+
+void pgx_blit_tri_uv(float dx0, float dy0, float dw0, float dx1, float dy1, float dw1, float dx2, float dy2, float dw2, float sx0, float sy0, float sx1, float sy1, float sx2, float sy2)
+{
+    const float v[6] = { dx0, dy0, dx1, dy1, dx2, dy2 }, t[6] = { sx0, sy0, sx1, sy1, sx2, sy2 };
+    float w[3] = { dw0, dw1, dw2 }, m[9];
+    if (!(dw0 > 0 && dw1 > 0 && dw2 > 0)) return;
+    if (dw0 == dw1 && dw1 == dw2) w[0] = w[1] = w[2] = 1.0f;                    /* the last row becomes exactly 0, 0, 1 */
+    if (!triangle_matrix(v, w, t, m)) return;
+    pgx_i_matrix(m);
+    pgx_raster_triangle_f(dx0, dy0, dx1, dy1, dx2, dy2);
+}
+
+void pgx_blit_tri_fit(float dx0, float dy0, int v0, float dx1, float dy1, int v1, float dx2, float dy2, int v2)
+{
+    float w = (float)source()->w, h = (float)source()->h;
+    #define U(v) ((v) == 1 || (v) == 2 ? w : 0)
+    #define V(v) ((v) >= 2 ? h : 0)
+    pgx_blit_tri_uv(dx0, dy0, 1, dx1, dy1, 1, dx2, dy2, 1, U(v0), V(v0), U(v1), V(v1), U(v2), V(v2));
+    #undef U
+    #undef V
+}
+
+void pgx_blit_quad_m(float dx0, float dy0, float dx1, float dy1, float dx2, float dy2, float dx3, float dy3, pgx_matrix3x3_t m)
+{
+    pgx_i_matrix(&m[0][0]);
+    pgx_raster_quad_f(dx0, dy0, dx1, dy1, dx2, dy2, dx3, dy3);
+}
+
+void pgx_blit_subrect_quad_fit(float dx0, float dy0, float dx1, float dy1, float dx2, float dy2, float dx3, float dy3, int sx, int sy, int sw, int sh)
+{
+    pgx_matrix3x3_t m;
+    if (pgx_mat3x3_quad_to_rect(sw, sh, dx0, dy0, dx1, dy1, dx2, dy2, dx3, dy3, m) != 0) return;
+    for (int i = 0; i < 3; i++) { m[0][i] += (float)sx * m[2][i]; m[1][i] += (float)sy * m[2][i]; }
+    pgx_blit_quad_m(dx0, dy0, dx1, dy1, dx2, dy2, dx3, dy3, m);
+}
+
+void pgx_blit_quad_fit(float dx0, float dy0, float dx1, float dy1, float dx2, float dy2, float dx3, float dy3)
+{
+    pgx_blit_subrect_quad_fit(dx0, dy0, dx1, dy1, dx2, dy2, dx3, dy3, 0, 0, source()->w, source()->h);
+}
+
+/* ------------------------------------------------------------------ interpolation */
+void pgx_interpolate_rect_colors(int x0, int y0, int w, int h, pgx_color_var_t *c0, pgx_color_var_t *c1, pgx_color_var_t *c2)
+{
+    (void)x0; (void)y0;
+    if (w <= 0 || h <= 0) return;
+    float kx = 1.0f / (float)w, ky = 1.0f / (float)h;
+    pgx_set_gradient(c0->r, c0->g, c0->b, c0->a, (c1->r - c0->r) * kx, (c2->r - c1->r) * ky, (c1->g - c0->g) * kx, (c2->g - c1->g) * ky,
+                     (c1->b - c0->b) * kx, (c2->b - c1->b) * ky, (c1->a - c0->a) * kx, (c2->a - c1->a) * ky);
+}
+
+void pgx_interpolate_tri_colors(float x0, float y0, float x1, float y1, float x2, float y2, pgx_color_var_t *c0, pgx_color_var_t *c1, pgx_color_var_t *c2)
+{
+    const float v[6] = { x0, y0, x1, y1, x2, y2 }, w[3] = { 1, 1, 1 }, t[6] = { c0->r, c0->g, c1->r, c1->g, c2->r, c2->g }, s[6] = { c0->b, c0->a, c1->b, c1->a, c2->b, c2->a };
+    float m[9], n[9];
+    if (!triangle_matrix(v, w, t, m) || !triangle_matrix(v, w, s, n)) return;
+    int top = y1 < y0 || (y1 == y0 && x1 < x0) ? 1 : 0;
+    if (y2 < v[2 * top + 1] || (y2 == v[2 * top + 1] && x2 < v[2 * top])) top = 2;
+    float x = (float)pgx_i_floor(v[2 * top]) + 0.5f, y = (float)pgx_i_floor(v[2 * top + 1]) + 0.5f;     /* centre of the pixel where the core starts */
+    #define AT(m) ((m)[0] * x + (m)[1] * y + (m)[2])
+    pgx_set_gradient(AT(m), AT(m + 3), AT(n), AT(n + 3), m[0], m[1], m[3], m[4], n[0], n[1], n[3], n[4]);
+    #undef AT
+}
+
+void pgx_interpolate_tri_depth(float x0, float y0, float z0, float x1, float y1, float z1, float x2, float y2, float z2)
+{
+    const float v[6] = { x0, y0, x1, y1, x2, y2 }, w[3] = { 1, 1, 1 }, t[6] = { z0, 0, z1, 0, z2, 0 };
+    float m[9];
+    if (triangle_matrix(v, w, t, m)) pgx_set_depth(m[0] * x0 + m[1] * y0 + m[2], m[0], m[1]);
+}
+
+void pgx_interpolate_tx_ty(float x0, float y0, float w0, float tx0, float ty0, float x1, float y1, float w1, float tx1, float ty1,
+                           float x2, float y2, float w2, float tx2, float ty2, int tex_width, int tex_height)
+{
+    float tw = (float)tex_width, th = (float)tex_height, m[9];
+    const float v[6] = { x0, y0, x1, y1, x2, y2 }, w[3] = { w0, w1, w2 }, t[6] = { tx0 * tw, ty0 * th, tx1 * tw, ty1 * th, tx2 * tw, ty2 * th };
+    if (w0 > 0 && w1 > 0 && w2 > 0 && triangle_matrix(v, w, t, m)) pgx_i_matrix(m);
+}
+
+/* ------------------------------------------------------------------ transitions */
+static void show(pgx_tex_t t, uint32_t mode) { pgx_set_blend(mode, PGX_TEX0, t, PGX_NOTEX); }
+
+static void black(int w, int h) { pgx_set_blend_fill(PGX_BL_SRC); pgx_fill_rect(0, 0, w, h, 0xff000000u); }
+
+void pgx_transition_linear_hor(pgx_tex_t left, pgx_tex_t right, uint32_t mode, float step, int width)
+{
+    int x = pgx_i_round(step * (float)width);
+    if (x > 0) { show(left, mode); pgx_blit(x - width, 0); }
+    if (x < width) { show(right, mode); pgx_blit(x, 0); }
+}
+
+void pgx_transition_linear_ver(pgx_tex_t up, pgx_tex_t down, uint32_t mode, float step, int height)
+{
+    int y = pgx_i_round(step * (float)height);
+    if (y > 0) { show(up, mode); pgx_blit(0, y - height); }
+    if (y < height) { show(down, mode); pgx_blit(0, y); }
+}
+
+/* Two faces of a cube, or of a room seen from the inside. Seen from above, the corners A, B, C are turned by step * 90 degrees;
+   the first image is on A-B, the second on B-C. A face seen from the front has its natural size. The camera is one edge length in front of it
+   for the cube and two for the room. The turning cube reaches beyond the area; set a clip rectangle if that matters. */
+static void cube(pgx_tex_t first, pgx_tex_t second, uint32_t mode, float step, int width, int height, bool vertical, bool inner)
+{
+    if (step <= 0 || step >= 1) { show(step <= 0 ? second : first, mode); pgx_blit_rect_fit(0, 0, width, height); return; }
+    black(width, height);
+    float across = (float)(vertical ? width : height), half = 0.5f * (float)(vertical ? height : width), eye = (inner ? 4.0f : 2.0f) * half;
+    float c = half * pgx_cos(90.0f * step), s = half * pgx_sin(90.0f * step);
+    const float p[3] = { -c - s, s - c, c + s }, z[3] = { s - c, c + s, c - s };                /* z: towards the viewer, outside view */
+    float k[3];
+    for (int i = 0; i < 3; i++) k[i] = eye / (eye + (inner ? z[i] - half : half - z[i]));
+    for (int f = 0; f < 2; f++) {
+        float u0 = half + p[f] * k[f], u1 = half + p[f + 1] * k[f + 1], h0 = 0.5f * across * k[f], h1 = 0.5f * across * k[f + 1], m = 0.5f * across;
+        if (u1 - u0 < 0.5f) continue;
+        show(f ? second : first, mode);
+        if (vertical) pgx_blit_quad_fit(m - h0, u0, m + h0, u0, m + h1, u1, m - h1, u1);
+        else pgx_blit_quad_fit(u0, m - h0, u1, m - h1, u1, m + h1, u0, m + h0);
+    }
+}
+
+void pgx_transition_cube_hor(pgx_tex_t l, pgx_tex_t r, uint32_t mode, float step, int w, int h)      { cube(l, r, mode, step, w, h, false, false); }
+void pgx_transition_cube_ver(pgx_tex_t u, pgx_tex_t d, uint32_t mode, float step, int w, int h)      { cube(u, d, mode, step, w, h, true, false); }
+void pgx_transition_innercube_hor(pgx_tex_t l, pgx_tex_t r, uint32_t mode, float step, int w, int h) { cube(l, r, mode, step, w, h, false, true); }
+void pgx_transition_innercube_ver(pgx_tex_t u, pgx_tex_t d, uint32_t mode, float step, int w, int h) { cube(u, d, mode, step, w, h, true, true); }
+
+/* Image t, scaled by k around the centre of the area and mixed with what is there. */
+static void faded(pgx_tex_t t, float k, float alpha, int width, int height)
+{
+    float w = (float)width * k, h = (float)height * k;
+    if (w < 1 || h < 1) return;
+    pgx_set_const_color((uint32_t)pgx_i_round(255.0f * alpha) << 24);
+    show(t, PGX_BL_SIMPLE | PGX_BLOP_MODULATE_A);
+    pgx_blit_rect_fit((int)(0.5f * ((float)width - w)), (int)(0.5f * ((float)height - h)), (int)w, (int)h);
+}
+
+/* The first image slides in and appears, the second one shrinks to one half and disappears. */
+static void stack(pgx_tex_t first, pgx_tex_t second, float step, int width, int height, bool vertical)
+{
+    if (step <= 0 || step >= 1) { show(step <= 0 ? second : first, PGX_BL_SRC); pgx_blit_rect_fit(0, 0, width, height); return; }
+    uint32_t old = pgx_i.constant[1];
+    black(width, height);
+    faded(second, 1.0f - 0.5f * step, 1.0f - step, width, height);
+    pgx_set_const_color((uint32_t)pgx_i_round(255.0f * step) << 24);
+    show(first, PGX_BL_SIMPLE | PGX_BLOP_MODULATE_A);
+    if (vertical) pgx_blit_rect_fit(0, pgx_i_round((step - 1.0f) * (float)height), width, height);
+    else pgx_blit_rect_fit(pgx_i_round((step - 1.0f) * (float)width), 0, width, height);
+    pgx_set_const_color(old);
+}
+void pgx_transition_stack_hor(pgx_tex_t l, pgx_tex_t r, float step, int w, int h) { stack(l, r, step, w, h, false); }
+void pgx_transition_stack_ver(pgx_tex_t u, pgx_tex_t d, float step, int w, int h) { stack(u, d, step, w, h, true); }
+
+void pgx_transition_fade(pgx_tex_t initial, pgx_tex_t final, uint32_t mode, float step, int w, int h)
+{
+    uint32_t old = pgx_i.constant[1];
+    if (step < 1) { show(final, mode); pgx_blit_rect_fit(0, 0, w, h); }
+    if (step >= 1) { show(initial, mode); pgx_blit_rect_fit(0, 0, w, h); }
+    else if (step > 0) faded(initial, 1, step, w, h);
+    pgx_set_const_color(old);
+}
+
+/* The first image grows from the middle and appears, the second one shrinks to nothing and disappears. */
+void pgx_transition_fade_zoom(pgx_tex_t initial, pgx_tex_t final, uint32_t mode, float step, int w, int h)
+{
+    if (step <= 0 || step >= 1) { show(step <= 0 ? final : initial, mode); pgx_blit_rect_fit(0, 0, w, h); return; }
+    uint32_t old = pgx_i.constant[1];
+    black(w, h);
+    faded(initial, step, step, w, h);
+    faded(final, 1.0f - step, 1.0f - step, w, h);
+    pgx_set_const_color(old);
+}
+
+void pgx_transition(pgx_transition_t effect, pgx_tex_t initial, pgx_tex_t final, uint32_t mode, float step, int w, int h)
+{
+    switch (effect) {
+    case PGX_TRANS_LINEAR_H:    pgx_transition_linear_hor(initial, final, mode, step, w); break;
+    case PGX_TRANS_CUBE_H:      pgx_transition_cube_hor(initial, final, mode, step, w, h); break;
+    case PGX_TRANS_INNERCUBE_H: pgx_transition_innercube_hor(initial, final, mode, step, w, h); break;
+    case PGX_TRANS_STACK_H:     pgx_transition_stack_hor(initial, final, step, w, h); break;
+    case PGX_TRANS_LINEAR_V:    pgx_transition_linear_ver(initial, final, mode, step, h); break;
+    case PGX_TRANS_CUBE_V:      pgx_transition_cube_ver(initial, final, mode, step, w, h); break;
+    case PGX_TRANS_INNERCUBE_V: pgx_transition_innercube_ver(initial, final, mode, step, w, h); break;
+    case PGX_TRANS_STACK_V:     pgx_transition_stack_ver(initial, final, step, w, h); break;
+    case PGX_TRANS_FADE:        pgx_transition_fade(initial, final, mode, step, w, h); break;
+    case PGX_TRANS_FADE_ZOOM:   pgx_transition_fade_zoom(initial, final, mode, step, w, h); break;
+    default: break;
+    }
+}

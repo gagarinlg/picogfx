@@ -1,0 +1,315 @@
+/* Text from outlines. */
+#include "pgx_vg_internal.h"
+
+#define PIXEL_PER_POINT (96.0f / 72.0f)
+
+static bool ready(void)
+{
+    if (pgx_v.font) return true;
+    pgx_v_error(PGX_VG_ERR_NO_BOUND_FONT);
+    return false;
+}
+
+static float scale_for(const pgx_vg_font_t *f, float points) { return points * PIXEL_PER_POINT / (float)(f->version >= 2 && f->units_per_em ? f->units_per_em : 1000); }
+
+void pgx_vg_bind_font(pgx_vg_font_t *f)
+{
+    if (!f) { pgx_v_error(PGX_VG_ERR_NO_BOUND_FONT); return; }
+    if (f->version == 1) pgx_v_error(PGX_VG_ERR_DEPRECATED_FONT);
+    else if (f->version != PGX_VG_FONT_VERSION) { pgx_v_error(PGX_VG_ERR_UNSUPPORTED_FONT); return; }
+    pgx_v.font = f;
+    pgx_v.font_scale = pgx_v.font_size > 0 ? scale_for(f, pgx_v.font_size) : 1;
+}
+
+void pgx_vg_set_font_size(float size)
+{
+    if (!(size > 0)) { pgx_v_error(PGX_VG_ERR_INVALID_ARGUMENTS); return; }
+    pgx_v.font_size = size;
+    if (ready()) pgx_v.font_scale = scale_for(pgx_v.font, size);
+}
+
+int pgx_vg_get_ascender_pt(void) { return ready() ? (int)(pgx_v.font->ascender * pgx_v.font_scale) : 0; }
+
+/* ------------------------------------------------------------------ characters, in font units */
+static const pgx_vg_glyph_t *find(int c)
+{
+    for (const pgx_vg_font_range_t *r = pgx_v.font->ranges; r && r->glyphs; r++) if ((uint32_t)c >= r->first && (uint32_t)c <= r->last) return &r->glyphs[(uint32_t)c - r->first];
+    return 0;
+}
+
+static float kerning(const pgx_vg_glyph_t *g, int last)
+{
+    const pgx_vg_kern_pair_t *k = pgx_v.font->kern_pairs;
+    if (k && last) for (int i = 0; i < g->kern_length; i++) if (k[g->kern_offset + (uint32_t)i].left == (uint32_t)last) return k[g->kern_offset + (uint32_t)i].x_offset;
+    return 0;
+}
+
+static float advance(int c, int last)
+{
+    const pgx_vg_glyph_t *g = find(c);
+    return g ? g->xAdvance + kerning(g, last) : pgx_v.font->xAdvance;
+}
+
+static pgx_v_shape shape(const pgx_vg_glyph_t *g, float k, float x, float y)
+{
+    return (pgx_v_shape){ pgx_v.font->segment + g->segment_offset, g->segment_length, pgx_v.font->data + g->data_offset, g->data_length, k, -k, x, y };
+}
+
+/* box of a glyph whose origin is at x, y; false = nothing to draw */
+static bool glyph_box(const pgx_vg_glyph_t *g, float k, float x, float y, float b[4])
+{
+    if (!g || !g->segment_length) return false;
+    if (g->bbox_xmax > g->bbox_xmin && g->bbox_ymax > g->bbox_ymin) {
+        b[0] = x + k * (float)g->bbox_xmin; b[1] = y - k * (float)g->bbox_ymax;
+        b[2] = x + k * (float)g->bbox_xmax; b[3] = y - k * (float)g->bbox_ymin;
+        return true;
+    }
+    pgx_v_shape s = shape(g, k, x, y);
+    return pgx_v_bounds(&s, b) && b[0] <= b[2];
+}
+
+/* ------------------------------------------------------------------ lines. All lengths in pixels before the matrix */
+typedef struct { const char *end, *next; float width; int spaces; bool wrapped; } line;
+
+static line measure(const char *s, float max_w, bool wrap)
+{
+    line l = { s, 0, 0, 0, false }, at_space = l;
+    int last = 0, spaces = 0;
+    float x = 0;
+    bool any = false, word = false, have_space = false;
+    for (;;) {
+        const char *before = s;
+        int c = pgx_i_utf8(&s);
+        if (c == 0) return l;
+        if (c == '\n') { l.next = s; return l; }
+        if (c == '\r') continue;
+        float a = advance(c, last) * pgx_v.font_scale;
+        last = c;
+        if (c == ' ') {
+            if (word) { at_space = l; have_space = true; word = false; }
+            spaces++;
+            x += a;
+            continue;
+        }
+        if (wrap && any && x + a > max_w * 1.00001f) {
+            line r = have_space ? at_space : l;
+            r.wrapped = true;
+            r.next = have_space ? r.end : before;
+            while (*r.next == ' ') r.next++;
+            return r;
+        }
+        x += a;
+        any = word = true;
+        l.end = s;
+        l.width = x;
+        l.spaces = spaces;
+    }
+}
+
+int pgx_vg_string_get_bbox(const char *str, float *w, float *h, float max_w, uint32_t wrap)
+{
+    int lines = 0;
+    float width = 0;
+    if (w) *w = 0;
+    if (h) *h = 0;
+    if (!ready() || !str) return 0;
+    for (const char *s = str; s; lines++) {
+        line l = measure(s, max_w, wrap != 0);
+        width = pgx_i_maxf(width, l.width);
+        s = l.next;
+    }
+    if (w) *w = width;
+    if (h) *h = (float)lines * pgx_v.font->size * pgx_v.font_scale;
+    return lines;
+}
+
+/* Runs through the characters of a line. With box != 0 it only enlarges the box, else it adds the glyphs to the open shape. */
+static void run(const line *l, const char *s, float x, float y, float space, float limit, const float *m, float *box, float width)
+{
+    int last = 0;
+    float k = pgx_v.font_scale, start = x;
+    while (s < l->end) {
+        int c = pgx_i_utf8(&s);
+        float b[4];
+        if (c == '\r') continue;
+        const pgx_vg_glyph_t *g = find(c);
+        float kern = g ? kerning(g, last) * k : 0;
+        if (g && x - start < limit && glyph_box(g, k, x + kern, y, b)) {
+            if (box) {
+                box[0] = pgx_i_minf(box[0], b[0]); box[1] = pgx_i_minf(box[1], b[1]);
+                box[2] = pgx_i_maxf(box[2], b[2]); box[3] = pgx_i_maxf(box[3], b[3]);
+            } else {
+                pgx_v_shape t = shape(g, k, x + kern, y);
+                if (width > 0) pgx_v_add_stroke(&t, m, width); else pgx_v_add_fill(&t, m);
+            }
+        }
+        x += (g ? g->xAdvance : pgx_v.font->xAdvance) * k + kern + (c == ' ' ? space : 0);
+        last = c;
+    }
+}
+
+/* text is always filled by the non-zero rule: outlines of glyphs may overlap */
+static void draw_line(const line *l, const char *s, float x, float y, float space, float limit, const float *m, const pgx_v_paint *q)
+{
+    float box[4] = { 1e30f, 1e30f, -1e30f, -1e30f }, width = 0, alpha = 1;
+    run(l, s, x, y, space, limit, m, box, 0);
+    if (box[0] > box[2]) return;
+    if (pgx_v.rule == PGX_VG_STROKE) {
+        width = pgx_v.width;
+        float k = pgx_v_scale(m) * width;
+        if (k < 1 && k > 0) { alpha = k; width /= k; }
+    }
+    if (!pgx_v_begin(box, m, pgx_v_stroke_grow(width), q)) return;
+    run(l, s, x, y, space, limit, m, 0, width);
+    pgx_v_end(PGX_VG_FILL_NON_ZERO, q, m, alpha);
+}
+
+void pgx_v_text(const pgx_v_paint *q, const char *str, float x, float y, const float *m)
+{
+    if (!ready() || !str) return;
+    line l = measure(str, 0, false);
+    draw_line(&l, str, x, y, 0, 1e30f, m, q);
+}
+
+void pgx_vg_print(PGX_VG_PAINT_HANDLE paint, const char *str, float x, float y, float w, float h, uint32_t align, pgx_matrix3x3_t m)
+{
+    float t[9];
+    if (!paint) { pgx_v_error(PGX_VG_ERR_BAD_HANDLE); return; }
+    if (!ready() || !str || !*str) return;
+    pgx_v_total(m ? &m[0][0] : 0, t);
+    bool wrap = (align & PGX_VG_TEXT_WRAP) != 0;
+    float dy = pgx_v.font->size * pgx_v.font_scale, base = y + pgx_v.font->ascender * pgx_v.font_scale, extra = 0;
+    int count = 0, number = 0;
+    if (align & PGX_VG_ALIGNY_MASK) {
+        for (const char *s = str; s; count++) s = measure(s, w, wrap).next;
+        float rest = h - (float)count * dy;
+        switch (align & PGX_VG_ALIGNY_MASK) {
+        case PGX_VG_ALIGNY_BOTTOM: base += rest; break;
+        case PGX_VG_ALIGNY_CENTER: base += 0.5f * rest; break;
+        default: if (count > 1) extra = pgx_i_maxf(0, rest) / (float)(count - 1); break;
+        }
+    }
+    for (const char *s = str; s; number++) {
+        line l = measure(s, w, wrap);
+        float down = (float)number * (dy + extra), rest = w - l.width, px = x, space = 0;
+        if (down >= h && !(align & PGX_VG_ALIGNY_MASK)) return;
+        switch (align & PGX_VG_ALIGNX_MASK) {
+        case PGX_VG_ALIGNX_RIGHT:   px += rest; break;
+        case PGX_VG_ALIGNX_CENTER:  px += 0.5f * rest; break;
+        case PGX_VG_ALIGNX_JUSTIFY: if (l.wrapped && l.spaces && rest > 0) space = rest / (float)l.spaces; break;
+        default: break;
+        }
+        draw_line(&l, s, px, base + down, space, x + w - px, t, paint);
+        s = l.next;
+    }
+}
+
+float pgx_vg_print_char(PGX_VG_PAINT_HANDLE paint, char ch, float x, float y, pgx_matrix3x3_t m, uint32_t orientation)
+{
+    if (!paint) { pgx_v_error(PGX_VG_ERR_BAD_HANDLE); return 0; }
+    if (!ready()) return 0;
+    const char s[2] = { ch, 0 };
+    float t[9], a = advance((uint8_t)ch, 0) * pgx_v.font_scale;
+    const line l = { s + 1, 0, a, 0, false };
+    pgx_v_total(m ? &m[0][0] : 0, t);
+    if (orientation & PGX_VG_CHAR_RTL) x -= a;
+    if (orientation & PGX_VG_CHAR_BTT) y -= pgx_v.font->size * pgx_v.font_scale;
+    if (ch) draw_line(&l, s, x, y, 0, 1e30f, t, paint);
+    return a;
+}
+
+/* ------------------------------------------------------------------ bitmap font */
+static bool small(int v, int low, int high) { return v >= low && v <= high; }
+
+pgx_font_t *pgx_vg_generate_raster_font(int size, int pool)
+{
+    if (!ready()) return 0;
+    if (size <= 0) { pgx_v_error(PGX_VG_ERR_INVALID_ARGUMENTS); return 0; }
+    if (!pgx_v.ready) { pgx_v_error(PGX_VG_ERR_NO_INIT); return 0; }
+    if (!pgx_i.cl) { pgx_v_error(PGX_VG_ERR_NO_BOUND_CL); return 0; }
+    const pgx_vg_font_t *f = pgx_v.font;
+    float k = scale_for(f, (float)size), b[4];
+    size_t glyphs = 0, ranges = 0, kerns = 0;
+    for (const pgx_vg_font_range_t *r = f->ranges; r && r->glyphs; r++) {
+        ranges++;
+        for (uint32_t i = 0; i <= r->last - r->first; i++, glyphs++)
+            if (f->kern_pairs && r->glyphs[i].kern_length && r->glyphs[i].kern_offset + r->glyphs[i].kern_length > kerns) kerns = r->glyphs[i].kern_offset + r->glyphs[i].kern_length;
+    }
+    int ascender = pgx_i_round(f->ascender * k), line_height = pgx_i_round(f->size * k), missing = pgx_i_round(f->xAdvance * k);
+    if (!glyphs || !small(ascender, 0, 255) || !small(line_height, 0, 255) || !small(missing, 0, 255)) { pgx_v_error(PGX_VG_ERR_INVALID_ARGUMENTS); return 0; }
+
+    pgx_font_t *n = pgx_i_alloc(sizeof *n + (ranges + 1) * sizeof(pgx_font_range_t) + (glyphs + 1) * sizeof(pgx_glyph_t) + kerns * sizeof(pgx_kern_pair_t));
+    if (!n) return 0;
+    pgx_font_range_t *nr = (pgx_font_range_t *)(void *)(n + 1);
+    pgx_glyph_t *ng = (pgx_glyph_t *)(void *)(nr + ranges + 1);
+    pgx_kern_pair_t *nk = (pgx_kern_pair_t *)(void *)(ng + glyphs + 1);
+    uint32_t bytes = 0;
+    pgx_glyph_t *o = ng;
+    for (const pgx_vg_font_range_t *r = f->ranges; r && r->glyphs; r++, nr++) {
+        nr->first = r->first; nr->last = r->last; nr->glyphs = o;
+        for (uint32_t i = 0; i <= r->last - r->first; i++, o++) {
+            const pgx_vg_glyph_t *g = &r->glyphs[i];
+            int x0 = 0, y0 = 0, w = 0, h = 0, a = pgx_i_round(g->xAdvance * k);
+            if (glyph_box(g, k, 0, 0, b)) { x0 = pgx_i_floor(b[0]); y0 = pgx_i_floor(b[1]); w = pgx_i_ceil(b[2]) - x0; h = pgx_i_ceil(b[3]) - y0; }
+            if (!small(x0, -128, 127) || !small(y0, -128, 127) || !small(w, 0, pgx_i_min(255, pgx_v.w)) || h > pgx_v.h || !small(a, 0, 255)) {
+                pgx_v_error(PGX_VG_ERR_INVALID_ARGUMENTS);
+                pgx_host_free(n);
+                return 0;
+            }
+            o->bitmapOffset = bytes;
+            o->width = (uint8_t)w; o->xAdvance = (uint8_t)a; o->xOffset = (int8_t)x0; o->yOffset = (int8_t)y0;
+            if (f->kern_pairs) { o->kern_offset = g->kern_offset; o->kern_length = g->kern_length; }
+            bytes += (uint32_t)(w * h);
+        }
+    }
+    for (size_t i = 0; i < kerns; i++) {
+        nk[i].left = f->kern_pairs[i].left;
+        nk[i].x_offset = (int8_t)pgx_i_min(127, pgx_i_max(-128, pgx_i_round(f->kern_pairs[i].x_offset * k)));
+    }
+    pgx_buffer_t bo = pgx_buffer_create_pool(pool, (int)bytes + 4);
+    void *p = bo.base_virt ? pgx_buffer_map(&bo) : 0;
+    if (!p) { pgx_v_error(PGX_VG_ERR_BAD_BUFFER); pgx_host_free(n); return 0; }
+    memset(p, 0, bytes + 4);
+    pgx_buffer_flush(&bo);
+    pgx_buffer_unmap(&bo);
+    const pgx_font_t whole = { .bo = bo, .ranges = (const pgx_font_range_t *)(void *)(n + 1), .bitmap_size = (int)bytes, .bitmap = bo.base_virt, .xAdvance = (uint8_t)missing,
+                               .yAdvance = (uint8_t)line_height, .max_ascender = (uint8_t)ascender, .bpp = 8, .kern_pairs = kerns ? nk : 0 };
+    memcpy(n, &whole, sizeof whole);
+
+    /* the glyphs, each with its bitmap as target */
+    pgx_i_tex target = pgx_i.tex[0];
+    int clip[4];
+    pgx_v_context old = pgx_v;
+    memcpy(clip, pgx_i.clip, sizeof clip);
+    pgx_v.masking = false;
+    pgx_v.blend = PGX_BL_SRC_OVER | PGX_BLOP_SRC_PREMULT;
+    pgx_v_paint q;
+    pgx_v_paint_init(&q);
+    q.color = 0xffffffffu;
+    static const float one[9] = { 1, 0, 0, 0, 1, 0, 0, 0, 1 };
+    o = ng;
+    for (const pgx_vg_font_range_t *r = f->ranges; r && r->glyphs; r++) for (uint32_t i = 0; i <= r->last - r->first; i++, o++) {
+        if (!o->width) continue;
+        int h = (int)(o[1].width || o[1].bitmapOffset ? o[1].bitmapOffset - o->bitmapOffset : bytes - o->bitmapOffset) / o->width;
+        if (h <= 0) continue;
+        const pgx_v_shape s = shape(&r->glyphs[i], k, -(float)o->xOffset, -(float)o->yOffset);
+        const float box[4] = { 0, 0, o->width, (float)h };
+        pgx_i.tex[0] = (pgx_i_tex){ (uint32_t)bo.base_phys + o->bitmapOffset, PGX_L8, 0, o->width, h, o->width };
+        pgx_i.clip[0] = pgx_i.clip[1] = 0; pgx_i.clip[2] = o->width; pgx_i.clip[3] = h;
+        pgx_i.lost |= PGX_LOST_TEX(0) | PGX_LOST_CLIP;
+        if (pgx_v_begin(box, one, 0, &q)) { pgx_v_add_fill(&s, one); pgx_v_end(PGX_VG_FILL_NON_ZERO, &q, one, 1); }
+    }
+    pgx_v.masking = old.masking;
+    pgx_v.blend = old.blend;
+    pgx_i.tex[0] = target;
+    memcpy(pgx_i.clip, clip, sizeof clip);
+    pgx_i.lost |= PGX_LOST_TEX(0) | PGX_LOST_CLIP;
+    return n;
+}
+
+void pgx_vg_destroy_raster_font(pgx_font_t *n)
+{
+    if (!n) return;
+    pgx_buffer_destroy(&n->bo);
+    pgx_host_free(n);
+}

@@ -1,0 +1,381 @@
+/* Textures, blend modes, drawing state. HARDWARE.md chapters 4, 5, 6 and 8. */
+#include "pgx_internal.h"
+
+/* ------------------------------------------------------------------ formats */
+/* Bits per pixel; 0 = unknown. The block formats are handled in pgx_stride_size(). */
+static int format_bits(pgx_tex_format_t f)
+{
+    f &= PGX_FORMAT_MASK;
+    switch (f) {
+    case PGX_L1: case PGX_A1: case PGX_A1LE: case PGX_L1LE: return 1;
+    case PGX_A2: case PGX_L2: case PGX_A2LE: case PGX_L2LE: return 2;
+    case PGX_A4: case PGX_L4: case PGX_A4LE: case PGX_L4LE: case PGX_TSC4: return 4;
+    case PGX_TSC6: case PGX_TSC6A: case PGX_TSC6AP: return 6;
+    case PGX_RGBA0800: case PGX_A8: case PGX_L8: case PGX_RV: case PGX_GU: case PGX_BY: case PGX_RGB332: case PGX_AL44: case PGX_COV_EVENODD: case PGX_COV_NONZERO:
+    case PGX_RGBA2222: case PGX_ABGR2222: case PGX_BGRA2222: case PGX_ARGB2222: return 8;
+    case PGX_TSC12: case PGX_TSC12A: return 12;
+    case PGX_RGB565: case PGX_RGBA5551: case PGX_RGBA4444: case PGX_UYVY: case PGX_BGR565: case PGX_Z16: case PGX_RV10: case PGX_GU10: case PGX_BY10:
+    case PGX_AL88: case PGX_ARGB1555: case PGX_ARGB4444: case PGX_BGRA5551: case PGX_ABGR1555: case PGX_BGRA4444: case PGX_ABGR4444: return 16;
+    case PGX_RGB24: case PGX_BGR24: return 24;
+    case PGX_RGBX8888: case PGX_RGBA8888: case PGX_XRGB8888: case PGX_ARGB8888: case PGX_ABGR8888: case PGX_XBGR8888: case PGX_BGRA8888: case PGX_BGRX8888:
+    case PGX_YUV: case PGX_Z24_8: case PGX_UV: return 32;
+    default: return 0;
+    }
+}
+
+int pgx_format_size(pgx_tex_format_t format)
+{
+    int b = format_bits(format);
+    return b == 12 ? 2 : (b + 7) / 8;
+}
+
+/* bytes of a line; for the block formats bytes of a row of blocks */
+int pgx_stride_size(pgx_tex_format_t format, pgx_tex_mode_t wrap_mode, int width)
+{
+    switch (format & PGX_FORMAT_MASK) {
+    case PGX_TSC4: return (width + 3) / 4 * 8;
+    case PGX_TSC6: case PGX_TSC6A: case PGX_TSC6AP: return (width + 3) / 4 * 12;
+    case PGX_TSC12: case PGX_TSC12A: return (width + 1) / 2 * 6;
+    default: break;
+    }
+    if (wrap_mode & PGX_TEX_MORTON_ORDER) width = (width + 3) & ~3;
+    return (width * format_bits(format) + 7) / 8;
+}
+
+int pgx_texture_size(pgx_tex_format_t format, pgx_tex_mode_t wrap_mode, int width, int height)
+{
+    int stride = pgx_stride_size(format, wrap_mode, width);
+    switch (format & PGX_FORMAT_MASK) {
+    case PGX_TSC4: case PGX_TSC6: case PGX_TSC6A: case PGX_TSC6AP: return stride * ((height + 3) / 4);
+    case PGX_TSC12: case PGX_TSC12A: return stride * ((height + 1) / 2);
+    default: return stride * (wrap_mode & PGX_TEX_MORTON_ORDER ? (height + 3) & ~3 : height);
+    }
+}
+
+uint32_t pgx_rgba(unsigned char R, unsigned char G, unsigned char B, unsigned char A) { return (uint32_t)R | (uint32_t)G << 8 | (uint32_t)B << 16 | (uint32_t)A << 24; }
+
+uint32_t pgx_premultiply_rgba(uint32_t c)
+{
+    uint32_t a = (c >> 24) + 1;
+    return (c & 0xff000000u) | ((c & 0xff00ffu) * a >> 8 & 0xff00ffu) | ((c & 0xff00u) * a >> 8 & 0xff00u);
+}
+
+/* ------------------------------------------------------------------ textures */
+void pgx_i_tex_regs(int unit, const pgx_i_tex *t)
+{
+    pgx_i_set(PGX_REG_TEX_BASE(unit), t->base);
+    pgx_i_set(PGX_REG_TEX_FSTRIDE(unit), t->format << 24 | (t->mode & 0xffu) << 16 | ((uint32_t)t->stride & 0xffffu));
+    pgx_i_set(PGX_REG_TEX_RESXY(unit), pgx_i_yx(t->w, t->h));
+}
+
+void pgx_bind_tex(pgx_tex_t texid, uintptr_t addr_gpu, uint32_t width, uint32_t height, pgx_tex_format_t format, int32_t stride, pgx_tex_mode_t wrap_mode)
+{
+    if (texid < PGX_TEX0 || texid > PGX_TEX3) return;
+    pgx_i_tex *t = &pgx_i.tex[texid];
+    t->base = (uint32_t)addr_gpu;
+    t->format = format;
+    t->mode = wrap_mode;
+    t->w = (int)width;
+    t->h = (int)height;
+    t->stride = stride < 0 ? pgx_stride_size(format, wrap_mode, (int)width) : stride;
+    pgx_i.lost &= ~PGX_LOST_TEX(texid);
+    pgx_i_tex_regs(texid, t);
+}
+
+void pgx_bind_dst_tex(uintptr_t addr_gpu, uint32_t width, uint32_t height, pgx_tex_format_t format, int32_t stride) { pgx_bind_tex(PGX_TEX0, addr_gpu, width, height, format, stride, 0); }
+void pgx_bind_src_tex(uintptr_t addr_gpu, uint32_t width, uint32_t height, pgx_tex_format_t format, int32_t stride, pgx_tex_mode_t mode) { pgx_bind_tex(PGX_TEX1, addr_gpu, width, height, format, stride, mode); }
+void pgx_bind_src2_tex(uintptr_t addr_gpu, uint32_t width, uint32_t height, pgx_tex_format_t format, int32_t stride, pgx_tex_mode_t mode) { pgx_bind_tex(PGX_TEX2, addr_gpu, width, height, format, stride, mode); }
+
+void pgx_bind_lut_tex(uintptr_t addr_gpu, uint32_t width, uint32_t height, pgx_tex_format_t format, int32_t stride, pgx_tex_mode_t mode, uintptr_t palette_addr_gpu, pgx_tex_format_t palette_format)
+{
+    /* The index i arrives as the coordinate (i * 257, i + 65280) / 16; repeat reduces x to the 256 entries, clamp y to the only row. */
+    pgx_bind_tex(PGX_TEX2, palette_addr_gpu, 256, 1, palette_format, -1, PGX_FILTER_PS | PGX_TEX_REPEAT);
+    pgx_bind_tex(PGX_TEX1, addr_gpu, width, height, format, stride, (pgx_tex_mode_t)(mode & ~PGX_FILTER_BL));     /* indices cannot be mixed */
+}
+
+void pgx_bind_depth_buffer(uintptr_t addr_gpu, uint32_t width, uint32_t height) { pgx_bind_tex(PGX_TEX3, addr_gpu, width, height, PGX_Z24_8, -1, 0); }
+void pgx_set_tex_color(uint32_t color) { pgx_i.tex_color = color; pgx_i.lost &= ~PGX_LOST_COLOR; pgx_i_set(PGX_REG_TEX_COLOR, color); }
+
+/* ------------------------------------------------------------------ constants */
+static void constant(int n, uint32_t v) { pgx_i.constant[n] = v; pgx_i_set(PGX_REG_CONST(n), v); }
+void pgx_set_const_reg(int reg, uint32_t value) { if (reg >= 0 && reg < 4) constant(reg, value); }
+
+void pgx_set_const_color(uint32_t rgba)
+{
+    constant(1, rgba);
+    pgx_i.rop_color = rgba;
+    pgx_i_set(PGX_REG_ROP_COLOR, rgba);
+}
+
+/* out = source * (1 - a) + colour * a: C3 holds colour * a and 1 - a */
+void pgx_set_recolor_color(uint32_t rgba) { constant(3, pgx_premultiply_rgba(rgba) ^ 0xff000000u); }
+void pgx_set_src_color_key(uint32_t rgba) { constant(2, rgba); }
+void pgx_set_dst_color_key(uint32_t rgba) { pgx_i_set(PGX_REG_DST_KEY, rgba); }
+
+/* ------------------------------------------------------------------ blend modes
+   Registers in the program: r0 source, r1 texture coordinate, r2 background, r3 stencil or intermediate result.
+   All parts of a word see the registers as they were before it. So a texture read can share a word with a computation that does not
+   need the texel yet. */
+typedef struct { pgx_word w[12]; int n; } builder;
+enum { A_COPY = 1, A_MAD = 2, A_MUL = 3, C_MAD = 1, C_B = 2 };
+/* alpha operand B: 0..3 rn.a, 4..7 1 - rn.a, 11..13 C0.a..C2.a, 14 one, 15 zero. Colour operand B: number, modifier */
+#define ZERO 4              /* operand C = C0, which the driver keeps at 0 */
+
+static void low(builder *b, uint32_t lo) { b->w[b->n].lo = lo; b->w[b->n].hi = 0; b->n++; }
+
+/* factor of the blend equation as operand B for colour (number | modifier << 4) and alpha; s = register of the source, d of the target */
+void pgx_i_factor(uint32_t f, int s, int d, int *colour, int *alpha)
+{
+    switch (f) {
+    case PGX_BF_ZERO:         *colour = 2 | 7 << 4; *alpha = 15;    break;
+    case PGX_BF_SRCCOLOR:     *colour = s;          *alpha = s;     break;
+    case PGX_BF_INVSRCCOLOR:  *colour = s | 2 << 4; *alpha = 4 + s; break;
+    case PGX_BF_SRCALPHA:     *colour = s | 1 << 4; *alpha = s;     break;
+    case PGX_BF_INVSRCALPHA:  *colour = s | 3 << 4; *alpha = 4 + s; break;
+    case PGX_BF_DESTALPHA:    *colour = d | 1 << 4; *alpha = d;     break;
+    case PGX_BF_INVDESTALPHA: *colour = d | 3 << 4; *alpha = 4 + d; break;
+    case PGX_BF_DESTCOLOR:    *colour = d;          *alpha = d;     break;
+    case PGX_BF_INVDESTCOLOR: *colour = d | 2 << 4; *alpha = 4 + d; break;
+    case PGX_BF_CONSTCOLOR:   *colour = 1 | 4 << 4; *alpha = 12;    break;
+    case PGX_BF_CONSTALPHA:   *colour = 1 | 5 << 4; *alpha = 12;    break;
+    default:                  *colour = 1 | 7 << 4; *alpha = 14;    break;      /* one */
+    }
+}
+
+static uint32_t mad(int ca, int cb, int cc, int cd, int aa, int ab, int ac, int ad) { return HI(C_MAD, ca, cb & 15, cb >> 4, cc, cd, A_MAD, aa, ab, ac, ad); }
+
+void pgx_set_blend(uint32_t mode, pgx_tex_t dst_tex, pgx_tex_t fg, pgx_tex_t bg)
+{
+    builder b;
+    b.n = 0;
+    uint32_t src = mode & 15u, dst = mode >> 8 & 15u, code = CODE(0), rop, out = LO_OUT | (uint32_t)(dst_tex > 0 ? dst_tex : 0) << 7;
+    bool in_program = bg != PGX_NOTEX || (mode & PGX_BLOP_NO_USE_ROPBL && dst != PGX_BF_ZERO);
+    bool preload = false, zero = false;
+    pgx_i.fg = fg;
+
+    if (pgx_i.overdraw) {
+        static const pgx_word shade = { LO_OUT, HI_END | 1u << 28 | 18u | 1u << 18 | 1u << 19 };         /* out = 0.125 */
+        b.w[b.n++] = shade;
+        rop = PGX_BL_ADD;
+        goto done;
+    }
+    /* what to read */
+    int index = mode & PGX_BLOP_LUT ? 2 : 0;
+    if (fg != PGX_NOTEX) { code |= CODE_PRELOAD(fg, 0, index); preload = true; }
+    if (mode & PGX_BLOP_SRC_CKEY && !index) low(&b, LO_IDLE);                                           /* gets the comparison */
+    if (mode & (PGX_BLOP_STENCIL_XY | PGX_BLOP_STENCIL_TXTY)) {
+        bool pixel = (mode & PGX_BLOP_STENCIL_XY) != 0;
+        if (!preload) { code |= CODE_PRELOAD(3, pixel, 3); preload = true; }
+        else low(&b, pixel ? LO_READ_XY(3, 3) : LO_READ_R(3, 1, 3));
+    }
+    if (index && fg != PGX_NOTEX) low(&b, LO_READ_R(2, index, 0));
+    int spare = -1;                     /* word that reads the background and can compute something else meanwhile */
+    if (in_program) {
+        int t = bg != PGX_NOTEX ? bg : dst_tex > 0 ? dst_tex : 0;
+        if (!preload) code |= CODE_PRELOAD(t, 1, 2);
+        else { spare = b.n; low(&b, LO_READ_XY(t, 2)); }
+    }
+    /* colour key: in the first word if the source is there from the beginning, else in a word after the palette */
+    if (mode & PGX_BLOP_SRC_CKEY) {
+        if (index) low(&b, LO_IDLE);
+        uint32_t *lo = &b.w[index ? b.n - 1 : 0].lo;
+        *lo = (*lo & ~0x000e0000u) | 6u << 17 | 1u << 20;                                               /* keep if C2 != r0 */
+    }
+    /* what to compute */
+    uint32_t hi[6];
+    int n = 0;
+    int colour_op = 0, alpha_op = 0;
+    uint32_t c = 0, a = 0;
+    if (mode & PGX_BLOP_RECOLOR)           { c = HI(C_MAD, 0, 3, 5, 7, 0, 0, 0, 0, 0, 0); colour_op = 1; }
+    else if (mode & PGX_BLOP_MODULATE_RGB) { c = HI(C_MAD, 0, 1, 4, ZERO, 0, 0, 0, 0, 0, 0); colour_op = 1; zero = true; }
+    if (mode & PGX_BLOP_FORCE_A)           { a = HI(0, 0, 0, 0, 0, 0, A_COPY, 0, 12, 0, 0); alpha_op = 1; }
+    else if (mode & PGX_BLOP_MODULATE_A)   { a = HI(0, 0, 0, 0, 0, 0, A_MUL, 0, 0, 5, 0); alpha_op = 1; }
+    if (colour_op || alpha_op) hi[n++] = c | a;
+    if (mode & (PGX_BLOP_STENCIL_XY | PGX_BLOP_STENCIL_TXTY)) {
+        a = HI(0, 0, 0, 0, 0, 0, A_MUL, 0, 3, 0, 0);
+        if (n && !alpha_op) hi[n - 1] |= a;
+        else hi[n++] = a;
+    }
+    if (mode & PGX_BLOP_SRC_PREMULT) {
+        /* r, g, b times the final alpha; the alpha stays */
+        hi[n++] = HI(C_MAD, 0, 0, 1, ZERO, 0, A_COPY, 0, 0, 0, 0);
+        zero = true;
+    }
+    bool independent = n > 0;           /* hi[0] does not use the background */
+    if (in_program) {
+        int fc, fa, s = 0;
+        if (src != PGX_BF_ONE) {
+            pgx_i_factor(src, 0, 2, &fc, &fa);
+            hi[n++] = mad(0, fc, ZERO, 3, 0, fa, ZERO, 3);                                              /* r3 = source * factor */
+            zero = true;
+            s = 3;
+        }
+        pgx_i_factor(dst, 0, 2, &fc, &fa);
+        hi[n++] = mad(2, fc, s, 0, 2, fa, s, 0);
+        rop = 1;
+    } else rop = src | dst << 8;
+    if (!n) hi[n++] = HI_R0;
+    int first = 0;
+    if (spare >= 0 && independent) b.w[spare].hi = hi[first++];
+    for (int i = first; i < n; i++) { b.w[b.n].lo = LO_IDLE; b.w[b.n].hi = hi[i]; b.n++; }
+    b.w[b.n - 1].lo = (b.w[b.n - 1].lo & 0x7ff80000u) | (out & 0x7ffffu);
+    if (mode & PGX_BLOP_SRC_CKEY && !index && b.n >= 2 && b.w[0].hi == 0 && (b.w[0].lo & 7u) == 0) {
+        /* the comparison sits in a word of its own: move it into the next one */
+        uint32_t compare = b.w[0].lo & 0x07fe0000u;
+        b.w[1].lo = (b.w[1].lo & ~0x07fe0000u) | compare;
+        for (int i = 1; i < b.n; i++) b.w[i - 1] = b.w[i];
+        b.n--;
+    }
+    b.w[b.n - 1].hi |= HI_END;
+    rop |= mode & (PGX_BLOP_DST_CKEY | PGX_BLOP_DST_CKEY_NEG);
+done:
+    for (int i = 0; i < b.n; i++) pgx_i.prog[i] = b.w[i];
+    pgx_i.prog_n = b.n;
+    pgx_i.prog_ptr = code;
+    pgx_i.prog_const0 = zero;
+    pgx_i.rop = rop;
+    pgx_i.lost |= PGX_LOST_BLEND;
+    pgx_i_restore(PGX_LOST_BLEND);
+}
+
+void pgx_debug_overdraws(uint32_t enable) { pgx_i.overdraw = enable != 0; }
+
+/* The library's own drawing (vector graphics, filters, transitions) changes state that belongs to the user. It marks what it
+   changed in "lost", and the next drawing function writes it again. */
+void pgx_i_restore(uint32_t what)
+{
+    what &= pgx_i.lost;
+    if (!what) return;
+    pgx_i.lost &= ~what;
+    for (int i = 0; i < 4; i++) if (what & PGX_LOST_TEX(i)) pgx_i_tex_regs(i, &pgx_i.tex[i]);
+    if (what & PGX_LOST_COLOR) { pgx_i_set(PGX_REG_TEX_COLOR, pgx_i.tex_color); pgx_i_set(PGX_REG_DRAW_COLOR, pgx_i.color); }
+    if (what & PGX_LOST_CONST) {
+        for (int i = 1; i < 4; i++) pgx_i_set(PGX_REG_CONST(i), pgx_i.constant[i]);
+        pgx_i_set(PGX_REG_ROP_COLOR, pgx_i.rop_color);
+    }
+    if (what & PGX_LOST_CLIP) {
+        pgx_i_set(PGX_REG_CLIPMIN, pgx_i_yx(pgx_i.clip[0], pgx_i.clip[1]));
+        pgx_i_set(PGX_REG_CLIPMAX, pgx_i_yx(pgx_i.clip[2], pgx_i.clip[3]));
+    }
+    if (what & PGX_LOST_BLEND) {
+        pgx_i_set(PGX_REG_ROP, pgx_i.rop);
+        if (pgx_i.prog_const0) pgx_i_set(PGX_REG_CONST(0), pgx_i.prog_const0 == 2 ? pgx_i.constant[0] : 0);
+        pgx_i_code(pgx_i.prog_ptr | (uint32_t)pgx_i_program(pgx_i.prog, pgx_i.prog_n));
+    }
+}
+
+/* ------------------------------------------------------------------ clip rectangle, edges, gradient */
+void pgx_set_clip(int32_t x, int32_t y, uint32_t w, uint32_t h)
+{
+    int64_t x1 = (int64_t)x + w, y1 = (int64_t)y + h;
+    int c[4] = { pgx_i_max(x, 0), pgx_i_max(y, 0), x1 > 0x7fff ? 0x7fff : x1 < 0 ? 0 : (int)x1, y1 > 0x7fff ? 0x7fff : y1 < 0 ? 0 : (int)y1 };
+    if (c[0] > c[2]) c[0] = c[2];
+    if (c[1] > c[3]) c[1] = c[3];
+    memcpy(pgx_i.clip, c, sizeof c);
+    pgx_i.lost &= ~PGX_LOST_CLIP;
+    pgx_i_set(PGX_REG_CLIPMIN, pgx_i_yx(c[0], c[1]));
+    pgx_i_set(PGX_REG_CLIPMAX, pgx_i_yx(c[2], c[3]));
+}
+
+uint32_t pgx_enable_aa_flags(uint32_t aa) { uint32_t old = pgx_i.aa; pgx_i.aa = aa & PGX_AA_ALL; return old; }
+uint32_t pgx_enable_aa(uint8_t e0, uint8_t e1, uint8_t e2, uint8_t e3)
+{
+    return pgx_enable_aa_flags((e0 ? PGX_AA_E0 : 0) | (e1 ? PGX_AA_E1 : 0) | (e2 ? PGX_AA_E2 : 0) | (e3 ? PGX_AA_E3 : 0));
+}
+void pgx_tri_cull(pgx_tri_cull_t cull) { pgx_i.cull = (uint32_t)cull; }
+void pgx_enable_depth(int enable) { (void)enable; }
+
+void pgx_enable_gradient(int enable) { pgx_i.gradient = enable != 0; }
+
+static void gradient_start(const float *start) { for (int c = 0; c < 4; c++) pgx_i_cmd(PGX_REG_GRAD_START(c), (uint32_t)pgx_f2fx(start[c])); }
+
+void pgx_set_gradient(float r_init, float g_init, float b_init, float a_init, float r_dx, float r_dy, float g_dx, float g_dy, float b_dx, float b_dy, float a_dx, float a_dy)
+{
+    const float g[3][4] = { { r_init, g_init, b_init, a_init }, { r_dx, g_dx, b_dx, a_dx }, { r_dy, g_dy, b_dy, a_dy } };
+    memcpy(pgx_i.grad, g, sizeof g);
+    pgx_i.lost &= ~PGX_LOST_GRAD;
+    gradient_start(g[0]);
+    for (int c = 0; c < 4; c++) {
+        pgx_i_cmd(PGX_REG_GRAD_DX(c), (uint32_t)pgx_f2fx(g[1][c]));
+        pgx_i_cmd(PGX_REG_GRAD_DY(c), (uint32_t)pgx_f2fx(g[2][c]));
+    }
+}
+
+/* The core counts from the first corner that is left after clipping (7.4). x, y: first pixel of the whole shape. */
+static void gradient_origin(int x, int y)
+{
+    int dx = pgx_i_max(pgx_i.clip[0], 0) - x, dy = pgx_i_max(pgx_i.clip[1], 0) - y;
+    if (dx <= 0 && dy <= 0) {
+        if (pgx_i.lost & PGX_LOST_GRAD) { gradient_start(pgx_i.grad[0]); pgx_i.lost &= ~PGX_LOST_GRAD; }
+        return;
+    }
+    float s[4];
+    for (int c = 0; c < 4; c++) s[c] = pgx_i.grad[0][c] + (float)pgx_i_max(dx, 0) * pgx_i.grad[1][c] + (float)pgx_i_max(dy, 0) * pgx_i.grad[2][c];
+    gradient_start(s);
+    pgx_i.lost |= PGX_LOST_GRAD;
+}
+
+void pgx_set_depth(float start, float dx, float dy)
+{
+    if (!(pgx_i_dev.config & PGX_CONFIG_DEPTH)) return;
+    const float v[3] = { start, dx, dy };
+    for (int i = 0; i < 3; i++) {                               /* 1.0 = 0xffffff; low word with the fraction first */
+        double z = floor((double)v[i] * 16777215.0 * 4294967296.0 + 0.5);
+        double hi = floor(z / 4294967296.0);
+        pgx_i_cmd(PGX_REG_DEPTH(2 * i), (uint32_t)(z - hi * 4294967296.0));
+        pgx_i_cmd(PGX_REG_DEPTH(2 * i + 1), (uint32_t)(int32_t)hi);
+    }
+}
+
+void pgx_get_dirty_region(int *minx, int *miny, int *maxx, int *maxy)
+{
+    uint32_t a = pgx_reg_read(PGX_REG_DIRTY_MIN), b = pgx_reg_read(PGX_REG_DIRTY_MAX);
+    *minx = (int)(a & 0xffffu); *miny = (int)(a >> 16);
+    *maxx = (int)(b & 0xffffu); *maxy = (int)(b >> 16);
+    pgx_clear_dirty_region_imm();
+}
+void pgx_clear_dirty_region(void) { pgx_i_cmd(PGX_REG_DIRTY_MIN, 0); }
+void pgx_clear_dirty_region_imm(void) { pgx_reg_write(PGX_REG_DIRTY_MIN, 0); }
+
+/* ------------------------------------------------------------------ primitives */
+void pgx_i_draw(uint32_t cmd) { pgx_i_cmd(PGX_CMD_HOLD | PGX_REG_DRAW_CMD, cmd | (pgx_i.gradient ? PGX_DRAW_GRADIENT : 0)); }
+
+void pgx_i_matrix(const float m[9])
+{
+    pgx_i_set(PGX_REG_MATRIX(2), pgx_i_bits(m[2]));             /* first, since it may change the others */
+    pgx_i_set(PGX_REG_MATRIX(5), pgx_i_bits(m[5]));
+    if (m[0] == 1 && m[1] == 0 && m[3] == 0 && m[4] == 1 && m[6] == 0 && m[7] == 0 && m[8] == 1) { pgx_i_set(PGX_REG_MATMULT, PGX_MATMULT_TRANSLATE); return; }
+    for (int i = 0; i < 9; i++) if (i != 2 && i != 5) pgx_i_set(PGX_REG_MATRIX(i), pgx_i_bits(m[i]));
+    pgx_i_set(PGX_REG_MATMULT, 0);
+}
+
+void pgx_i_rect(int x0, int y0, int x1, int y1)
+{
+    if (x1 > 0x7fff) x1 = 0x7fff;
+    if (y1 > 0x7fff) y1 = 0x7fff;
+    int cx = pgx_i_max(x0, 0), cy = pgx_i_max(y0, 0);
+    if (cx >= x1 || cy >= y1) return;
+    if (pgx_i.lost) pgx_i_restore(~PGX_LOST_GRAD);
+    if (pgx_i.gradient) gradient_origin(x0, y0);
+    pgx_i_cmd(PGX_REG_STARTXY, pgx_i_yx(cx, cy));
+    pgx_i_cmd(PGX_REG_ENDXY, pgx_i_yx(x1, y1));
+    pgx_i_draw(PGX_DRAW_RECT);
+}
+
+static void polygon(const float *v, int n, uint32_t cmd)
+{
+    if (pgx_i.lost) pgx_i_restore(~PGX_LOST_GRAD);
+    if (pgx_i.gradient) {
+        int top = 0;
+        for (int i = 1; i < n; i++) if (v[2 * i + 1] < v[2 * top + 1] || (v[2 * i + 1] == v[2 * top + 1] && v[2 * i] < v[2 * top])) top = i;
+        gradient_origin(pgx_i_floor(v[2 * top]), pgx_i_floor(v[2 * top + 1]));
+    }
+    for (int i = 0; i < n; i++) {
+        pgx_i_cmd(PGX_REG_VERTEX_X(i), (uint32_t)pgx_f2fx(v[2 * i]));
+        pgx_i_cmd(PGX_REG_VERTEX_Y(i), (uint32_t)pgx_f2fx(v[2 * i + 1]));
+    }
+    pgx_i_draw(cmd);
+}
+
+void pgx_i_quad(const float *v, uint32_t aa) { polygon(v, 4, PGX_DRAW_QUAD | aa); }
+void pgx_i_tri(const float *v, uint32_t aa) { polygon(v, 3, PGX_DRAW_TRIANGLE | aa); }

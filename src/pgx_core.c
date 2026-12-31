@@ -1,0 +1,606 @@
+/* Start, job ring, command lists, allocator. HARDWARE.md chapter 3. */
+#include "pgx_internal.h"
+
+PGX_THREAD_LOCAL pgx_i_context pgx_i;
+pgx_i_device pgx_i_dev;
+static uint32_t error_bits;
+
+void pgx_i_error(uint32_t e) { error_bits |= e; }
+uint32_t pgx_get_error(void) { uint32_t e = error_bits; error_bits = 0; return e; }
+void *pgx_i_alloc(size_t n)
+{
+    void *p = pgx_host_malloc(n);
+    if (p) memset(p, 0, n);
+    else pgx_i_error(PGX_ERR_OUT_OF_HOST_MEMORY);
+    return p;
+}
+
+/* ------------------------------------------------------------------ start */
+int pgx_checkGPUPresence(void) { return pgx_reg_read(PGX_REG_ID) == PGX_ID_PICO ? 0 : -1; }
+
+static void ring_registers(void)
+{
+    uint32_t base = (uint32_t)pgx_i_dev.rb->bo.base_phys;
+    pgx_reg_write(PGX_REG_CLID, 0);
+    pgx_reg_write(PGX_REG_CMDRINGSTOP, base | 6u);
+    pgx_reg_write(PGX_REG_CMDADDR, base);
+    pgx_reg_write(PGX_REG_CMDSIZE, 0x1000);
+    pgx_reg_write(PGX_REG_CMDSTATUS, 0);
+    pgx_reg_write(PGX_REG_STATUS, 0);
+}
+
+int pgx_rb_init(pgx_ringbuffer_t *rb, int reset)
+{
+    if (!rb || !rb->bo.base_virt || rb->bo.size < 256 || (rb->bo.base_phys & 15u)) { pgx_i_error(PGX_ERR_RB_INIT_FAILURE); return -1; }
+    pgx_i_dev.rb = rb;
+    pgx_i_dev.slots = rb->bo.size / 48;
+    if (reset) {
+        memset(rb->bo.base_virt, 0, (size_t)rb->bo.size);
+        pgx_buffer_flush(&rb->bo);
+        rb->offset = 0;
+        rb->last_submission_id = 0;
+        ring_registers();
+    }
+    return 0;
+}
+
+static void start_registers(void)
+{
+    static const uint8_t one[] = { 0, 4, 8 };
+    pgx_reg_write(PGX_REG_VERTEX_MODE, 1);                      /* vertices are not transformed */
+    for (int i = 0; i < 9; i++) pgx_reg_write(PGX_REG_MATRIX(i), 0);
+    for (int i = 0; i < 3; i++) pgx_reg_write(PGX_REG_MATRIX(one[i]), 0x3f800000u);
+    pgx_reg_write(PGX_REG_CONST(0), 0);
+}
+
+static void init_context(void)
+{
+    memset(&pgx_i, 0, sizeof pgx_i);
+    pgx_i.fg = -1;
+    pgx_i.clip[2] = pgx_i.clip[3] = 0x7fff;
+    pgx_i.prog[0].lo = LO_OUT; pgx_i.prog[0].hi = HI_END | HI_R0;
+    pgx_i.prog_n = 1;
+    pgx_i.prog_ptr = CODE(0);
+    pgx_i.rop = 1;
+}
+
+int pgx_init(void)
+{
+    pgx_i_dev.ready = false;
+    init_context();
+    if (pgx_sys_init() != 0) { pgx_i_error(PGX_ERR_SYS_INIT_FAILURE); return -1; }
+    if (pgx_checkGPUPresence() != 0) { pgx_i_error(PGX_ERR_GPU_ABSENT); return -1; }
+    if (!pgx_i_dev.rb) { pgx_i_error(PGX_ERR_RB_INIT_FAILURE); return -1; }
+    pgx_i_dev.config = pgx_reg_read(PGX_REG_CONFIG);
+    pgx_i_dev.configh = pgx_reg_read(PGX_REG_CONFIGH);
+    pgx_i_dev.vg = (pgx_i_dev.configh & PGX_CONFIGH_VG) != 0;
+    pgx_i_dev.radial = (pgx_i_dev.configh & PGX_CONFIGH_RADIAL) != 0;
+    pgx_i_dev.words = pgx_i_dev.vg ? 32 : 16;
+    start_registers();
+    pgx_i_dev.ready = true;
+    return 0;
+}
+
+int pgx_reinit(void)
+{
+    if (!pgx_i_dev.ready) { pgx_i_error(PGX_ERR_NO_INIT); return -1; }
+    if (pgx_checkGPUPresence() != 0) { pgx_i_error(PGX_ERR_GPU_ABSENT); return -1; }
+    pgx_rb_init(pgx_i_dev.rb, 1);
+    start_registers();
+    pgx_i_forget();
+    return 0;
+}
+
+const char *pgx_get_sw_device_name(void) { return !pgx_i_dev.ready ? "none" : pgx_i_dev.vg ? "pico, 32 words, vector unit" : "pico, 16 words"; }
+
+/* ------------------------------------------------------------------ job ring */
+/* Job numbers have 24 bits and wrap around. */
+int pgx_i_done(int32_t id)
+{
+    return id < 0 || ((pgx_reg_read(PGX_REG_CLID) - (uint32_t)id) & PGX_SUBMISSION_ID_MASK) < 0x800000u;
+}
+
+static int32_t submit(uint32_t address, int words, int irq)
+{
+    pgx_ringbuffer_t *rb = pgx_i_dev.rb;
+    if (!rb) { pgx_i_error(PGX_ERR_NO_INIT); return -1; }
+    pgx_mutex_lock(PGX_MUTEX_RB);
+    int32_t id = (rb->last_submission_id + 1) & PGX_SUBMISSION_ID_MASK;
+    /* The ring must not run into jobs that have not been fetched yet. Two slots stay free: the next one, and the one being executed. */
+    int32_t old = (id - (pgx_i_dev.slots - 2)) & PGX_SUBMISSION_ID_MASK;
+    while (((pgx_reg_read(PGX_REG_CLID) - (uint32_t)old) & PGX_SUBMISSION_ID_MASK) >= 0x800000u) { }
+    int next = rb->offset + 12;
+    if ((next + 12) * 4 > pgx_i_dev.slots * 48) next = 0;
+    uint32_t base = (uint32_t)rb->bo.base_phys, *p = (uint32_t *)rb->bo.base_virt + rb->offset;
+    p[0] = PGX_REG_CMDADDR;                    p[1] = address;
+    p[2] = PGX_CMD_CALL | PGX_REG_CMDSIZE;     p[3] = (uint32_t)words;
+    p[4] = PGX_REG_CLID;                       p[5] = (uint32_t)id;
+    p[6] = PGX_REG_INTERRUPT;                  p[7] = irq ? 1 : 0;
+    p[8] = PGX_CMD_HOLD | PGX_REG_CMDADDR;     p[9] = base + 4u * (uint32_t)next;
+    p[10] = PGX_CMD_HOLD | PGX_REG_CMDSIZE;    p[11] = 0x1000;
+    pgx_buffer_flush(&rb->bo);
+    pgx_reg_write(PGX_REG_CMDRINGSTOP, (base + 4u * (uint32_t)rb->offset + 16u) | 4u);
+    pgx_reg_write(PGX_REG_CMDRINGSTOP, (base + 4u * (uint32_t)next) | 4u);
+    rb->offset = next;
+    rb->last_submission_id = id;
+    pgx_mutex_unlock(PGX_MUTEX_RB);
+    return id;
+}
+
+/* ------------------------------------------------------------------ creating command lists */
+pgx_cmdlist_t pgx_cl_create_prealloc(pgx_buffer_t *bo)
+{
+    pgx_cmdlist_t cl;
+    memset(&cl, 0, sizeof cl);
+    cl.submission_id = cl.internal_executed_id = -1;
+    if (!bo || !bo->base_virt || bo->size < 32) { pgx_i_error(PGX_ERR_INVALID_BO); return cl; }
+    if (bo->base_phys & PGX_CL_ALIGNMENT_MASK) { pgx_i_error(PGX_ERR_INVALID_CL_ALIGMENT); return cl; }
+    cl.bo = *bo;
+    cl.size = bo->size / 8 * 2;
+    return cl;
+}
+
+pgx_cmdlist_t pgx_cl_create_sized(int size_bytes)
+{
+    pgx_buffer_t bo = pgx_buffer_create(size_bytes);
+    if (!bo.base_virt) pgx_i_error(PGX_ERR_OUT_OF_GFX_MEMORY);
+    return pgx_cl_create_prealloc(&bo);
+}
+
+pgx_cmdlist_t pgx_cl_create(void)
+{
+    pgx_cmdlist_t cl = pgx_cl_create_sized(1024);
+    cl.flags |= PGX_CL_EXPANDABLE;
+    return cl;
+}
+
+static void free_pieces(pgx_cmdlist_t *cl)
+{
+    pgx_cmdlist_t *p = cl->next;
+    while (p) {
+        pgx_cmdlist_t *n = p->next;
+        pgx_buffer_destroy(&p->bo);
+        pgx_host_free(p);
+        p = n;
+    }
+    cl->next = 0;
+}
+
+void pgx_cl_destroy(pgx_cmdlist_t *cl)
+{
+    if (!cl) return;
+    if (pgx_i.root == cl) pgx_cl_unbind();
+    free_pieces(cl);
+    if (cl->bo.base_virt) pgx_buffer_destroy(&cl->bo);
+    memset(cl, 0, sizeof *cl);
+    cl->submission_id = -1;
+}
+
+/* ------------------------------------------------------------------ circular lists
+   The list is cut into sectors. The last word of a sector holds the number of its last job; the commands end 4 words before the
+   end of the sector. While such a list is bound, cl->size is the end of the current sector and cl->internal_submitted_id
+   the beginning of the part that has not been submitted. */
+static uint32_t *sector_job(pgx_cmdlist_t *cl, int s) { return (uint32_t *)cl->bo.base_virt + (s + 1) * cl->sector_size - 1; }
+
+static void circular_submit(pgx_cmdlist_t *cl, int irq)
+{
+    int from = cl->internal_submitted_id, n = cl->offset - from;
+    if (n <= 0) return;
+    pgx_buffer_flush(&cl->bo);
+    int32_t id = submit((uint32_t)cl->bo.base_phys + 4u * (uint32_t)from, n, irq);
+    cl->submission_id = id;
+    *sector_job(cl, (int)cl->sector_id) = (uint32_t)id;
+    cl->offset = (cl->offset + 3) & ~3;
+    if (cl->offset > cl->size) cl->offset = cl->size;
+    cl->internal_submitted_id = cl->offset;
+}
+
+static void circular_next(pgx_cmdlist_t *cl)
+{
+    circular_submit(cl, 1);
+    cl->sector_id = (cl->sector_id + 1) % (uint32_t)cl->sectors;
+    int32_t id = (int32_t)*sector_job(cl, (int)cl->sector_id);
+    if (!pgx_i_done(id)) pgx_wait_irq_cl(id);
+    cl->offset = cl->internal_submitted_id = (int)cl->sector_id * cl->sector_size;
+    cl->size = cl->offset + cl->sector_size - 4;
+}
+
+/* ------------------------------------------------------------------ writing */
+void pgx_i_forget(void)
+{
+    memset(pgx_i.known, 0, sizeof pgx_i.known);
+    pgx_i.imem_known = 0;
+    pgx_i.imem_next = 0;
+    pgx_i.epoch++;
+}
+
+/* A grown list consists of pieces that end with a jump to the next one. The jump needs the length of its target, which is known later. */
+#define TAIL 4
+
+static bool expand(void)
+{
+    pgx_cmdlist_t *cl = pgx_i.cl, *n = cl->next;
+    if (!n) {
+        n = (pgx_cmdlist_t *)pgx_i_alloc(sizeof *n);
+        if (!n) { pgx_i_error(PGX_ERR_CL_EXPANSION); return false; }
+        int size = pgx_i_min(cl->bo.size * 2, 16384);
+        *n = pgx_cl_create_sized(size);
+        if (!n->bo.base_virt) { pgx_host_free(n); pgx_i_error(PGX_ERR_CL_EXPANSION); return false; }
+        n->flags = PGX_CL_EXPANDABLE | PGX_CL_OWNED;
+        n->root = pgx_i.root;
+        cl->next = n;
+    }
+    uint32_t *p = (uint32_t *)cl->bo.base_virt + cl->offset;
+    p[0] = PGX_REG_CMDADDR; p[1] = (uint32_t)n->bo.base_phys;
+    p[2] = PGX_REG_CMDSIZE; p[3] = 0;                           /* set by pgx_i_close() */
+    cl->offset += TAIL;
+    n->offset = 0;
+    pgx_i.cl = n;
+    return true;
+}
+
+PGX_FAST uint32_t *pgx_i_room(int words)
+{
+    pgx_cmdlist_t *cl = pgx_i.cl;
+    if (!cl) { pgx_i_error(PGX_ERR_NO_BOUND_CL); return 0; }
+    int tail = cl->flags & PGX_CL_EXPANDABLE ? TAIL : 0;
+    if (cl->offset + words + tail > cl->size) {
+        if (cl->flags & PGX_CL_CIRCULAR) {
+            if (words > cl->sector_size - 4) { pgx_i_error(PGX_ERR_NON_EXPANDABLE_CL_FULL); return 0; }
+            circular_next(cl);
+        } else if (tail && words + tail <= 256) {
+            if (!expand()) return 0;
+            cl = pgx_i.cl;
+        } else {
+            pgx_i_error(tail ? PGX_ERR_CL_EXPANSION : PGX_ERR_NON_EXPANDABLE_CL_FULL);
+            cl->size = tail ? cl->size : cl->offset;            /* nothing more: the GPU must not see half a command sequence */
+            return 0;
+        }
+    }
+    return (uint32_t *)cl->bo.base_virt + cl->offset;
+}
+
+PGX_FAST void pgx_i_cmd(uint32_t reg, uint32_t value)
+{
+    uint32_t *p = pgx_i_room(2);
+    if (!p) return;
+    p[0] = reg; p[1] = value;
+    pgx_i.cl->offset += 2;
+}
+
+/* Registers whose value stays until the next write. STARTXY, ENDXY and the vertices share storage and are always written, the
+   gradient as well, since it was not examined whether drawing changes it. */
+static inline bool filtered(uint32_t reg)
+{
+    return reg < 0x40u || (reg >= 0x110u && reg < 0x120u) || reg == PGX_REG_DRAW_COLOR || (reg >= 0x160u && reg < 0x184u) || (reg >= 0x1d0u && reg < PGX_SHADOW);
+}
+
+static inline void forget(uint32_t reg) { pgx_i.known[reg / 128] &= ~(1u << (reg / 4 & 31)); }
+
+/* Note what the registers hold after a write. Some writes have side effects (measured): CODEPTR sets CODEPTR2 as well. MM02 may set
+   the rest of the matrix except MM12 to identity and switch to translation only; it depends on the write before it. MM00 may
+   switch back. What may have changed counts as unknown, so nothing relies on this. */
+static void note(uint32_t reg, uint32_t value)
+{
+    pgx_i.shadow[reg / 4] = value;
+    pgx_i.known[reg / 128] |= 1u << (reg / 4 & 31);
+    bool translate = (pgx_i.shadow[PGX_REG_MATMULT / 4] & PGX_MATMULT_TRANSLATE) != 0;
+    if (reg == PGX_REG_CODEPTR) note(PGX_REG_CODEPTR2, value);
+    if (reg == PGX_REG_MATRIX(0) && translate) forget(PGX_REG_MATMULT);
+    if (reg == PGX_REG_MATRIX(2)) {
+        for (uint32_t i = 0; i < 9; i++) if (i != 2 && i != 5) forget(PGX_REG_MATRIX(i));
+        if (!translate) forget(PGX_REG_MATMULT);
+    }
+}
+
+PGX_FAST void pgx_i_set(uint32_t reg, uint32_t value)
+{
+    uint32_t i = reg / 4, b = 1u << (i & 31);
+    if (filtered(reg)) {
+        if (pgx_i.known[i >> 5] & b && pgx_i.shadow[i] == value) return;
+        note(reg, value);
+    }
+    pgx_i_cmd(reg, value);
+}
+
+/* Commands from outside: remember what they change. */
+static void observe(uint32_t reg, uint32_t value)
+{
+    uint32_t r = reg & 0xffffffu;
+    if (r >= 0x10000u || r == PGX_REG_CMDADDR || r == PGX_REG_CMDSIZE) { if (r != PGX_CL_NOP) pgx_i_forget(); return; }
+    if (r >= PGX_REG_IMEM_ADDR && r <= PGX_REG_IMEM_HIGH) { pgx_i.imem_known = 0; pgx_i.imem_next = 0; return; }
+    if (r < PGX_SHADOW && filtered(r)) note(r, value);
+}
+
+void pgx_cl_add_cmd(uint32_t reg, uint32_t data) { observe(reg, data); pgx_i_cmd(reg, data); }
+
+int pgx_cl_add_multiple_cmds(int cmd_no, uint32_t *cmd)
+{
+    if (cmd_no <= 0) return 0;
+    uint32_t *p = pgx_i_room(2 * cmd_no);
+    if (!p) return -1;
+    memcpy(p, cmd, 8u * (size_t)cmd_no);
+    for (int i = 0; i < cmd_no; i++) observe(cmd[2 * i], cmd[2 * i + 1]);
+    pgx_i.cl->offset += 2 * cmd_no;
+    return 0;
+}
+
+uint32_t *pgx_cl_get_space(int cmd_no)
+{
+    uint32_t *p = cmd_no > 0 ? pgx_i_room(2 * cmd_no) : 0;
+    if (p) { pgx_i.cl->offset += 2 * cmd_no; pgx_i_forget(); }
+    return p;
+}
+
+int pgx_cl_enough_space(int cmd_no)
+{
+    const pgx_cmdlist_t *cl = pgx_i.cl;
+    if (!cl) return -1;
+    if (cl->flags & PGX_CL_CIRCULAR) return 2 * cmd_no <= cl->sector_size - 4 ? 0 : -1;
+    if (cl->flags & PGX_CL_EXPANDABLE && 2 * cmd_no + TAIL <= 256) return 0;
+    return cl->offset + 2 * cmd_no + (cl->flags & PGX_CL_EXPANDABLE ? TAIL : 0) <= cl->size ? 0 : -1;
+}
+
+int pgx_cl_almost_full(pgx_cmdlist_t *cl)
+{
+    if (!cl || cl->flags & (PGX_CL_CIRCULAR | PGX_CL_EXPANDABLE)) return 0;
+    return cl->size - cl->offset < cl->size / 8 ? 1 : 0;
+}
+
+/* ------------------------------------------------------------------ binding and submitting */
+static void bind(pgx_cmdlist_t *cl)
+{
+    pgx_i.root = pgx_i.cl = cl;
+    pgx_i.lost = 0;
+    pgx_i_forget();
+    if (cl) while (pgx_i.cl->next && pgx_i.cl->next->offset > 0) pgx_i.cl = pgx_i.cl->next;     /* continue where it was left */
+}
+
+void pgx_cl_bind(pgx_cmdlist_t *cl)
+{
+    if (!cl || !cl->bo.base_virt) { pgx_i_error(PGX_ERR_INVALID_CL); bind(0); return; }
+    bind(cl);
+}
+
+void pgx_cl_unbind(void) { bind(0); }
+pgx_cmdlist_t *pgx_cl_get_bound(void) { return pgx_i.root; }
+
+void pgx_cl_bind_sectored_circular(pgx_cmdlist_t *cl, int sectors)
+{
+    if (!cl || !cl->bo.base_virt) { pgx_i_error(PGX_ERR_INVALID_CL); bind(0); return; }
+    if (!(cl->flags & PGX_CL_CIRCULAR) || cl->sectors != sectors) {
+        int size = sectors > 0 ? cl->bo.size / 16 / sectors * 4 : 0;
+        if (sectors < 1 || sectors > 16 || size < 64) { pgx_i_error(PGX_ERR_INVALID_SECTORED_CL_SIZE); bind(0); return; }
+        if (!pgx_i_done(cl->submission_id)) pgx_wait_irq_cl(cl->submission_id);
+        free_pieces(cl);
+        cl->flags = (cl->flags & ~PGX_CL_EXPANDABLE) | PGX_CL_CIRCULAR;
+        cl->sectors = sectors;
+        cl->sector_size = size;
+        for (int i = 0; i < sectors; i++) *sector_job(cl, i) = 0xffffffffu;
+        cl->sector_id = 0;
+        cl->offset = cl->internal_submitted_id = 0;
+        cl->size = size - 4;
+    }
+    bind(cl);
+}
+
+void pgx_cl_bind_circular(pgx_cmdlist_t *cl) { pgx_cl_bind_sectored_circular(cl, 1); }
+
+void pgx_cl_rewind(pgx_cmdlist_t *cl)
+{
+    if (!cl) { pgx_i_error(PGX_ERR_INVALID_CL); return; }
+    if (cl->flags & PGX_CL_CIRCULAR) cl->offset = cl->internal_submitted_id;    /* only what the GPU has not got yet */
+    else {
+        cl->offset = 0;
+        cl->size = cl->bo.size / 8 * 2;
+        for (pgx_cmdlist_t *p = cl->next; p; p = p->next) p->offset = 0;
+    }
+    if (pgx_i.root == cl) bind(cl);
+}
+
+/* Set the lengths of the pieces and make the list visible to the GPU. */
+void pgx_i_close(pgx_cmdlist_t *cl)
+{
+    for (; cl; cl = cl->next) {
+        pgx_cmdlist_t *n = cl->next;
+        if (n && n->offset > 0) ((uint32_t *)cl->bo.base_virt)[cl->offset - 1] = (uint32_t)n->offset;
+        pgx_buffer_flush(&cl->bo);
+        if (!n || n->offset <= 0) break;
+    }
+}
+
+static void submit_list(pgx_cmdlist_t *cl, int irq)
+{
+    if (!cl || !cl->bo.base_virt) { pgx_i_error(PGX_ERR_INVALID_CL); return; }
+    if (cl->flags & PGX_CL_CIRCULAR) circular_submit(cl, irq);
+    else if (cl->offset > 0) {
+        pgx_i_close(cl);
+        cl->submission_id = submit((uint32_t)cl->bo.base_phys, cl->offset, irq);
+    }
+    if (pgx_i.root != cl) pgx_i_forget();                       /* the bound list is executed after this one */
+}
+
+void pgx_cl_submit(pgx_cmdlist_t *cl) { submit_list(cl, 1); }
+void pgx_cl_submit_no_irq(pgx_cmdlist_t *cl) { submit_list(cl, 0); }
+
+int pgx_cl_wait(pgx_cmdlist_t *cl)
+{
+    if (!cl) { pgx_i_error(PGX_ERR_INVALID_CL); return -1; }
+    return cl->submission_id < 0 || pgx_i_done(cl->submission_id) ? 0 : pgx_wait_irq_cl(cl->submission_id);
+}
+
+void pgx_cl_branch(pgx_cmdlist_t *cl)
+{
+    if (!cl || !cl->bo.base_virt || cl == pgx_i.root || cl->flags & PGX_CL_CIRCULAR) { pgx_i_error(PGX_ERR_INVALID_CL); return; }
+    if (cl->offset <= 0) return;
+    pgx_i_close(cl);
+    uint32_t *p = pgx_i_room(4);
+    if (!p) return;
+    p[0] = PGX_REG_CMDADDR; p[1] = (uint32_t)cl->bo.base_phys;
+    p[2] = PGX_CMD_CALL | PGX_REG_CMDSIZE; p[3] = (uint32_t)cl->offset;
+    pgx_i.cl->offset += 4;
+    pgx_i_forget();
+}
+
+void pgx_cl_jump(pgx_cmdlist_t *cl)
+{
+    if (!cl || !cl->bo.base_virt || cl == pgx_i.root || cl->flags & PGX_CL_CIRCULAR) { pgx_i_error(PGX_ERR_INVALID_CL); return; }
+    if (cl->offset <= 0) { pgx_cl_return(); return; }
+    pgx_i_close(cl);
+    uint32_t *p = pgx_i_room(4);
+    if (!p) return;
+    p[0] = PGX_REG_CMDADDR; p[1] = (uint32_t)cl->bo.base_phys;
+    p[2] = PGX_REG_CMDSIZE; p[3] = (uint32_t)cl->offset;
+    pgx_i.cl->offset += 4;
+    pgx_i_forget();
+}
+
+void pgx_cl_return(void) { pgx_i_cmd(PGX_CMD_RETURN, 0); pgx_i_forget(); }
+
+/* ------------------------------------------------------------------ programs */
+int pgx_i_program(const pgx_word *w, int n)
+{
+    int size = pgx_i_dev.words;
+    if (n > size) return -1;
+    for (int s = 0; s + n <= size; s++) {
+        int i = 0;
+        while (i < n && pgx_i.imem_known >> (s + i) & 1u && pgx_i.imem[s + i].lo == w[i].lo && pgx_i.imem[s + i].hi == w[i].hi) i++;
+        if (i == n) return s;
+    }
+    int at = pgx_i.imem_next + n <= size ? pgx_i.imem_next : 0;
+    pgx_i_cmd(PGX_REG_IMEM_ADDR, (uint32_t)at);
+    for (int i = 0; i < n; i++) {
+        pgx_i_cmd(PGX_REG_IMEM_LOW, w[i].lo);
+        pgx_i_cmd(PGX_REG_IMEM_HIGH, w[i].hi);
+        pgx_i.imem[at + i] = w[i];
+        pgx_i.imem_known |= 1u << (at + i);
+    }
+    pgx_i.imem_next = at + n;
+    return at;
+}
+
+void pgx_i_code(uint32_t ptr)
+{
+    pgx_i_set(PGX_REG_CODEPTR, ptr);
+    if (pgx_i_dev.vg) pgx_i_set(PGX_REG_CODEPTR2, ptr);         /* only if CODEPTR was left out and CODEPTR2 differs */
+}
+
+/* ------------------------------------------------------------------ breakpoints and hold signals */
+static int breakpoint;
+void pgx_brk_enable(void)  { pgx_reg_write(PGX_REG_BREAKPOINT_MASK, 0xffff); }
+void pgx_brk_disable(void) { pgx_reg_write(PGX_REG_BREAKPOINT_MASK, 0); }
+int pgx_brk_add(void)
+{
+    breakpoint = breakpoint >= 0xffff ? 1 : breakpoint + 1;
+    pgx_i_cmd(PGX_CMD_HOLD | PGX_REG_BREAKPOINT, (uint32_t)breakpoint);
+    pgx_i_cmd(0xff800000u | PGX_REG_INTERRUPT, 1);
+    return breakpoint;
+}
+int  pgx_brk_wait(int brk_id) { return pgx_wait_irq_brk(brk_id); }
+void pgx_brk_continue(void) { if (pgx_reg_read(PGX_REG_BREAKPOINT)) pgx_reg_write(PGX_REG_BREAKPOINT, 0); }
+
+static void hold(uint32_t set, uint32_t clear) { pgx_reg_write(PGX_REG_HOLD, (pgx_reg_read(PGX_REG_HOLD) | set) & ~clear); }
+void pgx_ext_hold_enable(uint32_t n)         { if (n < 4) hold(1u << (4 + n), 0); }
+void pgx_ext_hold_disable(uint32_t n)        { if (n < 4) hold(0, 1u << (4 + n)); }
+void pgx_ext_hold_irq_enable(uint32_t n)     { if (n < 4) hold(1u << (8 + n), 0); }
+void pgx_ext_hold_irq_disable(uint32_t n)    { if (n < 4) hold(0, 1u << (8 + n)); }
+void pgx_ext_hold_assert_imm(uint32_t n)     { if (n < 4) hold(1u << n, 0); }
+void pgx_ext_hold_deassert_imm(uint32_t n)   { if (n < 4) hold(0, 1u << n); }
+void pgx_ext_hold_assert(uint32_t n, int stop) { if (n < 4) pgx_i_cmd((stop ? 0x08000000u : 0u) | PGX_REG_HOLD, 0x10001u << n); }
+void pgx_ext_hold_deassert(uint32_t n)       { if (n < 4) pgx_i_cmd(PGX_REG_HOLD, 0x10000u << n); }
+
+/* ------------------------------------------------------------------ allocator
+   Every block begins with a header; the headers form a list in address order. */
+typedef struct block { struct block *next; uint32_t size, used, pool; } block;      /* size without the header */
+typedef struct { uint8_t *virt; uintptr_t phys; uint32_t size, align; block *first; } pool_t;
+#define POOLS 4
+static pool_t pools[POOLS];
+#define HEAD(p) (((uint32_t)sizeof(block) + (p)->align - 1u) & ~((p)->align - 1u))
+
+int pgx_malloc_init_pool_aligned(int pool, void *base_virt, uintptr_t base_phys, int size, int reset, int alignment)
+{
+    if (pool < 0 || pool >= POOLS || !base_virt || alignment <= 0 || alignment & (alignment - 1)) { pgx_i_error(PGX_ERR_GFX_MEMORY_INIT); return -1; }
+    pool_t *p = &pools[pool];
+    if (!reset && p->first && p->virt == base_virt) return 0;
+    uint32_t align = pgx_max2((uint32_t)alignment, 16u), skip = (align - (uint32_t)((uintptr_t)base_virt & (align - 1u))) & (align - 1u);
+    p->align = align;
+    if (size < 0 || (uint32_t)size < skip + 2u * HEAD(p)) { pgx_i_error(PGX_ERR_GFX_MEMORY_INIT); return -1; }
+    p->virt = (uint8_t *)base_virt + skip;
+    p->phys = base_phys + skip;
+    p->size = ((uint32_t)size - skip) & ~(align - 1u);
+    /* the user area of a block is aligned because header and sizes are multiples of the alignment */
+    p->first = (block *)p->virt;
+    p->first->next = 0;
+    p->first->size = p->size - HEAD(p);
+    p->first->used = 0;
+    p->first->pool = (uint32_t)pool;
+    return 0;
+}
+
+int pgx_malloc_init_pool(int pool, void *base_virt, uintptr_t base_phys, int size, int reset)
+{
+    return pgx_malloc_init_pool_aligned(pool, base_virt, base_phys, size, reset, 32);
+}
+
+void *pgx_malloc_pool(int pool, int size)
+{
+    if (pool < 0 || pool >= POOLS || !pools[pool].first || size <= 0) { pgx_i_error(PGX_ERR_OUT_OF_GFX_MEMORY); return 0; }
+    pool_t *p = &pools[pool];
+    uint32_t n = ((uint32_t)size + p->align - 1u) & ~(p->align - 1u), head = HEAD(p);
+    void *r = 0;
+    pgx_mutex_lock(PGX_MUTEX_MALLOC);
+    for (block *b = p->first; b; b = b->next) {
+        if (b->used || b->size < n) continue;
+        if (b->size >= n + head + p->align) {
+            block *rest = (block *)((uint8_t *)b + head + n);
+            rest->next = b->next;
+            rest->size = b->size - n - head;
+            rest->used = 0;
+            rest->pool = b->pool;
+            b->next = rest;
+            b->size = n;
+        }
+        b->used = 1;
+        r = (uint8_t *)b + head;
+        break;
+    }
+    pgx_mutex_unlock(PGX_MUTEX_MALLOC);
+    if (!r) pgx_i_error(PGX_ERR_OUT_OF_GFX_MEMORY);
+    return r;
+}
+
+static pool_t *pool_of(const void *a)
+{
+    for (int i = 0; i < POOLS; i++)
+        if (pools[i].first && (const uint8_t *)a >= pools[i].virt && (const uint8_t *)a < pools[i].virt + pools[i].size) return &pools[i];
+    return 0;
+}
+
+void pgx_free(void *ptr)
+{
+    pool_t *p = ptr ? pool_of(ptr) : 0;
+    if (!p) return;
+    pgx_mutex_lock(PGX_MUTEX_MALLOC);
+    block *last = 0;
+    for (block *b = p->first; b; last = b, b = b->next) {
+        if ((uint8_t *)b + HEAD(p) != (uint8_t *)ptr) continue;
+        b->used = 0;
+        if (b->next && !b->next->used) { b->size += HEAD(p) + b->next->size; b->next = b->next->next; }
+        if (last && !last->used) { last->size += HEAD(p) + b->size; last->next = b->next; }
+        break;
+    }
+    pgx_mutex_unlock(PGX_MUTEX_MALLOC);
+}
+
+uintptr_t pgx_virt2phys(void *addr)
+{
+    pool_t *p = pool_of(addr);
+    return p ? p->phys + (uintptr_t)((uint8_t *)addr - p->virt) : (uintptr_t)addr;
+}
+
+void *pgx_phys2virt(uintptr_t addr)
+{
+    for (int i = 0; i < POOLS; i++)
+        if (pools[i].first && addr >= pools[i].phys && addr - pools[i].phys < pools[i].size) return pools[i].virt + (addr - pools[i].phys);
+    return (void *)addr;
+}

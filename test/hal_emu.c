@@ -1,0 +1,37 @@
+/* Memory and register access for the test programs that run in a CPU emulator. Compiled for the library under test and,
+   for comparison, for the vendor library; the names are those of the original interface. */
+#include "nema_core.h"
+#include "test.h"
+#define GPU ((volatile uint32_t *)0x52014000)
+static uint8_t heap[6 << 20] __attribute__((aligned(64)));
+static uint32_t top;
+static nema_ringbuffer_t rb;
+nema_cmdlist_t CL;
+static void *take(int n) { void *p = heap + top; top = (top + (uint32_t)n + 63) & ~63u; return top > sizeof heap ? 0 : p; }
+int32_t nema_sys_init(void) { rb.bo = nema_buffer_create(4096); return nema_rb_init(&rb, 1); }
+int nema_wait_irq(void) { return 0; }
+int nema_wait_irq_cl(int id) { (void)id; return 0; }
+int nema_wait_irq_brk(int id) { (void)id; return 0; }
+uint32_t nema_reg_read(uint32_t r) { return GPU[r / 4]; }
+void nema_reg_write(uint32_t r, uint32_t v) { GPU[r / 4] = v; }
+nema_buffer_t nema_buffer_create(int n) { nema_buffer_t b; b.size = n; b.fd = 0; b.base_virt = take(n); b.base_phys = (uintptr_t)b.base_virt; return b; }
+nema_buffer_t nema_buffer_create_pool(int p, int n) { (void)p; return nema_buffer_create(n); }
+void *nema_buffer_map(nema_buffer_t *b) { return b->base_virt; }
+void nema_buffer_unmap(nema_buffer_t *b) { (void)b; }
+void nema_buffer_destroy(nema_buffer_t *b) { b->base_virt = 0; }
+uintptr_t nema_buffer_phys(nema_buffer_t *b) { return b->base_phys; }
+void nema_buffer_flush(nema_buffer_t *b) { (void)b; }
+void *nema_host_malloc(size_t n) { return take((int)n); }
+void nema_host_free(void *p) { (void)p; }
+int nema_mutex_lock(int i) { (void)i; return 0; }
+int nema_mutex_unlock(int i) { (void)i; return 0; }
+void platform_disable_cache(void) {}
+void platform_invalidate_cache(void) {}
+int t_init(void) { int r = nema_init(); CL = nema_cl_create_sized(1 << 20); return r; }
+void t_run(int i)
+{
+    nema_cl_rewind(&CL); nema_cl_bind(&CL);
+    test_reset(); test_cases[i].run();
+    nema_cl_submit(&CL);
+}
+int main(void) { return 0; }

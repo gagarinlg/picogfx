@@ -1,0 +1,106 @@
+/* picogfx: functions beyond the original interface.
+ *
+ * Everything here works on both known variants unless a comment says otherwise. The functions draw through the bound command list
+ * and respect the clip rectangle. State that belongs to the caller (textures, blend mode, constants) is preserved.
+ */
+#ifndef PGX_EXT_H
+#define PGX_EXT_H
+#include "pgx.h"
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* =============================================================== what the GPU can do */
+typedef struct {
+    uint32_t config, configh;           /* CONFIG and CONFIGH as read */
+    uint8_t  program_words;             /* 16 or 32 */
+    uint8_t  vector_unit;               /* draws curves and winding numbers itself */
+    uint8_t  radial;                    /* radial gradients in the texture unit */
+    uint8_t  dither;                    /* dithering while a target is written */
+    uint8_t  coverage_register;         /* r3 holds the coverage at the start of a program */
+} pgx_capabilities_t;
+pgx_capabilities_t pgx_get_capabilities(void);          /* valid after pgx_init() */
+
+#define PGX_USE_SOURCE 1
+#define PGX_USE_TARGET 2
+int pgx_format_supported(pgx_tex_format_t format, int use);     /* use: PGX_USE_... ; 1 if all of them work on this GPU */
+
+/* =============================================================== jobs */
+int  pgx_cl_done(const pgx_cmdlist_t *cl);              /* 1 if the GPU has finished the list, or if it was never submitted. Does not wait */
+int  pgx_wait_idle(void);                               /* wait for everything that was submitted. 0 = good */
+
+/* =============================================================== images */
+typedef struct {
+    uintptr_t        base;              /* address for the GPU */
+    uint16_t         w, h;
+    int32_t          stride;            /* -1 = calculated */
+    pgx_tex_format_t format;
+} pgx_image_t;
+
+/* Both return 0, or -1 if a format is not possible or the images do not fit. Copies convert between formats. */
+int pgx_image_copy(const pgx_image_t *dst, const pgx_image_t *src);                     /* same size */
+int pgx_image_scale(const pgx_image_t *dst, const pgx_image_t *src);                    /* bilinear; below half the size texels are skipped */
+
+/* Smooth an image. level 1..5: standard deviation 0.7, 1.6, 3.2, 6.5, 13 pixels; cost: level * 6 texture reads per pixel.
+   tmp has the size of dst and holds intermediate results. dst may be src. Colours with alpha should be premultiplied.
+   All images need the same size; dst and tmp should have 8 bits per channel. Values are cut
+   off, not rounded, so an area may become up to about one level darker per pass. */
+int pgx_image_blur(const pgx_image_t *dst, const pgx_image_t *tmp, const pgx_image_t *src, int level);
+
+/* Bring a palette of up to 256 entries into the order that PGX_BLOP_LUT needs. entry_size: 2 or 4 bytes. dst has 256 entries and
+   must not be src. Entries beyond count become 0. */
+void pgx_palette_swizzle(void *dst, const void *src, int count, int entry_size);
+
+/* =============================================================== drawing */
+#define PGX_CLIP_DEPTH 8
+int  pgx_clip_push(int32_t x, int32_t y, uint32_t w, uint32_t h);                       /* intersect with the current one. -1 = too deep */
+int  pgx_clip_pop(void);                                                                /* -1 = nothing there */
+
+void pgx_fill_rect_hgradient(int x, int y, int w, int h, uint32_t left, uint32_t right);        /* with the blend mode for fills */
+void pgx_fill_rect_vgradient(int x, int y, int w, int h, uint32_t top, uint32_t bottom);
+
+/* Bound source image with borders that keep their size; the middle parts are stretched. */
+void pgx_blit_nine_patch(int x, int y, int w, int h, int left, int top, int right, int bottom);
+
+typedef struct { float x, y, w, u, v; } pgx_vertex_t;   /* screen position, depth for perspective (1 = none), texel position */
+/* Triangles of the bound source image. index = 0: vertices in order. Triangles with a depth <= 0 are left out. */
+void pgx_blit_mesh(const pgx_vertex_t *vertices, const uint16_t *index, int triangles);
+
+/* Soft shadow or glow of a rounded rectangle. create() draws a small mask into memory it allocates; then any number of shadows of any
+   size can be drawn from it. radius: of the corners, level: as in pgx_image_blur(). */
+typedef struct {
+    pgx_buffer_t bo;
+    int16_t      size, border, margin;
+} pgx_shadow_t;
+int  pgx_shadow_create(pgx_shadow_t *s, int radius, int level);                         /* 0 = good */
+void pgx_shadow_draw(const pgx_shadow_t *s, int x, int y, int w, int h, uint32_t rgba); /* x, y, w, h: the rectangle that casts it */
+void pgx_shadow_destroy(pgx_shadow_t *s);                                               /* only when the GPU has finished */
+
+/* =============================================================== own programs
+   A program made by nemac (see nemac/README.md):
+       #include "contrast.h"
+       uint32_t c[4];
+       contrast_constants(c, 40);
+       pgx_set_shader(contrast_code, CONTRAST_WORDS, CONTRAST_CODEPTR, c, PGX_TEX1, PGX_BL_SRC);
+       pgx_blit(0, 0);
+   fg: texture that blits take their size from. blending_mode: applied to the result, without PGX_BLOP_ flags except the DST_CKEY ones.
+   The program stays active until pgx_set_blend() or the next pgx_set_shader(). -1 = the program is too long for this GPU. */
+int pgx_set_shader(const uint32_t (*code)[2], int words, uint32_t codeptr, const uint32_t constants[4], pgx_tex_t fg, uint32_t blending_mode);
+
+/* =============================================================== looking into command lists */
+typedef struct {
+    uint32_t words;                     /* length including called and continued lists */
+    uint32_t draws, texture_binds, program_words, matrix_writes, waits;
+} pgx_cl_stats_t;
+typedef enum {
+    PGX_CHECK_GOOD, PGX_CHECK_LENGTH, PGX_CHECK_ALIGNMENT, PGX_CHECK_REGISTER, PGX_CHECK_FORBIDDEN, PGX_CHECK_UNSUPPORTED, PGX_CHECK_NESTING
+} pgx_check_t;
+/* Read a list as the GPU would and look for contents that hang or upset it. Called and continued lists are followed with
+   pgx_phys2virt(), which must work for their addresses. stats and position (index of the problematic
+   word, in the list where it was found) may be 0. */
+pgx_check_t pgx_cl_check(pgx_cmdlist_t *cl, pgx_cl_stats_t *stats, int *position);
+
+#ifdef __cplusplus
+}
+#endif
+#endif

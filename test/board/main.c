@@ -1,0 +1,66 @@
+/* Test pictures on a board: started and asked for pictures by board.py through the debugger. Runs from RAM. */
+#include "pgx.h"
+#include "../test.h"
+#ifndef NO_EXAMPLE                      /* too big for the internal memory of the STM32H7S7 */
+#include "../../examples/hello.c"
+#endif
+#ifndef BENCH_SKIP
+#define BENCH_SKIP 0
+#endif
+#ifndef LIST_WORDS
+#define LIST_WORDS (1 << 18)
+#endif
+extern uint32_t __stack;
+volatile uint32_t mbox[8];              /* request (number + 1), done, error, wait result, cycles of the GPU job */
+pgx_cmdlist_t CL;
+uint32_t bench[200][3];                 /* CPU cycles, GPU cycles, words of the list */
+#define CYC (*(volatile uint32_t *)0xe0001004)
+static void fault(void) { mbox[2] = 0xdead; for (;;) __asm volatile("bkpt 1"); }
+void start(void)
+{
+    *(volatile uint32_t *)0xe000ed88 |= 0xfu << 20;                             /* FPU */
+    __asm volatile("dsb\n isb");
+    extern uint32_t __bss_start__, __bss_end__;
+    for (uint32_t *p = &__bss_start__; p < &__bss_end__; p++) *p = 0;
+    *(volatile uint32_t *)0xe000edfc |= 1u << 24;                               /* cycle counter */
+    *(volatile uint32_t *)0xe0001fb0 = 0xc5acce55u;                             /* Cortex-M7: unlock it */
+    *(volatile uint32_t *)0xe0001000 |= 1;
+    if (pgx_init()) { mbox[2] = 0x100 | pgx_get_error(); for (;;) __asm volatile("bkpt 1"); }
+    CL = pgx_cl_create_sized(LIST_WORDS);
+    mbox[1] = 0x1000;
+    for (;;) {
+        __asm volatile("bkpt 0");                                                /* back to board.py */
+        uint32_t r = mbox[0];
+        if (!r) continue;
+#ifndef NO_EXAMPLE
+        if (r == 0x2000) { mbox[2] = hello_init() ? 0x200 : 0; hello_draw(30); (void)hello_frame(); }
+        else
+#endif
+        if (r == 0x3000) {
+            for (int i = 0; test_cases[i].name; i++) {
+                const char *q = test_cases[i].name;
+                if (BENCH_SKIP && (q[0] == 'e' || (q[0] == 'v' && q[2] == 'r' && q[3] == 'a' && q[4] == 's'))) continue;     /* not in the original, or crashes there */
+                for (int k = 0; k < 3; k++) {
+                    pgx_cl_rewind(&CL); pgx_cl_bind(&CL); test_reset();
+                    int o = CL.offset; uint32_t a = CYC; test_cases[i].run(); a = CYC - a; int n = CL.offset - o;
+                    uint32_t b = CYC; pgx_cl_submit(&CL); int e = pgx_cl_wait(&CL); b = CYC - b;
+                    if (!k || a < bench[i][0]) bench[i][0] = a;
+                    if (!k || b < bench[i][1]) bench[i][1] = b;
+                    bench[i][2] = e ? 0xffffffffu : (uint32_t)n;
+                }
+            }
+        } else {
+            uint32_t t;
+            pgx_cl_rewind(&CL); pgx_cl_bind(&CL);
+            test_reset(); test_cases[r - 1].run();
+            t = *(volatile uint32_t *)0xe0001004;
+            pgx_cl_submit(&CL);
+            mbox[3] = (uint32_t)pgx_cl_wait(&CL);
+            mbox[4] = *(volatile uint32_t *)0xe0001004 - t;
+            mbox[2] = pgx_get_error();
+            if (mbox[3]) { pgx_reinit(); CL.submission_id = -1; }
+        }
+        mbox[0] = 0; mbox[1] = r;
+    }
+}
+__attribute__((section(".vec"), used)) const uint32_t vec[16] = { (uint32_t)&__stack, (uint32_t)start, [2 ... 15] = (uint32_t)fault };
