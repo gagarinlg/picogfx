@@ -360,6 +360,7 @@ void pgx_i_clip(int x0, int y0, int x1, int y1)
    changed in "lost", and the next drawing function writes it again. */
 void pgx_i_restore(uint32_t what)
 {
+    if (pgx_i.flags & PGX_DRAW_GRADIENT) pgx_i_gradient_regs();
     what &= pgx_i.lost;
     if (!what) return;
     pgx_i.lost &= ~what;
@@ -399,11 +400,25 @@ uint32_t pgx_enable_aa(uint8_t e0, uint8_t e1, uint8_t e2, uint8_t e3)
 {
     return pgx_enable_aa_flags((e0 ? PGX_AA_E0 : 0) | (e1 ? PGX_AA_E1 : 0) | (e2 ? PGX_AA_E2 : 0) | (e3 ? PGX_AA_E3 : 0));
 }
-void pgx_tri_cull(pgx_tri_cull_t cull) { pgx_i.cull = (uint32_t)cull & PGX_CULL_ALL; }
+void pgx_tri_cull(pgx_tri_cull_t cull) { pgx_i.flags = (pgx_i.flags & ~(uint32_t)PGX_CULL_ALL) | ((uint32_t)cull & PGX_CULL_ALL); }
 void pgx_hide_triangles(pgx_tri_cull_t direction) { pgx_i.hidden = (uint32_t)direction & PGX_CULL_ALL; }
 void pgx_enable_depth(int enable) { (void)enable; }
 
-void pgx_enable_gradient(int enable) { pgx_i.gradient = enable != 0; }
+void pgx_enable_gradient(int enable)
+{
+    pgx_i.gradient = 0;
+    pgx_i.flags &= ~PGX_DRAW_GRADIENT;
+    if (!enable) return;
+
+    pgx_i.flags |= PGX_DRAW_GRADIENT;
+    pgx_i_gradient_regs();
+}
+
+void pgx_enable_anchored_gradient(int enable)
+{
+    pgx_i.flags &= ~PGX_DRAW_GRADIENT;
+    pgx_i.gradient = enable != 0;
+}
 
 static void gradient_part(uint32_t reg, uint32_t step, const float *v) 
 {
@@ -415,7 +430,7 @@ static void gradient_part(uint32_t reg, uint32_t step, const float *v)
 
 void pgx_set_gradient(float r_init, float g_init, float b_init, float a_init, float r_dx, float r_dy, float g_dx, float g_dy, float b_dx, float b_dy, float a_dx, float a_dy)
 {
-    const bool later = pgx_i.clip[0] > 0 || pgx_i.clip[1] > 0;  /* pgx_i_gradient() probably has to write another start */
+    const bool later = pgx_i.gradient && (pgx_i.clip[0] > 0 || pgx_i.clip[1] > 0);  /* pgx_i_gradient() probably has to write another start */
     uint32_t *p = pgx_i_room(24);
     pgx_i.lost = (pgx_i.lost & ~PGX_LOST_GRAD) | (!p ? PGX_LOST_GRAD : later ? PGX_LOST_GRAD_START : 0);
 
@@ -429,6 +444,18 @@ void pgx_set_gradient(float r_init, float g_init, float b_init, float a_init, fl
 #undef VALUE
 
     if (p) pgx_i_end(p);
+}
+
+/* what pgx_set_gradient() has set, if a new command list or the anchored gradient has changed it */
+void pgx_i_gradient_regs(void)
+{
+    if (!(pgx_i.lost & PGX_LOST_GRAD)) return;
+    if (pgx_i.lost & PGX_LOST_GRAD & ~PGX_LOST_GRAD_START) {
+        gradient_part(PGX_REG_GRAD_DX(0), 8, pgx_i.grad[1]);
+        gradient_part(PGX_REG_GRAD_DY(0), 8, pgx_i.grad[2]);
+    }
+    gradient_part(PGX_REG_GRAD_START(0), 4, pgx_i.grad[0]);
+    pgx_i.lost &= ~PGX_LOST_GRAD;
 }
 
 /* The core counts from the first corner that is left after clipping (7.4). x, y: first pixel of what is drawn next. */
@@ -585,17 +612,25 @@ void pgx_i_rect(int x0, int y0, int x1, int y1)
     if (!p) return;
     pgx_i_put(&p, PGX_REG_STARTXY, pgx_i_yx(cx, cy));
     pgx_i_put(&p, PGX_REG_ENDXY, pgx_i_yx(x1, y1));
-    pgx_i_put(&p, PGX_CMD_HOLD | PGX_REG_DRAW_CMD, PGX_DRAW_RECT | PGX_DRAW_GRADIENT | pgx_i.cull);
+    pgx_i_put(&p, PGX_CMD_HOLD | PGX_REG_DRAW_CMD, PGX_DRAW_RECT | PGX_DRAW_GRADIENT | pgx_i.flags);
     pgx_i_end(p);
 }
 
 /* image without scaling: u = x + tx, v = y + ty */
 void pgx_i_image(float tx, float ty, int x0, int y0, int w, int h)
 {
-    if (w <= 0 || h <= 0) return;
+    if (w <= 0 || h <= 0) {
+        pgx_i_translate(tx, ty);                                /* the matrix stays for whatever follows */
+        return;
+    }
+
     const int x1 = pgx_i_end_of(x0, w), y1 = pgx_i_end_of(y0, h), cx = pgx_i_max(x0, 0), cy = pgx_i_max(y0, 0);
     if (pgx_i.gradient) { pgx_i_translate(tx, ty); pgx_i_rect(x0, y0, x1, y1); return; }
-    if (cx >= x1 || cy >= y1) return;
+    if (cx >= x1 || cy >= y1) {
+        pgx_i_translate(tx, ty);
+        return;
+    }
+
     if (pgx_i.lost) pgx_i_restore(~PGX_LOST_GRAD);
     uint32_t *p = pgx_i_room(14);
     if (p) pgx_i_end(pgx_i_rect_words(pgx_i_translate_words(p, tx, ty), cx, cy, x1, y1));
@@ -632,7 +667,7 @@ static void polygon(const float *v, int n, uint32_t cmd)
         for (int i = 1; i < n; i++) if (v[2 * i + 1] < v[2 * top + 1] || (v[2 * i + 1] == v[2 * top + 1] && v[2 * i] < v[2 * top])) top = i;
         pgx_i_gradient(pgx_i_floor(v[2 * top]), pgx_i_floor(v[2 * top + 1]));
     }
-    pgx_i_poly(v, n, cmd | (pgx_i.gradient ? PGX_DRAW_GRADIENT : 0) | pgx_i.cull);
+    pgx_i_poly(v, n, cmd | (pgx_i.gradient ? PGX_DRAW_GRADIENT : 0) | pgx_i.flags);
 }
 
 void pgx_i_quad(const float *v, uint32_t aa) { polygon(v, 4, PGX_DRAW_QUAD | aa); }

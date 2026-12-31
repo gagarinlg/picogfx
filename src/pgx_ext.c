@@ -261,6 +261,7 @@ int pgx_shadow_create(pgx_shadow_t *s, int radius, int level)
     uint32_t state[STATE_SIZE / 4];
     state_save(state);
     pgx_i.gradient = 0;
+    pgx_i.flags = 0;
     pgx_i.overdraw = 0;
     pgx_bind_dst_tex(mask.base, mask.w, mask.h, mask.format, n);
     pgx_set_clip(0, 0, mask.w, mask.h);
@@ -281,6 +282,7 @@ void pgx_shadow_draw(const pgx_shadow_t *s, int x, int y, int w, int h, uint32_t
     state_save(state);
     int n = s->size, m = s->margin, b = s->border;
     pgx_i.gradient = 0;
+    pgx_i.flags = 0;
     pgx_bind_src_tex(s->bo.base_phys, (uint32_t)n, (uint32_t)n, PGX_A8, n, PGX_FILTER_BL);
     pgx_set_tex_color(rgba);
     pgx_set_const_color(rgba);

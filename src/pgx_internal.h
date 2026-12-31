@@ -58,7 +58,8 @@ typedef struct {
     uint32_t  constant[4];
     uint32_t  rop_color, color;
     int       clip[4];                  /* x0, y0, x1, y1 */
-    uint32_t  aa, cull, hidden;                                 /* cull: bits for the draw command; hidden: direction that is not drawn */
+    uint32_t  aa, flags, hidden;                                /* flags: or-ed into every draw command, for culling and gradients; hidden: direction
+                                                                   that is not drawn */
     int       gradient;
     float     grad[3][4];               /* start, dx, dy */
     float     tri[6];                   /* vertices set one by one */
@@ -103,6 +104,7 @@ void      pgx_i_matrix(const float m[9]);
 void      pgx_i_blend_letters(void);
 void      pgx_i_scaling(float a, float c, float e, float f);
 void      pgx_i_translate(float x, float y);
+void      pgx_i_gradient_regs(void);
 void      pgx_i_gradient(int x, int y);                         /* x, y: first pixel of what comes next */
 bool      pgx_i_compose(float x, float y);                      /* a shape of several parts begins, x, y: its upper left corner */
 static inline void pgx_i_composed(bool begun) { if (begun) pgx_i.composed = false; }     /* what pgx_i_compose() returned */
@@ -229,11 +231,11 @@ PGX_INLINE uint32_t *pgx_i_translate_words(uint32_t *p, float x, float y)       
 /* Rectangle, x1 and y1 exclusive. A line is faster than a rectangle one pixel wide. */
 PGX_INLINE uint32_t *pgx_i_rect_words(uint32_t *p, int x0, int y0, int x1, int y1)
 {
-    const uint32_t cull = pgx_i.cull;
-    const bool line = x1 - x0 == 1 && !cull;
+    const uint32_t flags = pgx_i.flags;
+    const bool line = x1 - x0 == 1 && !flags;
     p[0] = PGX_REG_STARTXY; p[1] = pgx_i_yx(x0, y0);
     p[2] = PGX_REG_ENDXY; p[3] = line ? pgx_i_yx(x0, y1 - 1) : pgx_i_yx(x1, y1);
-    p[4] = PGX_CMD_HOLD | PGX_REG_DRAW_CMD; p[5] = line ? PGX_DRAW_LINE : PGX_DRAW_RECT | cull;
+    p[4] = PGX_CMD_HOLD | PGX_REG_DRAW_CMD; p[5] = line ? PGX_DRAW_LINE : PGX_DRAW_RECT | flags;
     return p + 6;
 }
 

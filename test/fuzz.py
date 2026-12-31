@@ -5,7 +5,7 @@
     python test/fuzz.py ELF_PICOGFX ELF_VENDOR h7s7|u5g9 COUNT [FUNCTION ...]
 
 COUNT: calls per function. The programs are those of test/build.sh. Set SHOW=1 to see every call with a different picture,
-CULL=1 or AA=1 to change the state for culling or for smooth edges as well."""
+CULL=1, AA=1 or GRAD=1 to change the state for culling, for smooth edges or for the colour gradient as well."""
 import os, random, sys
 from compare import CONFIG, HERE, W, Machine
 
@@ -41,7 +41,7 @@ CALLS = {
     'blit_tri_uv': (p, p, f(0.5, 2), p, p, f(0.5, 2), p, p, f(0.5, 2), f(0, 64), f(0, 64), f(0, 64), f(0, 64), f(0, 64), f(0, 64)),
 }
 BL_SRC, BL_SIMPLE = 1, 0x504
-CULL, AA = os.environ.get('CULL'), os.environ.get('AA')
+CULL, AA, GRAD = os.environ.get('CULL'), os.environ.get('AA'), os.environ.get('GRAD')
 
 class Program:
     def __init__(self, elf, chip, own):
@@ -62,9 +62,14 @@ class Program:
             self.call('set_blend', (blend, 0, 1, -1))
         self.call('tri_cull', (cull,))
         self.call('enable_aa', [aa >> k & 1 for k in range(4)])
+        if GRAD:
+            self.call('set_clip', (20, 15, 90, 80))
+            self.call('set_gradient', (250., 10., 30., 255., -1.5, -.25, 1.75, .5, .25, 1.25, -.5, -.75))
+            self.call('enable_gradient', (1,))
         self.call(name, args)
         if aa: self.call('raster_quad_f', (3., 3., 9.5, 4., 9., 9.5, 2.5, 8.))        # does the function change the flags?
         self.call('tri_cull', (0,))
+        self.call('enable_gradient', (0,))
         self.call('enable_aa', (0, 0, 0, 0))
         self.call('cl_submit', (cl,))
         return bytes(m.u.mem_read(m.sym['test_mem'], W * W * 4))

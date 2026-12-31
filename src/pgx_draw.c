@@ -23,10 +23,14 @@ void pgx_set_raster_color(uint32_t rgba8888) { pgx_i.color = rgba8888; pgx_i_set
 /* ------------------------------------------------------------------ simple shapes */
 void pgx_raster_pixel(int x, int y) { pgx_i_rect(x, y, x + 1, y + 1); }
 
+/* Smooth edges blend into each other, and a gradient begins anew with every command. So with one of them switched on a shape has to
+   consist of the same pieces as in the original library, not of fewer. */
+static bool same_pieces(void) { return pgx_i.aa | (pgx_i.flags & PGX_DRAW_GRADIENT); }
+
 /* Both ends are drawn. The registers of the two corners are those of vertices 0 and 1, which accept negative values. */
 void pgx_raster_line(int x0, int y0, int x1, int y1)
 {
-    if ((x0 == x1 || y0 == y1) && !pgx_i.aa) {
+    if ((x0 == x1 || y0 == y1) && !same_pieces()) {
         pgx_i_rect(pgx_i_min(x0, x1), pgx_i_min(y0, y1), pgx_i_max(x0, x1) + 1, pgx_i_max(y0, y1) + 1);
         return;
     }
@@ -38,7 +42,7 @@ void pgx_raster_line(int x0, int y0, int x1, int y1)
     pgx_i_put(&p, PGX_REG_VERTEX_Y(0), (uint32_t)pgx_clamp(y0, -32768, 32767) << 16);
     pgx_i_put(&p, PGX_REG_VERTEX_X(1), (uint32_t)pgx_clamp(x1, -32768, 32767) << 16);
     pgx_i_put(&p, PGX_REG_VERTEX_Y(1), (uint32_t)pgx_clamp(y1, -32768, 32767) << 16);
-    pgx_i_put(&p, PGX_CMD_HOLD | PGX_REG_DRAW_CMD, PGX_DRAW_LINE | (pgx_i.gradient ? PGX_DRAW_GRADIENT : 0) | pgx_i.aa);
+    pgx_i_put(&p, PGX_CMD_HOLD | PGX_REG_DRAW_CMD, PGX_DRAW_LINE | (pgx_i.gradient ? PGX_DRAW_GRADIENT : pgx_i.flags & PGX_DRAW_GRADIENT) | pgx_i.aa);
     pgx_i_end(p);
 }
 
@@ -105,8 +109,8 @@ static int column(int r, int i)
 /* The original draws some of the following parts as lines, which are not subject to culling. */
 static bool lines_begin(uint32_t *saved)                        /* returns true if rectangles are not drawn */
 {
-    *saved = pgx_i.cull;
-    pgx_i.cull = 0;
+    *saved = pgx_i.flags;
+    pgx_i.flags &= ~(uint32_t)PGX_CULL_ALL;
     return *saved & PGX_CULL_CCW;
 }
 
@@ -129,7 +133,7 @@ static void filled_lines(int x0, int y0, int x1, int y1, int r)
 /* The four quarters of the circle around the corners of the rectangle x0, y0, x1, y1, which is filled as well */
 static void filled_pixels(int x0, int y0, int x1, int y1, int r)
 {
-    if (pgx_i.aa && r) {
+    if (r && same_pieces()) {
         filled_lines(x0, y0, x1, y1, r);
         return;
     }
@@ -160,24 +164,24 @@ static void filled_pixels(int x0, int y0, int x1, int y1, int r)
         }
     }
     pgx_i_composed(composed);
-    pgx_i.cull = cull;
+    pgx_i.flags = cull;
 }
 
 /* the same, only the outermost pixels */
 static void outline_pixels(int x0, int y0, int x1, int y1, int r)
 {
-    if (pgx_i.cull & PGX_CULL_CCW) {                            /* only the straight parts are left */
+    if (pgx_i.flags & PGX_CULL_CCW) {                            /* only the straight parts are left */
         uint32_t cull;
         lines_begin(&cull);
         pgx_i_rect(x0, y0 - r, x1, y0 - r + 1);
         pgx_i_rect(x0, y1 + r - 1, x1, y1 + r);
         pgx_i_rect(x0 - r, y0, x0 - r + 1, y1);
         pgx_i_rect(x1 + r - 1, y0, x1 + r, y1);
-        pgx_i.cull = cull;
+        pgx_i.flags = cull;
         return;
     }
 
-    const bool lines = pgx_i.aa && (x1 > x0 || y1 > y0);
+    const bool pieces = same_pieces(), lines = pieces && (x1 > x0 || y1 > y0);
     if (lines) {
         if (x1 > x0) {
             pgx_raster_line(x0, y0 - r, x1 - 1, y0 - r);
@@ -206,7 +210,7 @@ static void outline_pixels(int x0, int y0, int x1, int y1, int r)
             continue;
         }
         const int k = pgx_i_min(end, y - 1);                    /* the pixel on the diagonal belongs to the row */
-        if (!i && !lines) {
+        if (!i && !pieces) {
             pgx_i_rect(x0 - end, y0 - y, x1 + end, y0 - y + 1);
             pgx_i_rect(x0 - end, y1 + y - 1, x1 + end, y1 + y);
             pgx_i_rect(x0 - y, y0 - k, x0 - y + 1, y1 + k);
@@ -217,6 +221,11 @@ static void outline_pixels(int x0, int y0, int x1, int y1, int r)
             const bool left = s & 1, top = s & 2;
             const int px = left ? x0 - end : x1 + i, py = top ? y0 - y : y1 + y - 1;
             const int qx = left ? x0 - y : x1 + y - 1, qy = top ? y0 - k : y1 + i;
+            if (pieces) {
+                for (int j = 0; j < end - i; j++) pgx_i_rect(px + j, py, px + j + 1, py + 1);
+                for (int j = 0; j < k - i; j++) pgx_i_rect(qx, qy + j, qx + 1, qy + j + 1);
+                continue;
+            }
             pgx_i_rect(px, py, px + end - i, py + 1);
             if (k > i) pgx_i_rect(qx, qy, qx + 1, qy + k - i);
         }
@@ -258,7 +267,7 @@ static void triangle(const corner_t *v, uint32_t aa)
     if (!p) return;
     for (int i = 0; i < 3; i++) p = put_corner(p, i, v[i]);
     p[0] = PGX_CMD_HOLD | PGX_REG_DRAW_CMD;
-    p[1] = PGX_DRAW_TRIANGLE | aa | gradient | pgx_i.cull;
+    p[1] = PGX_DRAW_TRIANGLE | aa | gradient | pgx_i.flags;
     pgx_i_end(p + 2);
 }
 
@@ -283,7 +292,7 @@ PGX_INLINE void strip(const corner_t *v, int i, uint32_t aa)
         aa = (aa & ~(E1 | E3)) | (aa & E1) >> 2 | (aa & E3) << 2;       /* start and end have changed places */
     } else p = put_corner(put_corner(p, 1, v[1]), 2, v[2]);
     p[0] = PGX_CMD_HOLD | PGX_REG_DRAW_CMD;
-    p[1] = PGX_DRAW_QUAD | aa | pgx_i.cull;
+    p[1] = PGX_DRAW_QUAD | aa | pgx_i.flags;
     pgx_i_end(p + 2);
 }
 
@@ -385,7 +394,7 @@ void pgx_raster_rounded_rect(int x0, int y0, int w, int h, int r)
     if (w <= 0 || h <= 0) return;
 
     const int x1 = pgx_i_end_of(x0, w), y1 = pgx_i_end_of(y0, h);
-    r = w <= 2 && !pgx_i.aa ? 0 : pgx_clamp(r, 0, pgx_i_min(w, h) / 2);
+    r = w <= 2 && !same_pieces() ? 0 : pgx_clamp(r, 0, pgx_i_min(w, h) / 2);
     if (x1 - x0 < 2 * r || y1 - y0 < 2 * r) return;             /* almost everything lies beyond the largest coordinate */
     filled_pixels(x0 + r, y0 + r, x1 - r, y1 - r, r);
 }
@@ -423,7 +432,7 @@ static void smooth_box(float x, float y, float w, float h, float r)
                 if (!p) break;
                 p = pgx_i_corner(p, k & 1 ? 1 : 2, to[0], to[1]);
                 p[0] = PGX_CMD_HOLD | PGX_REG_DRAW_CMD;
-                p[1] = PGX_DRAW_TRIANGLE | E1 | pgx_i.cull;
+                p[1] = PGX_DRAW_TRIANGLE | E1 | pgx_i.flags;
                 pgx_i_end(p + 2);
             }
         }
@@ -478,7 +487,7 @@ static void ring(float x, float y, float r, float w, bool smooth)
         for (int i = 0; i <= q / 2; i++) for (int e = 0; e < 4; e++) f[i][e] = fixed(p[i][e]);
 
         const corner_t centre = { cx, cy };
-        const bool pieces = !smooth && pgx_i.aa;
+        const bool pieces = !smooth && same_pieces();
         if (pieces) ring_pieces(&centre, (const int32_t (*)[4])f, q / 2);
 
         const uint32_t aa = smooth ? SIDES : 0;
@@ -656,7 +665,7 @@ void pgx_draw_rect(int x, int y, int w, int h, uint32_t c)
 
     const int x1 = pgx_i_end_of(x, w), y1 = pgx_i_end_of(y, h);
     if (w <= 2 || h <= 2) { pgx_i_rect(x, y, x1, y1); return; }
-    if (pgx_i.aa) {
+    if (same_pieces()) {
         pgx_raster_line(x, y, x1 - 1, y);
         pgx_raster_line(x, y1 - 1, x1 - 1, y1 - 1);
         pgx_raster_line(x, y + 1, x, y1 - 2);
@@ -672,7 +681,7 @@ void pgx_draw_rect(int x, int y, int w, int h, uint32_t c)
     pgx_i_rect(x, y + 1, x + 1, y1 - 1);
     pgx_i_rect(x1 - 1, y + 1, x1, y1 - 1);
     pgx_i_composed(composed);
-    pgx_i.cull = cull;
+    pgx_i.flags = cull;
 }
 
 void pgx_draw_rounded_rect(int x0, int y0, int w, int h, int r, uint32_t c)
@@ -688,7 +697,7 @@ void pgx_fill_circle(int x, int y, int r, uint32_t c)
 {
     pgx_set_raster_color(c);
     if (r <= 0 || r > 0xffff || x < -0x20000 || x > 0x20000 || y < -0x20000 || y > 0x20000) return;     /* far outside */
-    if (r == 1) pgx_i_rect(x - 1, y - 1, x + 1, y + 1);
+    if (r == 1 && !same_pieces()) pgx_i_rect(x - 1, y - 1, x + 1, y + 1);
     else filled_pixels(x, y, x, y, r);
 }
 void pgx_fill_circle_aa(float x, float y, float r, uint32_t c) { pgx_set_raster_color(c); pgx_raster_circle_aa(x, y, r); }
@@ -721,7 +730,7 @@ static bool shown(const float *a, const float *b, const float *c, bool turned)
 static void linked_triangles(const float *v, int n, int stride, bool fan)
 {
     if (pgx_i.lost) pgx_i_restore(~PGX_LOST_GRAD);
-    const uint32_t cmd = PGX_DRAW_TRIANGLE | triangle_edges() | pgx_i.cull;
+    const uint32_t cmd = PGX_DRAW_TRIANGLE | triangle_edges() | pgx_i.flags;
     uint32_t *p = pgx_i_room(8);
     if (!p) return;
     pgx_i_end(pgx_i_vertex(pgx_i_vertex(p, 0, v), 1, v + stride));
@@ -879,7 +888,7 @@ static void outline(const float *v, int n, float w, uint32_t rgba)
             if (!q) break;
             q = put_corner(q, slot, p[i & 1][i / 2 % n]);
             q[0] = PGX_CMD_HOLD | PGX_REG_DRAW_CMD;
-            q[1] = PGX_DRAW_TRIANGLE | smooth[slot] | pgx_i.cull;
+            q[1] = PGX_DRAW_TRIANGLE | smooth[slot] | pgx_i.flags;
             pgx_i_end(q + 2);
         }
     }

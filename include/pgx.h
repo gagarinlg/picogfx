@@ -348,7 +348,11 @@ typedef enum {
 } pgx_tri_cull_t;
 
 void     pgx_set_clip(int32_t x, int32_t y, uint32_t w, uint32_t h);
-void     pgx_enable_gradient(int enable);               /* fills use the colour gradient instead of a colour */
+/* Fills use the colour gradient instead of a colour. As in the original library the core starts it anew at the first visible pixel of every
+   piece it draws: a rectangle whose upper left corner is clipped shows the start colour at the edge of the clip rectangle, and in a circle
+   every row begins anew. With pgx_enable_anchored_gradient() the gradient starts at the upper left corner of the whole shape in any case. */
+void     pgx_enable_gradient(int enable);
+void     pgx_enable_anchored_gradient(int enable);
 void     pgx_enable_depth(int enable);                  /* no effect: neither variant has a depth unit */
 uint32_t pgx_enable_aa(uint8_t e0, uint8_t e1, uint8_t e2, uint8_t e3);     /* returns the previous flags */
 uint32_t pgx_enable_aa_flags(uint32_t aa);
@@ -369,8 +373,12 @@ typedef struct pgx_color_var_t_ { float r, g, b, a; } pgx_color_var_t;      /* 0
 void pgx_interpolate_rect_colors(int x0, int y0, int w, int h, pgx_color_var_t *col0, pgx_color_var_t *col1, pgx_color_var_t *col2);  /* top left, top right, bottom right */
 void pgx_interpolate_tri_colors(float x0, float y0, float x1, float y1, float x2, float y2, pgx_color_var_t *col0, pgx_color_var_t *col1, pgx_color_var_t *col2);
 void pgx_interpolate_tri_depth(float x0, float y0, float z0, float x1, float y1, float z1, float x2, float y2, float z2);
+/* Sets the matrix for a triangle. pgx_interpolate_tx_ty() ignores the size of the texture, as in the original library, so tx and ty are
+   pixels. pgx_interpolate_texture() multiplies by it: 0..1 is the whole texture. */
 void pgx_interpolate_tx_ty(float x0, float y0, float w0, float tx0, float ty0, float x1, float y1, float w1, float tx1, float ty1,
-                           float x2, float y2, float w2, float tx2, float ty2, int tex_width, int tex_height);     /* texture coordinates 0..1 */
+                           float x2, float y2, float w2, float tx2, float ty2, int tex_width, int tex_height);
+void pgx_interpolate_texture(float x0, float y0, float w0, float tx0, float ty0, float x1, float y1, float w1, float tx1, float ty1,
+                             float x2, float y2, float w2, float tx2, float ty2, int tex_width, int tex_height);
 
 /* =============================================================== drawing. Set the blend mode first */
 void pgx_clear(uint32_t rgba8888);                      /* the clip rectangle applies */

@@ -178,29 +178,39 @@ void pgx_interpolate_rect_colors(int x0, int y0, int w, int h, pgx_color_var_t *
 {
     (void)x0; (void)y0;
     if (w <= 0 || h <= 0) return;
-    float kx = 1.0f / (float)w, ky = 1.0f / (float)h;
-    pgx_set_gradient(c0->r, c0->g, c0->b, c0->a, (c1->r - c0->r) * kx, (c2->r - c1->r) * ky, (c1->g - c0->g) * kx, (c2->g - c1->g) * ky,
-                     (c1->b - c0->b) * kx, (c2->b - c1->b) * ky, (c1->a - c0->a) * kx, (c2->a - c1->a) * ky);
+
+    const float fw = (float)w, fh = (float)h;
+    pgx_set_gradient(c0->r, c0->g, c0->b, c0->a, (c1->r - c0->r) / fw, (c2->r - c1->r) / fh, (c1->g - c0->g) / fw, (c2->g - c1->g) / fh,
+                     (c1->b - c0->b) / fw, (c2->b - c1->b) / fh, (c1->a - c0->a) / fw, (c2->a - c1->a) / fh);
 }
 
 void pgx_interpolate_tri_colors(float x0, float y0, float x1, float y1, float x2, float y2, pgx_color_var_t *c0, pgx_color_var_t *c1, pgx_color_var_t *c2)
 {
-    const float v[6] = { x0, y0, x1, y1, x2, y2 };
-    float m[6], n[6];
-    plane p;
-    if (!plane_of(v, &p)) return;
+    /* The determinants are divided last, like in the original: whole coordinates and colours give an exact start. */
+    const float xa = y1 - y2, xb = y2 - y0, xc = y0 - y1, ya = x2 - x1, yb = x0 - x2, yc = x1 - x0;
+    const float a = x1 * y2 - x2 * y1, b = x2 * y0 - x0 * y2, c = x0 * y1 - x1 * y0, det = a + b + c;
+    if (det == 0) return;
 
-    linear(&p, c0->r, c1->r, c2->r, m);
-    linear(&p, c0->g, c1->g, c2->g, m + 3);
-    linear(&p, c0->b, c1->b, c2->b, n);
-    linear(&p, c0->a, c1->a, c2->a, n + 3);
+    /* the core starts at the uppermost corner */
+    const bool second = y1 < y0 || (y1 == y0 && x1 < x0);
+    float x = second ? x1 : x0, y = second ? y1 : y0;
+    if (y2 < y || (y2 == y && x2 < x)) {
+        x = x2;
+        y = y2;
+    }
+    x = (float)pgx_i_max((int)(x + 0.5f), 0);
+    y = (float)pgx_i_max((int)(y + 0.5f), 0);
 
-    int top = y1 < y0 || (y1 == y0 && x1 < x0) ? 1 : 0;
-    if (y2 < v[2 * top + 1] || (y2 == v[2 * top + 1] && x2 < v[2 * top])) top = 2;
-    float x = (float)pgx_i_floor(v[2 * top]) + 0.5f, y = (float)pgx_i_floor(v[2 * top + 1]) + 0.5f;     /* centre of the pixel where the core starts */
-    #define AT(m) ((m)[0] * x + (m)[1] * y + (m)[2])
-    pgx_set_gradient(AT(m), AT(m + 3), AT(n), AT(n + 3), m[0], m[1], m[3], m[4], n[0], n[1], n[3], n[4]);
-    #undef AT
+    const float *const v[3] = { &c0->r, &c1->r, &c2->r };
+    float start[4], dx[4], dy[4];
+    for (int i = 0; i < 4; i++) {
+        const float p = v[0][i], q = v[1][i], r = v[2][i];
+        const float u = xa * p + xb * q + xc * r, w = ya * p + yb * q + yc * r, k = a * p + b * q + c * r;
+        dx[i] = u / det;
+        dy[i] = w / det;
+        start[i] = (u * x + w * y + k) / det + 0.5f;
+    }
+    pgx_set_gradient(start[0], start[1], start[2], start[3], dx[0], dy[0], dx[1], dy[1], dx[2], dy[2], dx[3], dy[3]);
 }
 
 void pgx_interpolate_tri_depth(float x0, float y0, float z0, float x1, float y1, float z1, float x2, float y2, float z2)
@@ -214,12 +224,35 @@ void pgx_interpolate_tri_depth(float x0, float y0, float z0, float x1, float y1,
     pgx_set_depth(m[0] * x0 + m[1] * y0 + m[2], m[0], m[1]);
 }
 
+/* The third row belongs to 1/w. The common factor of all nine values does not matter, so nothing is divided. */
+static void texture_matrix(const float *x, const float *y, const float *w, const float *u, const float *v)
+{
+    float m[9] = { 0 };
+    for (int i = 0; i < 3; i++) {
+        const int j = i == 2 ? 0 : i + 1, k = 3 - i - j;
+        const float a = y[j] - y[k], b = x[k] - x[j], c = x[j] * y[k] - x[k] * y[j], q = 1 / w[i], value[3] = { u[i] * q, v[i] * q, q };
+        for (int row = 0; row < 3; row++) {
+            m[3 * row] += a * value[row];
+            m[3 * row + 1] += b * value[row];
+            m[3 * row + 2] += c * value[row];
+        }
+    }
+    pgx_i_matrix(m);
+}
+
 void pgx_interpolate_tx_ty(float x0, float y0, float w0, float tx0, float ty0, float x1, float y1, float w1, float tx1, float ty1,
                            float x2, float y2, float w2, float tx2, float ty2, int tex_width, int tex_height)
 {
-    float tw = (float)tex_width, th = (float)tex_height, m[9];
-    const float v[6] = { x0, y0, x1, y1, x2, y2 }, w[3] = { w0, w1, w2 }, t[6] = { tx0 * tw, ty0 * th, tx1 * tw, ty1 * th, tx2 * tw, ty2 * th };
-    if (w0 > 0 && w1 > 0 && w2 > 0 && triangle_matrix(v, w, t, m)) pgx_i_matrix(m);
+    (void)tex_width; (void)tex_height;
+    const float x[3] = { x0, x1, x2 }, y[3] = { y0, y1, y2 }, w[3] = { w0, w1, w2 }, u[3] = { tx0, tx1, tx2 }, v[3] = { ty0, ty1, ty2 };
+    texture_matrix(x, y, w, u, v);
+}
+
+void pgx_interpolate_texture(float x0, float y0, float w0, float tx0, float ty0, float x1, float y1, float w1, float tx1, float ty1,
+                             float x2, float y2, float w2, float tx2, float ty2, int tex_width, int tex_height)
+{
+    const float tw = (float)tex_width, th = (float)tex_height;
+    pgx_interpolate_tx_ty(x0, y0, w0, tx0 * tw, ty0 * th, x1, y1, w1, tx1 * tw, ty1 * th, x2, y2, w2, tx2 * tw, ty2 * th, tex_width, tex_height);
 }
 
 /* ------------------------------------------------------------------ transitions */
