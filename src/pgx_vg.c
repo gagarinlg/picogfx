@@ -993,13 +993,6 @@ static void paint_matrix(const pgx_v_paint *q, const float *m, float *r)
     } else pgx_i_copy9(r, pgx_v.has_global ? pgx_v.global : identity);
 }
 
-/* The blend equation leaves the target as it is where the source was scaled down to nothing, and it is linear in between. */
-static bool mixes(int fs, int fd)
-{
-    return (fd == PGX_BF_ONE || fd == PGX_BF_INVSRCALPHA || (fd == PGX_BF_INVSRCCOLOR && fs != PGX_BF_SRCALPHA))
-        && fs != PGX_BF_SRCCOLOR && fs != PGX_BF_INVSRCCOLOR && fs != PGX_BF_INVSRCALPHA;
-}
-
 static bool opaque(const pgx_v_paint *q, float alpha)
 {
     if (alpha * q->opacity < 0.999f) return false;
@@ -1039,7 +1032,9 @@ static bool paint(const pgx_v_paint *q, const float *m, float alpha, painting *p
     if (q->type == PGX_VG_PAINT_COLOR) {
         p->fill = scale_alpha(q->color, pgx_i_minf(1, q->opacity));
         if (alpha < 1) {
-            p->fill = scale_all(p->fill, alpha);                /* of a thin line; the program multiplies by the lower alpha once more */
+            /* of a thin line; the program multiplies by the lower alpha once more */
+            p->fill = scale_all(q->color, alpha);
+            if (q->opacity < 1) p->fill = (p->fill & 0xffffffu) | (scale_alpha(q->color, op) & 0xff000000u);
         } else if (p->premultiply) {
             p->fill = scale_rgb(p->fill);
             p->premultiply = false;
@@ -1047,8 +1042,8 @@ static bool paint(const pgx_v_paint *q, const float *m, float alpha, painting *p
         return true;
     }
     p->texel = true;
-    p->color = scale_alpha(0xff000000u, op);
-    p->modulate = p->color != 0xff000000u;
+    p->color = (uint32_t)pgx_i_round(255 * op) * 0x01010101u;
+    p->modulate = p->color != 0xffffffffu;
     float inv[9], t[9] = { 0, 0, 0, 0, 0, 0.5f, 0, 0, 1 };
     paint_matrix(q, m, inv);
     if (!inverse(inv, inv)) { pgx_v_error(PGX_VG_ERR_NON_INVERTIBLE_MATRIX); return false; }
@@ -1164,9 +1159,9 @@ static bool paint_program(const painting *q, uint8_t rule, int how)
 
         code = CODE_PRELOAD(1, 0, 0);
         if (q->lookup) put(&p, LO_READ_R(2, 0, 0), 0);
-        if (modulate) put(&p, LO_IDLE, modulate);
         if (q->premultiply) put(&p, LO_IDLE, HI(C_MAD, 0, 0, 1, ZERO, 0, A_COPY, 0, 0, 0, 0));
-        put(&p, LO_IDLE, HI_R0);
+        /* The original library multiplies the colour by the opacity as well, but not behind the stencil. */
+        put(&p, LO_IDLE, modulate ? HI(C_MAD, 0, 1, 4, ZERO, 0, A_MUL, 0, 12, 0, 0) : HI_R0);
         run_program(&p, code, 0);
         pgx_i_set(PGX_REG_ROP, q->rop);
         return true;
@@ -2362,6 +2357,10 @@ static bool start_direct(const float *box, const float *m, float grow, const pgx
     if (enter()) return false;
     if (!visible(box, m, grow) || !ready_paint(q) || !paint(q, m, alpha, &p)) { leave(); return false; }
     if (p.lerp) p.rop = (uint32_t)(p.fs | p.fd << 8);           /* the ROP mixes edges with the target whatever the mode */
+    if (pgx_v.blend & PGX_BLOP_SRC_PREMULT && !p.texel) {       /* rounded by the GPU in the original library */
+        if (!(alpha < 1)) p.fill = scale_alpha(q->color, pgx_i_minf(1, q->opacity));
+        p.premultiply = p.fill >> 24 != 255;
+    }
     constants(p.color);
     if (!p.texel) pgx_i_set(PGX_REG_DRAW_COLOR, p.fill);
     paint_program(&p, 0, 0);
@@ -2436,9 +2435,6 @@ static void add_thin(const pgx_v_shape *s, const float *m)
     stroke(s, m, 1);
     pen.thin = pen.placed = false;
 }
-
-/* the ROP alone can do it; otherwise the opacity needs the program that also mixes with the target */
-static bool simple_blend(const pgx_v_paint *q, float alpha) { return q && (q->opacity * alpha > 0.999f || mixes((int)(pgx_v.blend & 15), (int)(pgx_v.blend >> 8 & 15))); }
 
 /* Programs of strokes that need no stencil. The pieces are painted one over the other, and the ROP only smoothes their edges. The colour is
    already multiplied by its alpha if the mode asks for that; like in the original library, that happens again here unless the mode is
@@ -2738,7 +2734,7 @@ static uint32_t draw_shape(const float *box, const float *m, float grow, const p
 
 static bool paints_directly(const float *m, const pgx_v_paint *q, const float *box)
 {
-    if (pgx_v.masking || !affine(m) || !simple_blend(q, 1) || !q || (q->type == PGX_VG_PAINT_GRAD_CONICAL && q->exact)) return false;
+    if (pgx_v.masking || !affine(m) || !q || (q->type == PGX_VG_PAINT_GRAD_CONICAL && q->exact)) return false;
 
     /* no coordinates that would have to be cut */
     const float w = 0.5f * (box[2] - box[0]), h = 0.5f * (box[3] - box[1]), x = box[0] + w, y = box[1] + h;
@@ -2789,6 +2785,11 @@ uint32_t pgx_vg_draw_path_perspective(PGX_VG_PATH_HANDLE path, PGX_VG_PAINT_HAND
 
 /* Outlines of the shapes with their own functions need the stencil only for a translucent colour that would be mixed twice where
    pieces overlap. */
+static bool translucent(const pgx_v_paint *q)
+{
+    return q->opacity < 0.999f || (q->type == PGX_VG_PAINT_COLOR && q->color >> 24 != 255);
+}
+
 static bool strokes_directly(const float *m, const pgx_v_paint *q, const float *box, bool overlaps, bool *thin, float *alpha)
 {
     if (pgx_v.exact_thin || (overlaps && premultiplies(q)) || !paints_directly(m, q, box)) return false;
@@ -2796,7 +2797,10 @@ static bool strokes_directly(const float *m, const pgx_v_paint *q, const float *
     *thin = thin_line_width(m, pgx_v.width, alpha);
     if (!*thin) *alpha = 1;
 
-    const bool clear = q->type == PGX_VG_PAINT_COLOR && q->color >> 24 != 255;
+    /* The original library does not lower the alpha of gradients and textures for thin lines here. */
+    if (q->type != PGX_VG_PAINT_COLOR) *alpha = 1;
+
+    const bool clear = translucent(q);
     return (*thin && !(clear && overlaps && pgx_v.blend & PGX_BLOP_SRC_PREMULT)) || !overlaps || !clear || (pgx_v.blend & 0xf0f) != PGX_BL_SRC_OVER;
 }
 
@@ -2863,7 +2867,7 @@ uint32_t pgx_vg_draw_rect(float x, float y, float w, float h, pgx_matrix3x3_t m,
         shape.w = w;
         shape.h = h;
         shape.width = pgx_v.width;
-        return draw_shape(box, t, 0.5f * shape.width + 1, q, thin ? alpha : 1);
+        return draw_shape(box, t, 0.5f * shape.width + 1, q, thin && ((const pgx_v_paint *)q)->type == PGX_VG_PAINT_COLOR ? alpha : 1);
     }
 
     if (pgx_v.rule == PGX_VG_STROKE && pgx_v.dashes) {
@@ -2969,7 +2973,7 @@ uint32_t pgx_vg_draw_circle(float cx, float cy, float r, pgx_matrix3x3_t m, PGX_
     }
 
     bool thin;
-    const bool clear = q->type == PGX_VG_PAINT_COLOR && q->color >> 24 != 255 && (pgx_v.blend & 0xf0f) == PGX_BL_SRC_OVER;
+    const bool clear = translucent(q) && (pgx_v.blend & 0xf0f) == PGX_BL_SRC_OVER;
     if (pgx_v.rule == PGX_VG_STROKE && !pgx_v.dashes && !clear && strokes_directly(t, q, box, true, &thin, &alpha)) {
         round_shape(SHAPE_CIRCLE, cx, cy, r, r);
         shape.width = pgx_v.width;
