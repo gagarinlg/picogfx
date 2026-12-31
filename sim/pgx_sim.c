@@ -416,6 +416,10 @@ static void line(pt a, pt b, int aa)
         return;
     }
     int x0 = (int)floorf(a.x), y0 = (int)floorf(a.y), x1 = (int)floorf(b.x), y1 = (int)floorf(b.y), dx = abs(x1 - x0), dy = -abs(y1 - y0), e = dx + dy;
+    const int second = y1 < y0 || (y1 == y0 && x1 < x0);
+    gx0 = second ? x1 : x0; gy0 = second ? y1 : y0;
+    if (gx0 < clip_x0) gx0 = clip_x0;
+    if (gy0 < clip_y0) gy0 = clip_y0;
     for (;;) {
         pixel(x0, y0, 16, 0);
         if (x0 == x1 && y0 == y1) break;

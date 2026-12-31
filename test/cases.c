@@ -117,6 +117,31 @@ static void c_gradient(void)
 }
 static void c_gradient_clip(void) { nema_set_clip(30, 25, 60, 70); c_gradient(); }
 
+static void c_gradient_line(void)
+{
+    static const int ends[8][2] = { { 26, 0 }, { 26, 12 }, { 14, 26 }, { 0, 26 }, { -14, 26 }, { -26, 12 }, { -26, 0 }, { -20, -20 } };
+    nema_set_clip(6, 6, 116, 116);
+    nema_set_gradient(250, 10, 30, 255, -4, 3, 7, 2, 2, 6, 0, 0);
+    nema_enable_gradient(1);
+    for (int i = 0; i < 16; i++) {
+        const int x = 30 + 62 * (i & 1) + 3 * (i >> 1), y = 30 + 62 * (i >> 1 & 1);
+        if (i < 8) nema_draw_line(x, y, x + ends[i][0], y + ends[i][1], RED);
+        else nema_draw_line_aa(x - 28, y - 28, x - 28 + 0.5f * ends[i - 8][0], y - 28 + 0.5f * ends[i - 8][1], 1, RED);
+    }
+    nema_draw_circle(64, 64, 20, RED); nema_fill_circle(64, 64, 9, RED); nema_fill_circle_aa(112, 64, 14, RED); nema_raster_stroked_arc_aa(16, 64, 12, 4, 0, 300);
+    nema_enable_gradient(0);
+}
+static void c_tri_flags(void)
+{
+    static const nema_tri_cull_t flags[4] = { NEMA_CULL_NONE, NEMA_CULL_CW, NEMA_CULL_CCW, NEMA_CULL_ALL };
+    for (int i = 0; i < 4; i++) {
+        const int x = 64 * (i & 1), y = 64 * (i >> 1);
+        nema_tri_cull(flags[i]);
+        nema_fill_rect(x + 4, y + 4, 20, 20, RED); nema_fill_triangle(x + 30, y + 4, x + 58, y + 4, x + 58, y + 24, GREEN); nema_fill_circle(x + 16, y + 44, 12, BLUE); nema_draw_line(x + 32, y + 32, x + 60, y + 60, HALF);
+    }
+    nema_tri_cull(NEMA_CULL_NONE);
+}
+
 /* ------------------------------------------------------------------ images */
 static void c_blit(void)
 {
@@ -248,7 +273,7 @@ static void c_text_align(void)
 #include "cases_ext.h"
 const test_case test_cases[] = {
     T(c_clear, 0), T(c_clear_clip, 0), T(c_rects, 0), T(c_rect_blend, 0), T(c_lines, 0), T(c_lines_aa, 40), T(c_tri, 0), T(c_tri_aa, 40), T(c_quad, 0), T(c_quad_aa, 40), T(c_cull, -1),
-    T(c_circles, -1), T(c_circles_aa, 40), T(c_circle_blend, 40), T(c_rounded, 40), T(c_arcs, 40), T(c_arc_wrap, -1), T(c_outline, 40), T(c_strip, 0), T(c_gradient, 6), T(c_gradient_clip, -1),
+    T(c_circles, -1), T(c_circles_aa, 40), T(c_circle_blend, 40), T(c_rounded, 40), T(c_arcs, 40), T(c_arc_wrap, -1), T(c_outline, 40), T(c_strip, 0), T(c_gradient, 6), T(c_gradient_clip, 0), T(c_gradient_line, 0), T(c_tri_flags, 0),
     T(c_blit, 0), T(c_blit_over, 0), T(c_blit_fit, 8), T(c_rot0, 0), T(c_rot1, 0), T(c_rot2, 0), T(c_rot3, 0), T(c_pivot, 40), T(c_blit_tri, 8), T(c_blit_quad, 8), T(c_blit_rounded, -1), T(c_wrap, 0), T(c_formats, 1), T(c_dst565, 0),
     T(b_simple, 0), T(b_add, 0), T(b_xor, 0), T(b_dstover, 0), T(b_srcin, 0), T(b_dstout, 0), T(b_atop, 0), T(b_mul, 0), T(b_const, 0), T(b_recolor, 2), T(b_lut, 0), T(b_stxy, 1), T(b_sttx, 1),
     T(b_noropbl, 1), T(b_noropbl_xor, 1), T(b_noropbl_simple, 1), T(b_dckey, 0), T(b_dckeyneg, 0), T(b_premult, 0), T(b_moda, 0), T(b_forcea, 0), T(b_modrgb, 0), T(b_modrgba, 1), T(b_sckey, 0), T(b_all, -1), T(b_st_mod_pre, -1),

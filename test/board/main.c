@@ -6,6 +6,9 @@
 #ifndef NO_EXAMPLE                      /* too big for the internal memory of the STM32H7S7 */
 #include "../../examples/hello.c"
 #endif
+#ifdef SHOW
+#include "show.h"
+#endif
 #ifndef BENCH_SKIP
 #define BENCH_SKIP 0
 #endif
@@ -27,6 +30,19 @@ __attribute__((section(".boot"), noinline)) void start(void)
     *(volatile uint32_t *)0x46020c08 = (*(volatile uint32_t *)0x46020c08 & 0x0fffffffu) | 1u << 28 | 1u << 23;     /* 24 instead of 4 MHz */
     *(volatile uint32_t *)0x40030400 = 5;                                       /* ICACHE */
 #elif defined(PGX_PORT_STM32H7S7)
+#ifdef SHOW                             /* the firmware of the board was running: stop its DMA and its data cache */
+    *(volatile uint32_t *)0x5c001054 |= 1u << 18;                               /* watchdog stands while the processor is halted */
+    *(volatile uint32_t *)0x58004800 = 0xaaaa;
+    *(volatile uint32_t *)0x5802447c |= 3u;                                     /* HPDMA, DMA2D */
+    *(volatile uint32_t *)0x58024480 |= 1u << 4;                                /* GPDMA */
+    __asm volatile("dsb");
+    *(volatile uint32_t *)0x5802447c &= ~3u;
+    *(volatile uint32_t *)0x58024480 &= ~(1u << 4);
+    for (uint32_t set = 0; set < 256; set++) for (uint32_t way = 0; way < 4; way++) *(volatile uint32_t *)0xe000ef74 = way << 30 | set << 5;
+    __asm volatile("dsb");
+    *(volatile uint32_t *)0xe000ed14 &= ~(1u << 16);
+    __asm volatile("dsb\n isb");
+#endif
     *(volatile uint32_t *)0xe000ef50 = 0;                                       /* empty and enable the instruction cache */
     __asm volatile("dsb\n isb");
     *(volatile uint32_t *)0xe000ed14 |= 1u << 17;
@@ -47,10 +63,16 @@ static void run(void)
     *(volatile uint32_t *)0xe0001000 |= 1;
     if (pgx_init()) { mbox[2] = 0x100 | pgx_get_error(); for (;;) __asm volatile("bkpt 1"); }
     CL = pgx_cl_create_sized(LIST_BYTES);
+#ifdef SHOW
+    show_init();
+#endif
     mbox[1] = 0x1000;
     for (;;) {
         __asm volatile("bkpt 0");                                                /* back to board.py */
         uint32_t r = mbox[0];
+#if defined(SHOW) && defined(PGX_PORT_STM32H7S7)
+        *(volatile uint32_t *)0x58004800 = 0xaaaa;                              /* the watchdog of the firmware */
+#endif
         if (!r) continue;
 #ifndef NO_EXAMPLE
         if (r == 0x2000) { mbox[2] = hello_init() ? 0x200 : 0; hello_draw(30); (void)hello_frame(); }
@@ -80,6 +102,9 @@ static void run(void)
             mbox[4] = *(volatile uint32_t *)0xe0001004 - t;
             mbox[2] = pgx_get_error();
             if (mbox[3]) { pgx_reinit(); CL.submission_id = -1; }
+#ifdef SHOW
+            show_picture(test_mem, test_cases[r - 1].name);
+#endif
         }
         mbox[0] = 0; mbox[1] = r;
     }

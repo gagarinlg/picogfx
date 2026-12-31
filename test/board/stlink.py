@@ -33,6 +33,10 @@ class Board:
         s.cmd('set confirm off', 'set pagination off', 'set architecture ' + ('armv8-m.main' if u5 else 'armv7e-m'), 'set mem inaccessible-by-default off', 'target remote localhost:%d' % port)
         s.cmd('monitor reset')
 
+    def run(s, seconds):
+        """lets the program in the flash run for a while"""
+        s.gdb.stdin.write('continue &\n'); s.gdb.stdin.flush(); time.sleep(seconds); s.cmd('interrupt'); time.sleep(.5)
+
     def cmd(s, *c):
         s.n += 1; mark = '@@%d@@' % s.n; o = ''
         s.gdb.stdin.write('\n'.join(c) + '\necho %s\\n\n' % mark); s.gdb.stdin.flush()
