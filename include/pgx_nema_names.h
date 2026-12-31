@@ -662,6 +662,7 @@
 #define nema_vg_paint_set_grad_linear            pgx_vg_paint_set_grad_linear
 #define nema_vg_paint_set_grad_conical           pgx_vg_paint_set_grad_conical
 #define nema_vg_paint_set_grad_radial            pgx_vg_paint_set_grad_radial
+#define nema_vg_paint_set_grad_conical_exact     pgx_vg_paint_set_grad_conical_exact
 #define nema_vg_paint_set_grad_radial2           pgx_vg_paint_set_grad_radial2
 #define NEMA_VG_GRAD_QUALITY_FASTER              PGX_VG_GRAD_QUALITY_FASTER
 #define NEMA_VG_GRAD_QUALITY_BETTER              PGX_VG_GRAD_QUALITY_BETTER

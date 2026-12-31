@@ -6,14 +6,16 @@
 #include "pgx_internal.h"
 #include "pgx_vg.h"
 
+#define PGX_V_GRAD_MOST 2048    /* colours in the table of a gradient */
 typedef struct {
     int             n;
     float           pos[PGX_VG_PAINT_MAX_GRAD_STOPS];
     pgx_color_var_t col[PGX_VG_PAINT_MAX_GRAD_STOPS];
-    pgx_buffer_t    bos[3];                     /* for 256, 512, 1024 entries, as needed */
+    pgx_buffer_t    bos[4];                     /* for up to 64, 256, 1024 and PGX_V_GRAD_MOST colours, as needed */
     pgx_buffer_t    bo;                         /* the one in use: size colours, then 256 colours in the order for lookups by index */
-    int             want, size;                 /* largest number of entries; entries in use */
-    float           first, span;                /* colour t is at first + span * t */
+    int             size;                       /* number of colours in the table */
+    bool            accurate;                   /* set by pgx_vg_grad_set_accurate() */
+    bool            lookups;                    /* the second table is there */
     bool            changed;                    /* the colours in bo are out of date */
     uint32_t        epoch;                      /* pgx_i.epoch when they were drawn */
 } pgx_v_grad;
@@ -21,6 +23,7 @@ typedef struct {
 typedef struct {
     uint8_t         type, wrap;
     bool            locked;
+    bool            exact;                      /* conical: by the true angle */
     uint32_t        color;
     float           opacity;
     pgx_v_grad     *grad;
@@ -52,6 +55,7 @@ typedef struct {
     bool            exact_thin;
     bool            has_global;
     bool            perspective;        /* use the last row of the matrices */
+    float           last_row[3];        /* of the last one from pgx_v_total(), for paints that are locked to the path */
     float           global[9];
     uint8_t         rule, quality, cap0, cap1, join;
     float           width, miter;
@@ -63,6 +67,7 @@ typedef struct {
     pgx_img_obj_t  *mask;
     float           mask_x, mask_y;
     int             grad_size;
+    bool            grad_accurate;
     uint32_t        blend, error;
     float          *pts;                        /* chords of the part of a path that is being stroked: x, y, 1 = inside a curve */
     int             npts, maxpts;

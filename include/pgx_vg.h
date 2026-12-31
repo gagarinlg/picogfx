@@ -176,7 +176,7 @@ PGX_VG_PAINT_HANDLE pgx_vg_paint_create(void);
 void pgx_vg_paint_destroy(PGX_VG_PAINT_HANDLE paint);
 void pgx_vg_paint_clear(PGX_VG_PAINT_HANDLE paint);
 void pgx_vg_paint_set_type(PGX_VG_PAINT_HANDLE paint, uint8_t type);
-void pgx_vg_paint_lock_tran_to_path(PGX_VG_PAINT_HANDLE paint, int locked);     /* 1 (default): the paint moves with the path */
+void pgx_vg_paint_lock_tran_to_path(PGX_VG_PAINT_HANDLE paint, int locked);     /* 1: the paint moves with the path; 0 (default): only with the global matrix */
 void pgx_vg_paint_set_paint_color(PGX_VG_PAINT_HANDLE paint, uint32_t rgba);
 void pgx_vg_paint_set_opacity(PGX_VG_PAINT_HANDLE paint, float opacity);
 void pgx_vg_paint_set_stroke_width(PGX_VG_PAINT_HANDLE paint, float stroke_width) PGX_OLD("use pgx_vg_stroke_set_width");
@@ -188,6 +188,9 @@ void pgx_vg_paint_set_lut_tex(PGX_VG_PAINT_HANDLE paint, pgx_img_obj_t *lut_pale
 void pgx_vg_paint_set_grad_linear(PGX_VG_PAINT_HANDLE paint, PGX_VG_GRAD_HANDLE grad, float x0, float y0, float x1, float y1, pgx_tex_mode_t sampling_mode);
 void pgx_vg_paint_set_grad_conical(PGX_VG_PAINT_HANDLE paint, PGX_VG_GRAD_HANDLE grad, float cx, float cy, pgx_tex_mode_t sampling_mode);
 void pgx_vg_paint_set_grad_radial(PGX_VG_PAINT_HANDLE paint, PGX_VG_GRAD_HANDLE grad, float x0, float y0, float r, pgx_tex_mode_t sampling_mode);
+/* The colours of the conical gradient follow an approximation of the angle, up to 4 degrees off, and no matrix. The exact one follows the
+   true angle and the matrices, like the other paints. */
+void pgx_vg_paint_set_grad_conical_exact(PGX_VG_PAINT_HANDLE paint, PGX_VG_GRAD_HANDLE grad, float cx, float cy, pgx_tex_mode_t sampling_mode);
 void pgx_vg_paint_set_grad_radial2(PGX_VG_PAINT_HANDLE paint, PGX_VG_GRAD_HANDLE grad, float x0, float y0, float rx, float ry, pgx_tex_mode_t sampling_mode);
 
 #define PGX_VG_GRAD_QUALITY_FASTER  0x00000040U
@@ -196,11 +199,13 @@ void pgx_vg_paint_set_grad_radial2(PGX_VG_PAINT_HANDLE paint, PGX_VG_GRAD_HANDLE
 #define PGX_VG_GRAD_DEFAULT_ALGO    0x00U
 #define PGX_VG_GRAD_ACCURATE_ALGO   0x01U
 #define PGX_VG_GRAD_ALGO_MAX        0x02U
-/* Number of colours that a gradient is divided into, for gradients set from now on; at least 256 are used. */
+/* Number of colours that a gradient is divided into, 2 to 2048, for gradients set from now on (default 64). With PGX_VG_GRAD_ACCURATE_ALGO
+   pgx_vg_grad_set() does the same as pgx_vg_grad_set_accurate(). */
 void pgx_vg_set_grad_quality(uint32_t grad_quality, uint8_t grad_algo);
 PGX_VG_GRAD_HANDLE pgx_vg_grad_create(void);
 void pgx_vg_grad_destroy(PGX_VG_GRAD_HANDLE grad);      /* only after the GPU has finished */
-/* stops: rising from 0 to 1. Both functions copy the values and do the same. */
+/* stops: rising from 0 to 1. Both functions copy the values. The accurate one does not mix the colours beyond a stop, which shows where two
+   stops are at the same place; its first stop has to be at 0 and its last one at 1. */
 void pgx_vg_grad_set(PGX_VG_GRAD_HANDLE grad, int stops_count, float *stops, pgx_color_var_t *colors);
 void pgx_vg_grad_set_accurate(PGX_VG_GRAD_HANDLE grad, int stops_count, const float *stops, const pgx_color_var_t *colors);
 

@@ -88,6 +88,7 @@ static bool gradient(bytes t, pgx_v_paint *q)
 static bool paint(bytes t, pgx_v_paint *q)
 {
     pgx_v_paint_init(q);
+    q->locked = true;
     bytes c = field(t, 1), g = target(t, 2);
     if (c) q->color = u32(c);
     q->opacity = pgx_i_minf(1, pgx_i_maxf(0, number(t, 4, 1)));
