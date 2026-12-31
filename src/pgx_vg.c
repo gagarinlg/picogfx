@@ -2747,6 +2747,13 @@ void pgx_vg_stroke_set_dash_pattern(const float *pattern, size_t n)
     for (size_t i = 0; i < n; i++) if (!(pattern[i] >= 0)) { pgx_v_error(PGX_VG_ERR_INVALID_ARGUMENTS); return; }
     pgx_v.dash = pattern;
     pgx_v.dashes = n & ~(size_t)1;
+
+    /* A single length is that of the dashes and of the gaps. */
+    if (n == 1) {
+        pgx_v.dash_pair[0] = pgx_v.dash_pair[1] = pattern[0];
+        pgx_v.dash = pgx_v.dash_pair;
+        pgx_v.dashes = 2;
+    }
 }
 void pgx_vg_stroke_set_dash_phase(float phase) { pgx_v.dash_phase = phase; }
 void pgx_vg_stroke_reset_dash_phase(uint8_t enable) { pgx_v.dash_reset = enable != 0; }

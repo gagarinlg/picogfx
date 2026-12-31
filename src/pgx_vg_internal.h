@@ -60,6 +60,7 @@ typedef struct {
     uint8_t         rule, quality, cap0, cap1, join;
     float           width, miter;
     const float    *dash;
+    float dash_pair[2];                /* a pattern of a single length */
     size_t          dashes;
     float           dash_phase;
     bool            dash_reset;
