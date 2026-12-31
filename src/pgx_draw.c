@@ -103,10 +103,18 @@ static void level(tower *t, float y, float x, bool last)
     t->y = y; t->x = x; t->begun = true;
     if (!begun || !(y > y0)) return;
     if (y < t->lo || y0 > t->hi) { t->part = 0; t->start = 0; return; }
-    const float v[8] = { t->cx - x0, y0, t->cx - x, y, t->cx + x, y, t->cx + x0, y0 };
     const int i = t->part++;
-    strip(v, i, t->sides | (i ? 0 : t->start) | (!last || !t->end ? 0 : i & 1 && !pgx_i.gradient ? E3 : E1));
+    const bool odd = i & 1, linked = i && !pgx_i.gradient;
+    const uint32_t aa = t->sides | t->start | (!last || !t->end ? 0 : odd && linked ? E3 : E1);
     t->start = 0;
+    if (linked) {
+        uint32_t *p = pgx_i_room(10);
+        if (p) pgx_i_end(pgx_i_strip_words(p, odd, t->cx - x, y, t->cx + x, y, PGX_DRAW_QUAD | aa));
+        return;
+    }
+
+    const float v[8] = { t->cx - x0, y0, t->cx - x, y, t->cx + x, y, t->cx + x0, y0 };
+    pgx_i_quad(v, aa);
 }
 
 static void round_shape(float x0, float y0, float x1, float y1, float r, int smooth)
@@ -192,7 +200,25 @@ static void arc(float x, float y, float r, float w, float from, float to, int sm
     const float ce = span >= 360.0f ? cf : pgx_cos(to), se = span >= 360.0f ? sf : pgx_sin(to);
     const float box[4] = { (float)pgx_i.clip[0] - 1, (float)pgx_i.clip[1] - 1, (float)pgx_i.clip[2] + 1, (float)pgx_i.clip[3] + 1 };
     const bool whole = x - ro >= box[0] && y - ro >= box[1] && x + ro <= box[2] && y + ro <= box[3], composed = pgx_i_compose(x - ro, y - ro);
-    for (int i = 1, part = 0; i <= n; i++) {                       /* part: number of the quad in its strip */
+    int i = 1, part = 0;                                        /* part: number of the quad in its strip */
+    if (whole && ri > 0.01f && !pgx_i.gradient && n > 1) {      /* most frequent: a strip without interruption */
+        const uint32_t sides = smooth ? E0 | E2 : 0;
+        float c1 = c0 * cd - s0 * sd, s1 = s0 * cd + c0 * sd;
+        const float v[8] = { x + ro * c0, y + ro * s0, x + ro * c1, y + ro * s1, x + ri * c1, y + ri * s1, x + ri * c0, y + ri * s0 };
+        pgx_i_quad(v, sides | (first ? E3 : 0));
+
+        for (i = 2; i <= n; i++) {
+            const bool odd = !(i & 1);
+            c0 = c1; s0 = s1;
+            c1 = i == n ? ce : c0 * cd - s0 * sd;
+            s1 = i == n ? se : s0 * cd + c0 * sd;
+            uint32_t *p = pgx_i_room(10);
+            if (!p) break;
+            pgx_i_end(pgx_i_strip_words(p, odd, x + ro * c1, y + ro * s1, x + ri * c1, y + ri * s1, PGX_DRAW_QUAD | sides | (i < n || !last ? 0 : odd ? E3 : E1)));
+        }
+        i = n + 1;
+    }
+    for (; i <= n; i++) {
         float c1 = i == n ? ce : c0 * cd - s0 * sd, s1 = i == n ? se : s0 * cd + c0 * sd;
         const float v[8] = { x + ro * c0, y + ro * s0, x + ro * c1, y + ro * s1, x + ri * c1, y + ri * s1, x + ri * c0, y + ri * s0 };
         c0 = c1; s0 = s1;
@@ -410,36 +436,56 @@ void pgx_fill_rect_f(float x, float y, float w, float h, uint32_t c) { pgx_set_r
 void pgx_fill_quad(int x0, int y0, int x1, int y1, int x2, int y2, int x3, int y3, uint32_t c) { pgx_set_raster_color(c); pgx_raster_quad(x0, y0, x1, y1, x2, y2, x3, y3); }
 void pgx_fill_quad_f(float x0, float y0, float x1, float y1, float x2, float y2, float x3, float y3, uint32_t c) { pgx_set_raster_color(c); pgx_raster_quad_f(x0, y0, x1, y1, x2, y2, x3, y3); }
 
-/* Triangles that share corners: a corner that a register holds already is not written again. */
+/* The direction of the corners, > 0: clockwise on the screen. Triangles without area are left out as well. */
+static bool shown(const float *a, const float *b, const float *c, bool turned)
+{
+    float area = (b[0] - a[0]) * (c[1] - a[1]) - (c[0] - a[0]) * (b[1] - a[1]);
+    if (turned) area = -area;
+
+    return area != 0 && !(area > 0 && pgx_i.cull & PGX_CULL_CW) && !(area < 0 && pgx_i.cull & PGX_CULL_CCW);
+}
+
+/* Every triangle takes over two corners from the one before, which stay in the registers. */
+static void linked_triangles(const float *v, int n, int stride, bool fan)
+{
+    if (pgx_i.lost) pgx_i_restore(~PGX_LOST_GRAD);
+    const uint32_t cmd = PGX_DRAW_TRIANGLE | pgx_i.aa;
+    uint32_t *p = pgx_i_room(8);
+    if (!p) return;
+    pgx_i_end(pgx_i_vertex(pgx_i_vertex(p, 0, v), 1, v + stride));
+
+    const float *a = v, *b = v + stride;
+    for (int i = 2, slot = 2; i < n; i++) {
+        const float *c = b + stride;
+        p = pgx_i_room(6);
+        if (!p) return;
+        p = pgx_i_vertex(p, slot, c);
+        if (shown(a, b, c, !fan && i & 1)) pgx_i_put(&p, PGX_CMD_HOLD | PGX_REG_DRAW_CMD, cmd);
+        pgx_i_end(p);
+
+        if (fan) slot = 3 - slot;                               /* the common corner stays in 0 */
+        else { slot = slot == 2 ? 0 : slot + 1; a = b; }
+        b = c;
+    }
+}
+
 static void triangles(const float *v, int n, int stride, bool fan)
 {
     const uint32_t aa = pgx_i.aa;
-    const bool plain = !pgx_i.gradient && (!aa || (aa & E0 && aa & E1 && aa & (E2 | E3)));      /* else it matters which corner is the first */
-    int held[3] = { -1, -1, -1 };
+    if (n < 3) return;
+    if (!pgx_i.gradient && (!aa || (aa & E0 && aa & E1 && aa & (E2 | E3)))) {
+        linked_triangles(v, n, stride, fan);
+        return;
+    }
+
+    /* here it matters which corner is the first */
     float low[2] = { 1e9f, 1e9f };
     if (pgx_i.gradient) for (int i = 0; i < n; i++) { low[0] = pgx_i_minf(low[0], v[i * stride]); low[1] = pgx_i_minf(low[1], v[i * stride + 1]); }
     const bool composed = pgx_i_compose(low[0], low[1]);
-    if (plain && pgx_i.lost) pgx_i_restore(~PGX_LOST_GRAD);
     for (int i = 2; i < n; i++) {
-        const int k[3] = { fan ? 0 : i - 2, i - 1, i };
-        const float *a = v + k[0] * stride, *b = v + k[1] * stride, *c = v + k[2] * stride;
-        const bool turned = !fan && i & 1;                      /* keep the direction */
-        if (!plain) {
-            if (turned) pgx_raster_triangle_f(b[0], b[1], a[0], a[1], c[0], c[1]);
-            else pgx_raster_triangle_f(a[0], a[1], b[0], b[1], c[0], c[1]);
-            continue;
-        }
-        float area = (b[0] - a[0]) * (c[1] - a[1]) - (c[0] - a[0]) * (b[1] - a[1]);
-        if (turned) area = -area;
-        if (area == 0 || (area > 0 && pgx_i.cull & PGX_CULL_CW) || (area < 0 && pgx_i.cull & PGX_CULL_CCW)) continue;
-        uint32_t *p = pgx_i_room(14);
-        if (!p) return;
-        for (int j = 0; j < 3; j++) {
-            const int slot = !fan ? k[j] % 3 : j ? 1 + (k[j] & 1) : 0;
-            if (held[slot] != k[j]) { p = pgx_i_vertex(p, slot, v + k[j] * stride); held[slot] = k[j]; }
-        }
-        pgx_i_put(&p, PGX_CMD_HOLD | PGX_REG_DRAW_CMD, PGX_DRAW_TRIANGLE | aa);
-        pgx_i_end(p);
+        const float *a = fan ? v : v + (i - 2) * stride, *b = v + (i - 1) * stride, *c = v + i * stride;
+        if (!fan && i & 1) pgx_raster_triangle_f(b[0], b[1], a[0], a[1], c[0], c[1]);           /* keep the direction */
+        else pgx_raster_triangle_f(a[0], a[1], b[0], b[1], c[0], c[1]);
     }
     pgx_i_composed(composed);
 }

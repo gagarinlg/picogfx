@@ -62,30 +62,59 @@ void pgx_blit_rotate_pivot(float cx, float cy, float px, float py, float degrees
     pgx_i_quad(v, pgx_i.aa);
 }
 
-/* Matrix for a triangle: attribute / w and 1 / w are linear on the screen. t: attribute pairs, w: per vertex. */
+/* A value that is linear on the screen, a x + b y + c, from its values at the corners of a triangle */
+typedef struct { float x0, y0, ax, ay, bx, by; } plane;
+
+static bool plane_of(const float *v, plane *p)
+{
+    const float x1 = v[2] - v[0], y1 = v[3] - v[1], x2 = v[4] - v[0], y2 = v[5] - v[1], det = x1 * y2 - x2 * y1;
+    if (!(fabsf(det) > 1e-6f)) return false;
+
+    const float k = 1.0f / det;
+    p->x0 = v[0];    p->y0 = v[1];
+    p->ax = y2 * k;  p->ay = -y1 * k;                           /* by the differences to the first corner */
+    p->bx = -x2 * k; p->by = x1 * k;
+
+    return true;
+}
+
+PGX_INLINE void linear(const plane *p, float f0, float f1, float f2, float *m)
+{
+    const float d1 = f1 - f0, d2 = f2 - f0, a = d1 * p->ax + d2 * p->ay, b = d1 * p->bx + d2 * p->by;
+    m[0] = a;
+    m[1] = b;
+    m[2] = f0 - a * p->x0 - b * p->y0;
+}
+
+/* Matrix for a triangle: attribute / w and 1 / w are linear. t: attribute pairs, w: per vertex. */
 static bool triangle_matrix(const float *v, const float *w, const float *t, float m[9])
 {
-    float x1 = v[2] - v[0], y1 = v[3] - v[1], x2 = v[4] - v[0], y2 = v[5] - v[1], det = x1 * y2 - x2 * y1;
-    if (!(fabsf(det) > 1e-6f)) return false;
-    det = 1.0f / det;
-    for (int r = 0; r < 3; r++) {
-        float f[3];
-        for (int i = 0; i < 3; i++) f[i] = (r < 2 ? t[2 * i + r] : 1.0f) / w[i];
-        float d1 = f[1] - f[0], d2 = f[2] - f[0], a = (d1 * y2 - d2 * y1) * det, b = (d2 * x1 - d1 * x2) * det;
-        m[3 * r] = a;
-        m[3 * r + 1] = b;
-        m[3 * r + 2] = f[0] - a * v[0] - b * v[1];
+    plane p;
+    if (!plane_of(v, &p)) return false;
+
+    if (w[0] == w[1] && w[1] == w[2]) {                         /* no perspective */
+        linear(&p, t[0], t[2], t[4], m);
+        linear(&p, t[1], t[3], t[5], m + 3);
+        m[6] = m[7] = 0;
+        m[8] = 1;
+        return true;
     }
+
+    const float k0 = 1.0f / w[0], k1 = 1.0f / w[1], k2 = 1.0f / w[2];
+    linear(&p, t[0] * k0, t[2] * k1, t[4] * k2, m);
+    linear(&p, t[1] * k0, t[3] * k1, t[5] * k2, m + 3);
+    linear(&p, k0, k1, k2, m + 6);
+
     return true;
 }
 
 void pgx_blit_tri_uv(float dx0, float dy0, float dw0, float dx1, float dy1, float dw1, float dx2, float dy2, float dw2, float sx0, float sy0, float sx1, float sy1, float sx2, float sy2)
 {
-    const float v[6] = { dx0, dy0, dx1, dy1, dx2, dy2 }, t[6] = { sx0, sy0, sx1, sy1, sx2, sy2 };
-    float w[3] = { dw0, dw1, dw2 }, m[9];
+    const float v[6] = { dx0, dy0, dx1, dy1, dx2, dy2 }, t[6] = { sx0, sy0, sx1, sy1, sx2, sy2 }, w[3] = { dw0, dw1, dw2 };
+    float m[9];
     if (!(dw0 > 0 && dw1 > 0 && dw2 > 0)) return;
-    if (dw0 == dw1 && dw1 == dw2) w[0] = w[1] = w[2] = 1.0f;                    /* the last row becomes exactly 0, 0, 1 */
     if (!triangle_matrix(v, w, t, m)) return;
+
     pgx_i_matrix(m);
     pgx_raster_triangle_f(dx0, dy0, dx1, dy1, dx2, dy2);
 }
@@ -131,9 +160,16 @@ void pgx_interpolate_rect_colors(int x0, int y0, int w, int h, pgx_color_var_t *
 
 void pgx_interpolate_tri_colors(float x0, float y0, float x1, float y1, float x2, float y2, pgx_color_var_t *c0, pgx_color_var_t *c1, pgx_color_var_t *c2)
 {
-    const float v[6] = { x0, y0, x1, y1, x2, y2 }, w[3] = { 1, 1, 1 }, t[6] = { c0->r, c0->g, c1->r, c1->g, c2->r, c2->g }, s[6] = { c0->b, c0->a, c1->b, c1->a, c2->b, c2->a };
-    float m[9], n[9];
-    if (!triangle_matrix(v, w, t, m) || !triangle_matrix(v, w, s, n)) return;
+    const float v[6] = { x0, y0, x1, y1, x2, y2 };
+    float m[6], n[6];
+    plane p;
+    if (!plane_of(v, &p)) return;
+
+    linear(&p, c0->r, c1->r, c2->r, m);
+    linear(&p, c0->g, c1->g, c2->g, m + 3);
+    linear(&p, c0->b, c1->b, c2->b, n);
+    linear(&p, c0->a, c1->a, c2->a, n + 3);
+
     int top = y1 < y0 || (y1 == y0 && x1 < x0) ? 1 : 0;
     if (y2 < v[2 * top + 1] || (y2 == v[2 * top + 1] && x2 < v[2 * top])) top = 2;
     float x = (float)pgx_i_floor(v[2 * top]) + 0.5f, y = (float)pgx_i_floor(v[2 * top + 1]) + 0.5f;     /* centre of the pixel where the core starts */
@@ -144,9 +180,13 @@ void pgx_interpolate_tri_colors(float x0, float y0, float x1, float y1, float x2
 
 void pgx_interpolate_tri_depth(float x0, float y0, float z0, float x1, float y1, float z1, float x2, float y2, float z2)
 {
-    const float v[6] = { x0, y0, x1, y1, x2, y2 }, w[3] = { 1, 1, 1 }, t[6] = { z0, 0, z1, 0, z2, 0 };
-    float m[9];
-    if (triangle_matrix(v, w, t, m)) pgx_set_depth(m[0] * x0 + m[1] * y0 + m[2], m[0], m[1]);
+    const float v[6] = { x0, y0, x1, y1, x2, y2 };
+    float m[3];
+    plane p;
+    if (!plane_of(v, &p)) return;
+
+    linear(&p, z0, z1, z2, m);
+    pgx_set_depth(m[0] * x0 + m[1] * y0 + m[2], m[0], m[1]);
 }
 
 void pgx_interpolate_tx_ty(float x0, float y0, float w0, float tx0, float ty0, float x1, float y1, float w1, float tx1, float ty1,

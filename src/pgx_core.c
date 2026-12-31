@@ -261,11 +261,34 @@ void pgx_i_forget(void)
     pgx_i.imem_known = 0;
     pgx_i.imem_next = 0;
     pgx_i.epoch++;
+
+    if (!pgx_i.bent) {
+        uint32_t *row = &pgx_i.shadow[PGX_REG_MATRIX(6) / 4];
+        row[0] = row[1] = 0;
+        row[2] = 0x3f800000u;
+        pgx_i.known[PGX_REG_MATRIX(6) / 128] |= 3u << (PGX_REG_MATRIX(6) / 4 & 31);
+        pgx_i.known[PGX_REG_MATRIX(8) / 128] |= 1u << (PGX_REG_MATRIX(8) / 4 & 31);
+    }
+}
+
+static void settle_matrix(void)
+{
+    uint32_t *p = pgx_i_room(6);
+    if (!p) return;
+    pgx_i_put(&p, PGX_REG_MATRIX(6), 0);
+    pgx_i_put(&p, PGX_REG_MATRIX(7), 0);
+    pgx_i_put(&p, PGX_REG_MATRIX(8), 0x3f800000u);
+    pgx_i_end(p);
+
+    pgx_i.bent = false;
+    pgx_i.shadow[PGX_REG_MATRIX(6) / 4] = pgx_i.shadow[PGX_REG_MATRIX(7) / 4] = 0;
+    pgx_i.shadow[PGX_REG_MATRIX(8) / 4] = 0x3f800000u;
 }
 
 void pgx_i_settle(void)
 {
     static const pgx_word plain = PGX_I_PLAIN;
+    if (pgx_i.bent) settle_matrix();
     if (!pgx_i.no_plain) return;
 
     uint32_t *p = pgx_i_room(6);
@@ -359,6 +382,7 @@ static void observe(uint32_t reg, uint32_t value)
         pgx_i.no_plain = true;
         return;
     }
+    if (r >= PGX_REG_MATRIX(6) && r <= PGX_REG_MATRIX(8)) pgx_i.bent = true;
     if (r < PGX_SHADOW && pgx_i_filtered(r)) pgx_i_note(r, value);
 }
 
@@ -444,7 +468,7 @@ void pgx_cl_rewind(pgx_cmdlist_t *cl)
         for (pgx_cmdlist_t *p = cl; p; p = p->next) { p->offset = 0; p->size = p->bo.size / 8 * 2; p->flags &= ~PGX_CL_FULL; }
     }
     if (pgx_i.root == cl) {
-        pgx_i.no_plain = false;                                 /* the command that would have overwritten it is gone */
+        pgx_i.no_plain = pgx_i.bent = false;                    /* the commands that would have caused it are gone */
         bind(cl);
     }
 }
@@ -463,7 +487,7 @@ void pgx_i_close(pgx_cmdlist_t *cl)
 static void submit_list(pgx_cmdlist_t *cl, int irq)
 {
     if (!cl || !cl->bo.base_virt) { pgx_i_error(PGX_ERR_INVALID_CL); return; }
-    if (pgx_i.no_plain && pgx_i.root == cl) pgx_i_settle();
+    if ((pgx_i.no_plain || pgx_i.bent) && pgx_i.root == cl) pgx_i_settle();
     if (cl->flags & PGX_CL_CIRCULAR) circular_submit(cl, irq);
     else if (cl->offset > 0) {
         pgx_i_close(cl);
@@ -517,7 +541,7 @@ int pgx_i_program(const pgx_word *w, int n)
     if (n > size) return -1;
 
     if (n == 1 && w->lo == plain.lo && w->hi == plain.hi) {
-        pgx_i_settle();
+        if (pgx_i.no_plain) pgx_i_settle();
         return (int)PGX_I_PLAIN_AT;
     }
 

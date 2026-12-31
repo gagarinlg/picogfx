@@ -65,11 +65,17 @@ uint32_t pgx_premultiply_rgba(uint32_t c)
 /* ------------------------------------------------------------------ textures */
 void pgx_i_tex_regs(int unit, const pgx_i_tex *t)
 {
-    const uint32_t v[3] = { t->base, t->format << 24 | (t->mode & 0xffu) << 16 | ((uint32_t)t->stride & 0xffffu), pgx_i_yx(t->w, t->h) };
-    uint32_t *p = pgx_i_room(6), *s = &pgx_i.shadow[4 * unit], reg = PGX_REG_TEX_BASE(unit), known = pgx_i.known[0] >> 4 * unit;
+    const uint32_t base = t->base, layout = t->format << 24 | (t->mode & 0xffu) << 16 | ((uint32_t)t->stride & 0xffffu), size = pgx_i_yx(t->w, t->h);
+    const uint32_t reg = PGX_REG_TEX_BASE(unit), bits = 7u << 4 * unit;
+    uint32_t *p = pgx_i_room(6), *s = &pgx_i.shadow[4 * unit];
     if (!p) return;
-    for (int i = 0; i < 3; i++) if (!(known >> i & 1u) || s[i] != v[i]) { s[i] = v[i]; pgx_i_put(&p, reg + 4u * (uint32_t)i, v[i]); }
-    pgx_i.known[0] |= 7u << 4 * unit;
+
+    const bool all = (pgx_i.known[0] & bits) != bits;
+    if (all || s[0] != base)   { s[0] = base;   p[0] = reg;     p[1] = base;   p += 2; }
+    if (all || s[1] != layout) { s[1] = layout; p[0] = reg + 4; p[1] = layout; p += 2; }
+    if (all || s[2] != size)   { s[2] = size;   p[0] = reg + 8; p[1] = size;   p += 2; }
+
+    pgx_i.known[0] |= bits;
     pgx_i_end(p);
 }
 
@@ -196,7 +202,7 @@ loaded:
 static void general_blend(uint32_t mode, pgx_tex_t dst_tex, pgx_tex_t fg, pgx_tex_t bg);
 void pgx_set_blend(uint32_t mode, pgx_tex_t dst_tex, pgx_tex_t fg, pgx_tex_t bg)
 {
-    if (mode & ~0xf0fu || pgx_i.overdraw || (bg != PGX_NOTEX && (mode >> 8 != PGX_BF_ZERO || of_target(mode & 15u)))) general_blend(mode, dst_tex, fg, bg);
+    if (mode & ~(0xf0fu | PGX_BLOP_DST_CKEY | PGX_BLOP_DST_CKEY_NEG) || pgx_i.overdraw || (bg != PGX_NOTEX && (mode >> 8 != PGX_BF_ZERO || of_target(mode & 15u)))) general_blend(mode, dst_tex, fg, bg);
     else plain_blend(mode, LO_OUT | (uint32_t)(dst_tex > 0 ? dst_tex : 0) << 7, fg);
 }
 
@@ -365,18 +371,20 @@ static void gradient_part(uint32_t reg, uint32_t step, const float *v)
 
 void pgx_set_gradient(float r_init, float g_init, float b_init, float a_init, float r_dx, float r_dy, float g_dx, float g_dy, float b_dx, float b_dy, float a_dx, float a_dy)
 {
-    const float g[3][4] = { { r_init, g_init, b_init, a_init }, { r_dx, g_dx, b_dx, a_dx }, { r_dy, g_dy, b_dy, a_dy } };
-    uint32_t *p = pgx_i_room(24);
     const bool later = pgx_i.clip[0] > 0 || pgx_i.clip[1] > 0;  /* pgx_i_gradient() probably has to write another start */
-    for (int i = 0; i < 3; i++) for (int c = 0; c < 4; c++) pgx_i.grad[i][c] = g[i][c];
-    pgx_i.lost = (pgx_i.lost & ~PGX_LOST_GRAD) | (later ? PGX_LOST_GRAD_START : 0);
-    if (!p) return;
-    for (uint32_t c = 0; c < 4; c++) {
-        if (!later) pgx_i_put(&p, PGX_REG_GRAD_START(c), pgx_i_fx(g[0][c]));
-        pgx_i_put(&p, PGX_REG_GRAD_DX(c), pgx_i_fx(g[1][c]));
-        pgx_i_put(&p, PGX_REG_GRAD_DY(c), pgx_i_fx(g[2][c]));
-    }
-    pgx_i_end(p);
+    uint32_t *p = pgx_i_room(24);
+    pgx_i.lost = (pgx_i.lost & ~PGX_LOST_GRAD) | (!p ? PGX_LOST_GRAD : later ? PGX_LOST_GRAD_START : 0);
+
+#define VALUE(i, c, reg, v) pgx_i.grad[i][c] = v; if (p) pgx_i_put(&p, reg(c), pgx_i_fx(v));
+#define START(c, v) pgx_i.grad[0][c] = v; if (p && !later) pgx_i_put(&p, PGX_REG_GRAD_START(c), pgx_i_fx(v));
+    START(0, r_init) VALUE(1, 0, PGX_REG_GRAD_DX, r_dx) VALUE(2, 0, PGX_REG_GRAD_DY, r_dy)
+    START(1, g_init) VALUE(1, 1, PGX_REG_GRAD_DX, g_dx) VALUE(2, 1, PGX_REG_GRAD_DY, g_dy)
+    START(2, b_init) VALUE(1, 2, PGX_REG_GRAD_DX, b_dx) VALUE(2, 2, PGX_REG_GRAD_DY, b_dy)
+    START(3, a_init) VALUE(1, 3, PGX_REG_GRAD_DX, a_dx) VALUE(2, 3, PGX_REG_GRAD_DY, a_dy)
+#undef START
+#undef VALUE
+
+    if (p) pgx_i_end(p);
 }
 
 /* The core counts from the first corner that is left after clipping (7.4). x, y: first pixel of what is drawn next. */
@@ -449,17 +457,23 @@ void pgx_i_matrix(const float m[9])
     (void)t;
 #endif
     if (!((b[0] ^ 0x3f800000u) | (b[4] ^ 0x3f800000u) | (b[8] ^ 0x3f800000u) | ((b[1] | b[3] | b[6] | b[7]) << 1))) { pgx_i_translate(m[2], m[5]); return; }
-    uint32_t *p = pgx_i_room(22), *s = &pgx_i.shadow[PGX_REG_MATRIX(0) / 4], reg = PGX_REG_MATRIX(0);
+    uint32_t *p = pgx_i_room(22), *s = &pgx_i.shadow[PGX_REG_MATRIX(0) / 4];
     if (!p) return;
+
     /* MM00 to MM21 are the bits 24 to 31 of one word, MM22 is bit 0 of the next one */
-    uint32_t known = pgx_i.known[PGX_REG_MATRIX(0) / 128] >> 24 | (pgx_i.known[PGX_REG_MATRIX(8) / 128] & 1u) << 8;
+    const uint32_t known = pgx_i.known[PGX_REG_MATRIX(0) / 128] >> 24 | (pgx_i.known[PGX_REG_MATRIX(8) / 128] & 1u) << 8;
     if (pgx_i_after_mm12(p)) { pgx_i_drop(PGX_REG_MATMULT); pgx_i_keep(&p, PGX_REG_MATMULT, 0); }
-    for (int i = 0; i < 9; i++, reg += 4, known >>= 1) {
-        const uint32_t v = b[i];
-        if (known & 1u && s[i] == v) continue;
-        s[i] = v;
-        pgx_i_put(&p, reg, v);
+
+#define ELEMENT(i) if (!(known >> (i) & 1u) || s[i] != b[i]) { s[i] = b[i]; p[0] = PGX_REG_MATRIX(i); p[1] = b[i]; p += 2; }
+    ELEMENT(0) ELEMENT(1) ELEMENT(2)
+    ELEMENT(3) ELEMENT(4) ELEMENT(5)
+    const uint32_t bent = ((b[6] | b[7]) << 1) | (b[8] ^ 0x3f800000u);
+    if (bent || (known & 0x1c0u) != 0x1c0u || pgx_i.bent) {
+        ELEMENT(6) ELEMENT(7) ELEMENT(8)
+        pgx_i.bent = bent != 0;
     }
+#undef ELEMENT
+
     pgx_i.known[PGX_REG_MATRIX(0) / 128] |= 0xff000000u;
     pgx_i.known[PGX_REG_MATRIX(8) / 128] |= 1u;
     pgx_i_keep(&p, PGX_REG_MATMULT, 0);                         /* last, since writing MM00 changes it */

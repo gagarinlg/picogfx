@@ -46,6 +46,7 @@ typedef struct {
     uint32_t  imem_known;
     int       imem_next;
     bool      no_plain;                 /* a program of full length has overwritten the resident word */
+    bool      bent;                     /* the last row of the matrix is not 0, 0, 1 */
 
     uint32_t  lost;
     pgx_i_tex tex[4];
@@ -92,7 +93,7 @@ void      pgx_i_set_any(uint32_t reg, uint32_t value);          /* pgx_i_set(): 
 int       pgx_i_done(int32_t id);
 void      pgx_i_close(pgx_cmdlist_t *cl);                       /* finish the lengths of a grown list */
 void      pgx_i_factor(uint32_t f, int s, int d, int *colour, int *alpha);      /* pgx_state.c */
-void      pgx_i_settle(void);                                   /* bring the resident word back */
+void      pgx_i_settle(void);                                   /* bring back what every list finds and leaves behind: the resident word, the last row of the matrix */
 int       pgx_i_program(const pgx_word *w, int n);              /* load if necessary, returns the address */
 void      pgx_i_code(uint32_t ptr);                             /* CODEPTR, both of them if there are two */
 void      pgx_i_restore(uint32_t what);                         /* give back state in "lost" */
@@ -257,6 +258,19 @@ PGX_INLINE uint32_t *pgx_i_vertex(uint32_t *p, int i, const float *v)
     p[0] = PGX_REG_VERTEX_X(i); p[1] = pgx_i_fx(v[0]);
     p[2] = PGX_REG_VERTEX_Y(i); p[3] = pgx_i_fx(v[1]);
     return p + 4;
+}
+/* The new end of the next quad of a strip, see pgx_i_strip(); 10 words. a, b: corners on the side of corner 0 and on the other side */
+PGX_INLINE uint32_t *pgx_i_strip_words(uint32_t *p, bool odd, float ax, float ay, float bx, float by, uint32_t cmd)
+{
+    const uint32_t step = odd ? 0x10u : 0, a = PGX_REG_VERTEX_X(1) - step, b = PGX_REG_VERTEX_X(2) + step;
+    p[0] = a;      p[1] = pgx_i_fx(ax);
+    p[2] = a + 4;  p[3] = pgx_i_fx(ay);
+    p[4] = b;      p[5] = pgx_i_fx(bx);
+    p[6] = b + 4;  p[7] = pgx_i_fx(by);
+    p[8] = PGX_CMD_HOLD | PGX_REG_DRAW_CMD;
+    p[9] = cmd;
+
+    return p + 10;
 }
 static inline int pgx_i_min(int a, int b) { return a < b ? a : b; }
 static inline int pgx_i_max(int a, int b) { return a > b ? a : b; }
