@@ -178,7 +178,7 @@ typedef struct pgx_img_obj_t_ {
     pgx_buffer_t bo;
     uint16_t     w, h;
     int          stride;                /* bytes per line; negative = calculated */
-    uint32_t     color;                 /* r, g, b of alpha-only formats */
+    uint32_t     color;                 /* not used, see pgx_set_tex_color() */
     uint8_t      format;
     uint8_t      sampling_mode;
 } pgx_img_obj_t;

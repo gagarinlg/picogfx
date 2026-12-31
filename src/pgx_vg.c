@@ -1020,7 +1020,7 @@ static bool paint(const pgx_v_paint *q, const float *m, float alpha, painting *p
             p->lookup = true;
             pgx_i_tex_regs(2, &c);
         }
-        pgx_i_set(PGX_REG_TEX_COLOR, a->color);
+        pgx_i_set(PGX_REG_TEX_COLOR, pgx_i.tex_color);          /* a->color is not used by the original library either */
         pgx_i_tex_regs(1, &x);
         if (!inverse(q->tm, t)) { pgx_v_error(PGX_VG_ERR_NON_INVERTIBLE_MATRIX); return false; }
     } else {
