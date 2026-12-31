@@ -860,20 +860,23 @@ static void bind_coverages(void)
 typedef struct {
     bool     texel, lookup;     /* r0 comes from texture 1; and is an index into texture 2 */
     bool     premultiply;
-    bool     scale;             /* coverage has to multiply r, g, b too */
-    bool     lerp;              /* the program mixes with the target, since the ROP cannot */
+    bool     lerp;              /* the program blends, then mixes the result with the target according to the coverage */
+    bool     modulate;          /* multiply alpha by that of the constant */
     bool     sectors;           /* conical */
-    uint32_t color;             /* for the constant: opacity in alpha if texel or lerp */
+    uint32_t color;             /* for the constant: opacity in alpha if texel */
     uint32_t fill;              /* DRAW_COLOR if not texel */
     uint32_t rop;
     int      fs, fd;
 } painting;
 
-static uint32_t scale_color(uint32_t c, float rgb, float a)
+static uint32_t scale_alpha(uint32_t c, float a) { return (uint32_t)pgx_i_round((float)(c >> 24) * a) << 24 | (c & 0xffffffu); }
+static uint32_t scale_rgb(uint32_t c)
 {
-    if (rgb == 1 && a == 1) return c;
-    uint32_t r = (uint32_t)pgx_i_round((float)(c >> 24) * a) << 24;
-    for (int i = 0; i < 24; i += 8) r |= (uint32_t)pgx_i_round((float)(c >> i & 255) * rgb) << i;
+    const uint32_t a = c >> 24;
+    uint32_t r = c & 0xff000000u;
+
+    for (int i = 0; i < 24; i += 8) r |= (c >> i & 255) * a / 255 << i;
+
     return r;
 }
 
@@ -900,24 +903,26 @@ static bool paint(const pgx_v_paint *q, const float *m, float alpha, painting *p
     uint32_t mode = pgx_v.blend;
     p->fs = (int)(mode & 15);
     p->fd = (int)(mode >> 8 & 15);
-    if (p->fs == PGX_BF_ONE && p->fd == PGX_BF_ZERO && opaque(q, alpha)) p->fd = PGX_BF_INVSRCALPHA;
+    if ((p->fs == PGX_BF_ONE || p->fs == PGX_BF_SRCALPHA) && (p->fd == PGX_BF_ZERO || p->fd == PGX_BF_INVSRCALPHA) && opaque(q, alpha)) {
+        p->fs = PGX_BF_ONE;                                     /* the same result, and coverage only has to scale the source */
+        p->fd = PGX_BF_INVSRCALPHA;
+    }
     p->rop = (uint32_t)(p->fs | p->fd << 8);
-    p->lerp = !mixes(p->fs, p->fd);
-    p->scale = p->fs != PGX_BF_SRCALPHA;
+    p->lerp = p->fs != PGX_BF_ONE || p->fd != PGX_BF_INVSRCALPHA;
     p->premultiply = (mode & PGX_BLOP_SRC_PREMULT) != 0;
-    float op = pgx_i_maxf(0, pgx_i_minf(1, q->opacity * alpha));
+
+    const float op = pgx_i_minf(1, q->opacity * alpha);
+    if (!(op > 0)) return false;
 
     if (q->type == PGX_VG_PAINT_COLOR) {
-        float a = (float)(q->color >> 24) / 255 * op;
-        if (p->lerp) {                                          /* the opacity acts like the coverage */
-            p->fill = scale_color(q->color, p->premultiply ? (float)(q->color >> 24) / 255 : 1, 1);
-            p->color = scale_color(0xffffffffu, 1, op);
-        } else p->fill = p->color = scale_color(q->color, p->premultiply ? a : p->scale ? op : 1, op);
+        p->fill = scale_alpha(q->color, op);
+        if (p->premultiply) p->fill = scale_rgb(p->fill);
         p->premultiply = false;
         return true;
     }
     p->texel = true;
-    p->color = scale_color(0xffffffffu, 1, op);
+    p->color = scale_alpha(0xff000000u, op);
+    p->modulate = p->color != 0xff000000u;
     float inv[9], t[9] = { 0, 0, 0.5f, 0, 0, 0, 0, 0, 1 };
     if (!q->locked) pgx_v_total(0, inv);
     if (!inverse(q->locked ? m : inv, inv)) { pgx_v_error(PGX_VG_ERR_NON_INVERTIBLE_MATRIX); return false; }
@@ -1002,56 +1007,55 @@ static void coverage_words(program *p, uint8_t rule, bool texel, bool lookup, bo
 static bool paint_program(const painting *q, uint8_t rule, int how)
 {
     if (how == 1 && !q->texel && !q->lerp) {                    /* most frequent: a colour times the coverage */
-        static const pgx_word w[2] = { { LO_NOT_EMPTY(1) | 2, HI_END | HI(0, 0, 1, 1, ZERO, 0, A_MUL, 0, 0, 1, 0) },
-                                       { LO_NOT_EMPTY(1) | 2, HI_END | HI(C_MAD, 0, 1, 1, ZERO, 0, A_MUL, 0, 0, 1, 0) } };
+        static const pgx_word w[1] = { { LO_NOT_EMPTY(1) | 2, HI_END | HI(C_MAD, 0, 1, 1, ZERO, 0, A_MUL, 0, 0, 1, 0) } };
         pgx_i_set(PGX_REG_ROP, q->rop);
-        pgx_i_code(CODE_PRELOAD(3, 1, 1) | CODE(pgx_i_program(&w[q->scale], 1)));
+        pgx_i_code(CODE_PRELOAD(3, 1, 1) | CODE(pgx_i_program(w, 1)));
         return true;
     }
     program p;
     p.n = 0;
     uint32_t code = 0;
-    int T = 0, K = 1, F = 2, G = 3, mod = q->color >> 24 != 255;        /* texel or colour, coverage, target, free */
+    int T = 0, K = 1, F = 2, G = 3;     /* texel or colour, coverage, target, free */
+    const uint32_t modulate = q->modulate ? HI(0, 0, 0, 0, 0, 0, A_MUL, 0, 0, 5, 0) : 0;
     if (how == 0) {
         if (!q->texel) { put(&p, LO_IDLE, HI_R0); run_program(&p, 0, 0); pgx_i_set(PGX_REG_ROP, q->rop); return true; }
         code = CODE_PRELOAD(1, 0, 0);
         if (q->lookup) put(&p, LO_READ_R(2, 0, 0), 0);
-        if (mod && q->premultiply) put(&p, LO_IDLE, HI(0, 0, 0, 0, 0, 0, A_MUL, 0, 0, 5, 0));
+        if (modulate) put(&p, LO_IDLE, modulate);
         if (q->premultiply) put(&p, LO_IDLE, HI(C_MAD, 0, 0, 1, ZERO, 0, A_COPY, 0, 0, 0, 0));
-        else if (mod) put(&p, LO_IDLE, q->scale ? HI(C_MAD, 0, 1, 5, ZERO, 0, A_MUL, 0, 0, 5, 0) : HI(0, 0, 0, 0, 0, 0, A_MUL, 0, 0, 5, 0));
         put(&p, LO_IDLE, HI_R0);
         run_program(&p, code, 0);
         pgx_i_set(PGX_REG_ROP, q->rop);
         return true;
     }
     if (how == 2) {
-        if (q->lerp && !q->texel) return false;                 /* no register left for the colour */
+        if (!q->texel || modulate) return false;                /* the constants are in use, or no register is left for the colour */
         T = 3; K = 0; G = 1;
         code = CODE_PRELOAD(3, 1, 0);
-        coverage_words(&p, rule, q->texel, q->lookup, q->lerp);
-        if (!q->texel) {
-            put(&p, LO_IDLE, q->scale ? HI(C_MAD, 0, 1, 4, ZERO, 0, A_MUL, 0, 10, 5, 0) : HI(C_B, 0, 1, 4, 0, 0, A_MUL, 0, 10, 5, 0));
-            goto done;
+        coverage_words(&p, rule, true, q->lookup, q->lerp);
+        if (!q->lerp) {
+            put(&p, LO_IDLE, HI(C_MAD, 3, q->premultiply ? 3 : 1, q->premultiply ? 1 : 7, ZERO, 3, A_COPY, 0, 10, 5, 0));
+        } else {
+            put(&p, LO_IDLE, HI(q->premultiply ? C_MAD : 0, 3, 3, 1, ZERO, 3, A_COPY, 0, 10, 5, 0));
         }
-        put(&p, LO_IDLE, HI(q->premultiply ? C_MAD : 0, 3, 3, 1, ZERO, 3, mod ? A_MUL : A_COPY, 0, 10, 5, 0));
     } else {
         if (q->texel) {
             code = CODE_PRELOAD(1, 0, 0);
-            const bool early = q->lookup && q->premultiply && !q->lerp && !mod;
-            if (early) put(&p, LO_READ_R(2, 0, 0), 0);          /* the colour first: it is premultiplied while the coverage is read */
-            put(&p, LO_READ_XY(3, 1), early ? HI(C_MAD, 0, 0, 1, ZERO, 0, A_COPY, 0, 0, 0, 0) : 0);
-            if (how == 3) put(&p, LO_READ_R(2, 1, 1), 0);
-            if (q->lookup && !early) put(&p, LO_READ_R(2, 0, 0), 0);
-            if (q->lerp) put(&p, LO_READ_XY(0, 2), 0);
-            /* A word may calculate while it reads something else. */
-            if (mod || (q->lookup && !early && !q->lerp && q->premultiply)) put(&p, LO_IDLE, 0);
-            if (q->premultiply && !early) p.w[p.n - 1].hi = HI(C_MAD, 0, 0, 1, ZERO, 0, 0, 0, 0, 0, 0);
-            if (mod) p.w[p.n - 1].hi |= HI(0, 0, 0, 0, 0, 0, A_MUL, 0, 1, 5, 1);
+            /* A word may calculate while it reads something else, but not with what it reads. */
+            const uint32_t premultiply = q->premultiply ? HI(C_MAD, 0, 0, 1, ZERO, 0, 0, 0, 0, 0, 0) : 0;
+            uint32_t todo[2];
+            int n = 0, i = 0;
+            if (modulate && !q->lerp) todo[n++] = modulate;     /* the original library forgets the opacity otherwise */
+            if (premultiply) todo[n++] = premultiply;
+            if (q->lookup) put(&p, LO_READ_R(2, 0, 0), 0);
+            put(&p, LO_READ_XY(3, 1), i < n ? todo[i++] : 0);
+            if (how == 3) put(&p, LO_READ_R(2, 1, 1), i < n ? todo[i++] : 0);
+            if (q->lerp) put(&p, LO_READ_XY(0, 2), i < n ? todo[i++] : 0);
+            while (i < n) put(&p, LO_IDLE, todo[i++]);
         } else {
             code = CODE_PRELOAD(3, 1, 1);
             if (how == 3) put(&p, LO_READ_R(2, 1, 1), 0);
             if (q->lerp) put(&p, LO_READ_XY(0, 2), 0);
-            if (q->lerp && mod) put(&p, LO_IDLE, HI(0, 0, 0, 0, 0, 0, A_MUL, 0, 1, 5, 1));
         }
     }
     if (q->lerp) {
@@ -1059,18 +1063,18 @@ static bool paint_program(const painting *q, uint8_t rule, int how)
         int fc, fa, s = T;
         if (q->fs != PGX_BF_ONE && q->fs != PGX_BF_ZERO) {
             pgx_i_factor((uint32_t)q->fs, T, F, &fc, &fa);
-            put(&p, LO_IDLE, HI(C_MAD, T, fc & 15, fc >> 4, ZERO, G, A_MUL, 0, fa, T, G));
+            put(&p, LO_IDLE, HI(C_MAD, T, fc & 15, fc >> 4, ZERO, G, A_MAD, T, fa, ZERO, G));
             s = G;
         }
         if (q->fd != PGX_BF_ZERO) {
             pgx_i_factor((uint32_t)q->fd, T, F, &fc, &fa);
-            if (q->fs == PGX_BF_ZERO) put(&p, LO_IDLE, HI(C_MAD, F, fc & 15, fc >> 4, ZERO, G, A_MUL, 0, fa, F, G));
+            if (q->fs == PGX_BF_ZERO) put(&p, LO_IDLE, HI(C_MAD, F, fc & 15, fc >> 4, ZERO, G, A_MAD, F, fa, ZERO, G));
             else put(&p, LO_IDLE, HI(C_MAD, F, fc & 15, fc >> 4, s, G, A_MAD, F, fa, s, G));
             s = G;
-        } else if (q->fs == PGX_BF_ZERO) { put(&p, LO_IDLE, HI(C_MAD, F, K, 3, ZERO, 0, A_MUL, 0, 4 + K, F, 0)); goto done; }
-        put(&p, LO_IDLE, HI(C_MAD, s, K, 1, ZERO, G, A_MUL, 0, s, K, G));
+        } else if (q->fs == PGX_BF_ZERO) { put(&p, LO_IDLE, HI(C_MAD, F, K, 3, ZERO, 0, A_MAD, F, 4 + K, ZERO, 0)); goto done; }
+        put(&p, LO_IDLE, HI(C_MAD, s, K, 1, ZERO, G, A_MAD, s, K, ZERO, G));
         put(&p, LO_IDLE, HI(C_MAD, F, K, 3, G, 0, A_MAD, F, 4 + K, G, 0));
-    } else put(&p, how == 2 ? LO_IDLE : LO_NOT_EMPTY(K), HI(q->scale ? C_MAD : 0, T, K, 1, ZERO, 0, A_MUL, 0, T, K, 0));
+    } else put(&p, how == 2 ? LO_IDLE : LO_NOT_EMPTY(K), HI(C_MAD, T, K, 1, ZERO, 0, A_MUL, 0, T, K, 0));
 done:
     if (p.n > pgx_i_dev.words) return false;
     if (how == 1 && p.n == 2) pgx_i_busy(p.w, p.n);
@@ -1448,7 +1452,7 @@ void pgx_v_end(uint8_t rule, const pgx_v_paint *q, const float *m, float alpha)
         else { constants(0); convert(rule, pgx_v.mask); how = 1; bind_stencil(PGX_A8); }
     }
     if (paint(q, m, alpha, &p)) {
-        constants(p.color);
+        constants(p.lerp ? pgx_i.constant[1] : p.color);
         if (!p.texel) pgx_i_set(PGX_REG_DRAW_COLOR, p.fill);
         if (how == 2 && coverages()) {
             if (!p.lookup) {
@@ -1458,7 +1462,7 @@ void pgx_v_end(uint8_t rule, const pgx_v_paint *q, const float *m, float alpha)
                 convert(rule, 0);
                 bind_stencil(PGX_A8);
                 paint(q, m, alpha, &p);
-                constants(p.color);
+                constants(p.lerp ? pgx_i.constant[1] : p.color);
                 how = 1;
             }
         }
