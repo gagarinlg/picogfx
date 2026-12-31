@@ -1783,21 +1783,23 @@ static bool joint(const segment_t *a, const segment_t *b, bool right, point *p)
     return right ? crossing(ar, al, br, bl, p) : crossing(al, ar, bl, br, p);
 }
 
-/* a circle around the point where two lines meet */
+/* A circle around the point where two lines meet. Without the vector unit it is calculated from the corners in the target. */
 static void round_join(const segment_t *a, const segment_t *b)
 {
     point p;
-    if (!joint(a, b, false, &p)) return;
-
     if (g.quick) {
+        if (!joint(a, b, false, &p)) return;
+
         const float *m = g.m;
         const bool large = pgx_i_maxf(m[0] * m[0] + m[1] * m[1], m[3] * m[3] + m[4] * m[4]) > 4;
         pgx_i_disc(p.x, p.y, pen.h, large);
         return;
     }
 
-    const point c = moved(p), e = moved(left_of(p, b->n));
-    pgx_i_disc(c.x, c.y, near_length(e.x - c.x, e.y - c.y), false);
+    const point l = moved(left_of(b->a, b->n)), r = moved(right_of(b->a, b->n));
+    if (!crossing(moved(left_of(a->b, a->n)), moved(right_of(a->b, a->n)), l, r, &p)) return;
+
+    pgx_i_disc(p.x, p.y, 0.5f * near_length(l.x - r.x, l.y - r.y), false);
 }
 
 /* On which side do the lines leave a gap? Not on that side whose corners the other line covers. As areas are cut to whole pixels, the
