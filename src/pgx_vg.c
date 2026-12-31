@@ -1763,32 +1763,32 @@ static bool covers(const segment_t *s, point p)
     return area(p, a, b) + area(p, b, c) + area(p, c, d) + area(p, d, a) <= area(a, b, c) + area(a, c, d);
 }
 
-/* where the lines through p, q and r, s meet */
+/* Where the lines through p, q and r, s meet. False: they are parallel, with the threshold of the original library. */
 static bool crossing(point p, point q, point r, point s, point *x)
 {
     const float a = q.y - p.y, b = p.x - q.x, c = a * p.x + b * p.y;
     const float d = s.y - r.y, e = r.x - s.x, f = d * r.x + e * r.y, det = a * e - d * b;
-    if (det == 0) return false;
+    if (fabsf(det) < 1e-5f) return false;
 
     *x = (point){ (e * c - b * f) / det, (a * f - d * c) / det };
 
     return true;
 }
 
-/* The point where two lines meet, up to rounding: the original library calculates it from the ends of both. */
-static point joint(const segment_t *a, const segment_t *b, bool right)
+/* The point where two lines meet, up to rounding: the original library calculates it from the ends of both. False: they are parallel. */
+static bool joint(const segment_t *a, const segment_t *b, bool right, point *p)
 {
-    const point al = left_of(b->a, a->n), ar = right_of(b->a, a->n), bl = left_of(b->a, b->n), br = right_of(b->a, b->n);
-    point p;
-    if (!(right ? crossing(ar, al, br, bl, &p) : crossing(al, ar, bl, br, &p))) return b->a;
+    const point al = left_of(a->b, a->n), ar = right_of(a->b, a->n), bl = left_of(b->a, b->n), br = right_of(b->a, b->n);
 
-    return p;
+    return right ? crossing(ar, al, br, bl, p) : crossing(al, ar, bl, br, p);
 }
 
 /* a circle around the point where two lines meet */
 static void round_join(const segment_t *a, const segment_t *b)
 {
-    const point p = joint(a, b, false);
+    point p;
+    if (!joint(a, b, false, &p)) return;
+
     if (g.quick) {
         const float *m = g.m;
         const bool large = pgx_i_maxf(m[0] * m[0] + m[1] * m[1], m[3] * m[3] + m[4] * m[4]) > 4;
@@ -1802,30 +1802,33 @@ static void round_join(const segment_t *a, const segment_t *b)
 
 /* On which side do the lines leave a gap? Not on that side whose corners the other line covers. As areas are cut to whole pixels, the
    original library misses this for some thin lines and draws the miter on the wrong side. */
-static bool gap_on_right(const segment_t *a, const segment_t *b)
+static bool gap_on_right(const segment_t *a, const segment_t *b, const point *tip)
 {
-    if (covers(b, left_of(b->a, a->n)) || covers(a, left_of(b->a, b->n))) return true;
-    if (covers(b, right_of(b->a, a->n)) || covers(a, right_of(b->a, b->n))) return false;
+    if (covers(b, left_of(a->b, a->n)) || covers(a, left_of(b->a, b->n))) return true;
+    if (covers(b, right_of(a->b, a->n)) || covers(a, right_of(b->a, b->n))) return false;
 
     /* Both are too short to cover anything. */
-    const point corner = right_of(b->a, a->n);
-    point tip;
-    if (!crossing(right_of(a->a, a->m), corner, right_of(b->a, b->n), right_of(b->b, b->n), &tip)) return false;
-
-    return (tip.x - corner.x) * (tip.x - b->a.x) < 0;
+    return (tip->x - right_of(a->b, a->n).x) * (tip->x - b->a.x) < 0;
 }
 
-/* tip of a miter: where the outer sides of both lines meet */
-static bool tip(const segment_t *a, const segment_t *b, point *v)
+/* Corners of a miter: the outer sides of both lines meet in its tip. The limit applies to its length from there to where the inner sides
+   meet. False: it is longer. */
+static bool miter(const segment_t *a, const segment_t *b, point *v)
 {
-    const bool right = gap_on_right(a, b);
-    const point c = joint(a, b, right);
-    v[0] = c;
-    v[1] = right ? right_of(b->a, a->n) : left_of(b->a, a->n);
-    v[3] = right ? right_of(b->a, b->n) : left_of(b->a, b->n);
-    if (!crossing(right ? right_of(a->a, a->m) : left_of(a->a, a->m), v[1], v[3], right ? right_of(b->b, b->n) : left_of(b->b, b->n), &v[2])) return false;
+    const point al = left_of(a->b, a->n), ar = right_of(a->b, a->n), bl = left_of(b->a, b->m), br = right_of(b->a, b->m);
+    point l, r;
+    if (!crossing(left_of(a->a, a->m), al, bl, left_of(b->b, b->n), &l)) return false;
+    if (!crossing(right_of(a->a, a->m), ar, br, right_of(b->b, b->n), &r)) return false;
+    if (near_length(l.x - r.x, l.y - r.y) > pgx_v.miter * 2 * pen.h) return false;
 
-    return near_length(v[2].x - c.x, v[2].y - c.y) <= pgx_v.miter * pen.h;
+    const bool right = gap_on_right(a, b, &r);
+    if (!joint(a, b, right, &v[0])) return false;
+
+    v[1] = right ? ar : al;
+    v[2] = right ? r : l;
+    v[3] = right ? br : bl;
+
+    return true;
 }
 
 static void join(const segment_t *a, const segment_t *b, bool smooth)
@@ -1836,7 +1839,7 @@ static void join(const segment_t *a, const segment_t *b, bool smooth)
     }
 
     point v[4];
-    if (!smooth && pgx_v.join == PGX_VG_JOIN_MITER && tip(a, b, v)) {
+    if (!smooth && pgx_v.join == PGX_VG_JOIN_MITER && miter(a, b, v)) {
         piece(v, 4, OUTER_SIDES);
         return;
     }
@@ -1996,8 +1999,18 @@ static void whole_part(int n, bool closed)                      /* n points; clo
     }
     body(&first, start_side | (count == 1 ? end_side : 0));
     if (count == 2) {
-        const bool on = straight(&first, &before);
-        if (inside_curve(1) || pgx_v.join == PGX_VG_JOIN_BEVEL || (round && !on)) join(&first, &before, inside_curve(1));
+        const bool on = straight(&first, &before), smooth = inside_curve(1);
+        if (on && pgx_v.join == PGX_VG_JOIN_MITER) {
+            /* The original library calculates this miter from the second line alone. The result is a spike to infinity, of which in most
+               cases nothing is inside the target. */
+            segment_t own = before;
+            own.m = own.n;
+            point v[4];
+            if (!closed && miter(&before, &own, v)) piece(v, 4, OUTER_SIDES);
+            else join(&first, &before, true);
+        } else if (smooth || pgx_v.join == PGX_VG_JOIN_BEVEL || (round && !on)) {
+            join(&first, &before, smooth);
+        }
     }
 
     if (closed) return;
