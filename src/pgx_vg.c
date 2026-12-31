@@ -1456,20 +1456,21 @@ static PGX_RARE void convert(uint8_t rule, const pgx_img_obj_t *mask)
         pgx_i_matrix(m);
     }
     pgx_i_set(PGX_REG_ROP, 1);
-    if (g.inverting) pgx_i_tex_regs(3, &s);                     /* the coverage has to arrive in r, g, b */
+    const bool done = g.inverting || g.stroking;                /* the stencil is the coverage already, which has to arrive in r, g, b */
+    if (done) pgx_i_tex_regs(3, &s);
     if (pgx_i_dev.vg) {
         put(&p, LO_READ_XY(3, 1), 0);
         put(&p, LO_IDLE, mask ? HI(0, 0, 0, 0, 0, 0, A_MAD, 1, 0, ZERO, 0) : HI(C_B, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0));
         run_program(&p, mask ? CODE_PRELOAD(1, 0, 0) : 0, 0);
     } else {
-        if (g.inverting || (rule == PGX_VG_FILL_NON_ZERO && coverages())) {
-            if (!g.inverting) {
+        if (done || (rule == PGX_VG_FILL_NON_ZERO && coverages())) {
+            if (!done) {
                 bind_coverages();
                 put(&p, LO_READ_R(2, 0, 2), 0);
             }
             const uint32_t coverage = HI(C_B, 0, 2, 1, 0, 0, 0, 0, 0, 0, 0);          /* r0 = alpha of the table */
-            if (mask) put(&p, LO_READ_R(1, 1, 3), g.inverting ? 0 : coverage);
-            put(&p, LO_IDLE, mask ? HI(C_MAD, 0, 3, 1, ZERO, 0, 0, 0, 0, 0, 0) : g.inverting ? HI_R0 : coverage);
+            if (mask) put(&p, LO_READ_R(1, 1, 3), done ? 0 : coverage);
+            put(&p, LO_IDLE, mask ? HI(C_MAD, 0, 3, 1, ZERO, 0, 0, 0, 0, 0, 0) : done ? HI_R0 : coverage);
             run_program(&p, CODE_PRELOAD(3, 1, 0), 0);
         } else {
             coverage_words(&p, rule, mask != 0, false, false);

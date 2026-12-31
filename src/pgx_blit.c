@@ -290,10 +290,9 @@ void pgx_transition_linear_ver(pgx_tex_t up, pgx_tex_t down, uint32_t mode, floa
     pgx_blit(0, y);
 }
 
-/* Two faces of a cube, or of a room seen from the inside. Seen from above, the corners A, B, C are turned by step * 90 degrees;
-   the first image is on A-B, the second on B-C. A face seen from the front has its natural size: the camera is one edge length in front of
-   it for the cube and two in front of the opposite one for the room. The turning cube reaches beyond the area; set a clip rectangle if that
-   matters. */
+/* Two faces of a cube, or of a room seen from the inside. The corners A, B, C are turned by step * 90 degrees; the first image is on A-B, the
+   second one on B-C. A face seen from the front has its natural size. The turning cube reaches beyond the area; set a clip rectangle if that
+   matters. This is what the matrices of the original library amount to, with the same rounding. */
 static void cube(pgx_tex_t first, pgx_tex_t second, uint32_t mode, float step, int width, int height, bool vertical, bool inner)
 {
     if (inner && (step == 0.0f || step == 1.0f)) {                                              /* one image, filling the area */
@@ -304,26 +303,33 @@ static void cube(pgx_tex_t first, pgx_tex_t second, uint32_t mode, float step, i
 
     clear_area(width, height);
 
+    const float edge = inner ? 0.25f : 0.5f;                                                    /* half of it */
+    const float distance = inner ? 0.75f : 1.5f;                                                /* from the camera to the middle */
+    const float focus = inner ? 3.99962211f : 2.0f;                                             /* 1 / tan(angle / 2): 28.07 and 53.13 degrees */
+    const float turned = 90.0f * (1.0f - step), angle = vertical == inner ? turned : -turned;
+    const float c = pgx_cos(angle), s = vertical ? -pgx_sin(angle) : pgx_sin(angle);
+    const float focus_c = focus * c, focus_s = focus * s, focus_edge = focus * edge;
+
     const float half = 0.5f * (float)(vertical ? height : width), middle = 0.5f * (float)(vertical ? width : height);
-    const float focus = half * (inner ? 3.9996272f : 2.0f);                                    /* 1 / tan(angle / 2): 28.075 and 53.1301 degrees */
-    const float c = half * pgx_cos(90.0f * step), s = half * pgx_sin(90.0f * step);
-    const float position[3] = { -c - s, s - c, c + s }, depth[3] = { s - c, c + s, c - s };      /* depth: towards the viewer, outside view */
-    float at[3], size[3];
+    const float position[3] = { -edge, edge, edge };
+    const float depth[3] = { inner ? edge : -edge, inner ? edge : -edge, inner ? -edge : edge };
+    float at[3], low[3], high[3];                               /* along the turning direction, and the ends of the edges across it */
 
     for (int i = 0; i < 3; i++) {
-        const float scale = focus / (3.0f * half + (inner ? depth[i] : -depth[i]));
-        at[i] = half + position[i] * scale;
-        size[i] = middle * scale;
+        const float w = -s * position[i] + c * depth[i] + distance;
+        at[i] = (focus_c * position[i] + focus_s * depth[i]) / w * half + half;
+        low[i] = -focus_edge / w * middle + middle;
+        high[i] = focus_edge / w * middle + middle;
     }
 
     for (int i = 0; i < 2; i++) {
         const int f = inner ? i : 1 - i;
-        const float a = at[f], b = at[f + 1], h0 = size[f], h1 = size[f + 1];
+        const float a = at[f], b = at[f + 1];
 
-        if (!inner && b <= a) continue;                           /* seen from behind */
+        if (!inner && b <= a) continue;                         /* seen from behind */
         show(f ? second : first, mode);
-        if (vertical) pgx_blit_quad_fit(middle - h0, a, middle + h0, a, middle + h1, b, middle - h1, b);
-        else pgx_blit_quad_fit(a, middle - h0, b, middle - h1, b, middle + h1, a, middle + h0);
+        if (vertical) pgx_blit_quad_fit(low[f], a, high[f], a, high[f + 1], b, low[f + 1], b);
+        else pgx_blit_quad_fit(a, low[f], b, low[f + 1], b, high[f + 1], a, high[f]);
     }
 }
 
