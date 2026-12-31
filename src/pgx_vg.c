@@ -365,9 +365,9 @@ static void clip_range(bool across, int from, int to)
 /* Whether the triangle of centre, a and b runs backwards. Like the original library with 4 binary places: that decides for flat ones. */
 static bool turns_back(point a, point b)
 {
-    const int32_t x = (int32_t)(g.fan[0] * 16), y = (int32_t)(g.fan[1] * 16);
-    const int32_t ax = (int32_t)(a.x * 16) - x, ay = (int32_t)(a.y * 16) - y;
-    const int32_t bx = (int32_t)(b.x * 16) - x, by = (int32_t)(b.y * 16) - y;
+    const int32_t x = pgx_i_floor(g.fan[0] * 16), y = pgx_i_floor(g.fan[1] * 16);
+    const int32_t ax = pgx_i_floor(a.x * 16) - x, ay = pgx_i_floor(a.y * 16) - y;
+    const int32_t bx = pgx_i_floor(b.x * 16) - x, by = pgx_i_floor(b.y * 16) - y;
 
     return (int64_t)ax * by < (int64_t)ay * bx;
 }
@@ -528,7 +528,7 @@ static void fill_line(point p)
 
 /* Chords of a curve: it is halved until its middle is close to that of the chord, but at least once. */
 #define CLOSE_ENOUGH 0.125f
-#define DEEPEST      5
+#define DEEPEST      8
 PGX_INLINE point middle(point a, point b) { return (point){ 0.5f * (a.x + b.x), 0.5f * (a.y + b.y) }; }
 
 static void halve_quad(point a, point b, point e, int depth)
