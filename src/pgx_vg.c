@@ -1846,9 +1846,9 @@ static void join(const segment_t *a, const segment_t *b, bool smooth)
         return;
     }
 
-    v[0] = left_of(b->a, a->n);
+    v[0] = left_of(a->b, a->n);
     v[1] = left_of(b->a, b->m);
-    v[2] = right_of(b->a, a->n);
+    v[2] = right_of(a->b, a->n);
     v[3] = right_of(b->a, b->m);
     piece(v, 4, LONG_SIDES);
 }
@@ -1975,6 +1975,22 @@ static void divide_cubic(point a, point b, point c, point e, int depth)
 static void curve_ends(void) { pgx_v.pts[3 * pgx_v.npts - 1] = 0; }
 
 /* ---- lines without dashes */
+/* The join of the last two pieces of a line or dash, if they are straight: not needed, but the original library draws it. */
+static void straight_join(const segment_t *a, const segment_t *b, bool smooth)
+{
+    if (pgx_v.join == PGX_VG_JOIN_MITER) {
+        /* The original library calculates this miter from the second line alone. The result is a spike to infinity, of which in most cases
+           nothing is inside the target. */
+        segment_t own = *b;
+        own.m = own.n;
+        point v[4];
+        if (miter(b, &own, v)) piece(v, 4, OUTER_SIDES);
+        else join(a, b, true);
+    } else if (smooth || pgx_v.join == PGX_VG_JOIN_BEVEL) {
+        join(a, b, smooth);
+    }
+}
+
 static void whole_part(int n, bool closed)                      /* n points; closed: the last one is the first one */
 {
     const int count = n - 1;                                    /* segments */
@@ -2002,17 +2018,8 @@ static void whole_part(int n, bool closed)                      /* n points; clo
     body(&first, start_side | (count == 1 ? end_side : 0));
     if (count == 2) {
         const bool on = straight(&first, &before), smooth = inside_curve(1);
-        if (on && pgx_v.join == PGX_VG_JOIN_MITER) {
-            /* The original library calculates this miter from the second line alone. The result is a spike to infinity, of which in most
-               cases nothing is inside the target. */
-            segment_t own = before;
-            own.m = own.n;
-            point v[4];
-            if (!closed && miter(&before, &own, v)) piece(v, 4, OUTER_SIDES);
-            else join(&first, &before, true);
-        } else if (smooth || pgx_v.join == PGX_VG_JOIN_BEVEL || (round && !on)) {
-            join(&first, &before, smooth);
-        }
+        if (on && !(closed && pgx_v.join == PGX_VG_JOIN_MITER)) straight_join(&first, &before, smooth);
+        else if (on || smooth || pgx_v.join == PGX_VG_JOIN_BEVEL || round) join(&first, &before, on || smooth);
     }
 
     if (closed) return;
@@ -2057,57 +2064,82 @@ static void thin_part(int n)
 /* ---- dashes */
 static PGX_THREAD_LOCAL struct { float phase, first, total; } dash;    /* position in the pattern at the start of the next part */
 
+/* Within a dash the original library joins only curves and round joins, except at the last corner. */
+static void dash_join(const segment_t *a, const segment_t *b, bool smooth, bool last)
+{
+    const bool on = straight(a, b);
+    if (!last && !smooth && (on || pgx_v.join != PGX_VG_JOIN_ROUND)) return;
+
+    join(a, b, smooth || (on && pgx_v.join != PGX_VG_JOIN_ROUND));
+}
+
+/* The original library measures a line in whole pixels and cuts the rest of a dash to whole pixels at every corner. It walks along the
+   pattern from its start, which can be before the line, in steps not longer than the line. */
 static void dashed_part(int n, bool closed)
 {
-    const size_t entries = pgx_v.dashes & ~(size_t)1;
+    const uint32_t start_side = pgx_v.cap0 == PGX_VG_CAP_BUTT ? START_SIDE : 0, end_side = pgx_v.cap1 == PGX_VG_CAP_BUTT ? END_SIDE : 0;
+    segment_t first, before;
     size_t k = 0;
-    float left = dash.phase;                                    /* rest of the entry k of the pattern */
-    while (left > 0 && left >= pgx_v.dash[k]) {
-        left -= pgx_v.dash[k];
-        k = (k + 1) % entries;
-    }
-    left = pgx_v.dash[k] - left;
+    float at = -dash.phase, left = pgx_v.dash[0];               /* position on the line, rest of the entry k */
+    bool on = true, begins = true, goes_on = false, any = false, ends = false, reaches = false;
 
-    const bool plain = pgx_v.cap0 == PGX_VG_CAP_BUTT && pgx_v.cap1 == PGX_VG_CAP_BUTT;
-    const uint32_t start_side = plain ? START_SIDE : 0, end_side = plain ? END_SIDE : 0;
-    const bool at_start = !(k & 1);
-    const segment_t first = segment(stored(0), stored(1));
-    bool on = at_start, begins = true, goes_on = false;
-    segment_t before = first;
     for (int i = 0; i + 1 < n; i++) {
-        const segment_t s = segment(stored(i), stored(i + 1));
-        const float length = pgx_i_len(s.b.x - s.a.x, s.b.y - s.a.y);
-        float at = 0;
+        segment_t s = segment(stored(i), stored(i + 1));
+        const float dx = s.b.x - s.a.x, dy = s.b.y - s.a.y, length = (float)(int)(near_length(dx, dy) + 0.5f);
+        if (length == 0) continue;
+
+        const point d = { dx / length, dy / length };
         while (at < length) {
-            const float to = pgx_i_minf(at + left, length);
-            const bool ends = at + left <= length;
-            if (on) {
+            const float room = at < 0 ? length : length - at, to = at + pgx_i_minf(left, room);
+            ends = left <= room;
+            if (on && to >= 0) {
                 segment_t part = s;
-                part.a = (point){ s.a.x + s.d.x * at, s.a.y + s.d.y * at };
-                if (to < length) part.b = (point){ s.a.x + s.d.x * to, s.a.y + s.d.y * to };
-                const bool last = ends || i + 2 == n;
-                if (pen.thin) thin_dash(&part, (begins ? start_side : 0) | (last ? end_side : 0));
-                else body(&part, (begins ? start_side : 0) | (last ? end_side : 0));
-                if (goes_on && at == 0 && !pen.thin) join(&before, &s, inside_curve(i));
-                if (begins && (i || at > 0) && !pen.thin) cap(part.a, &s, false, pgx_v.cap0);
-                if (last && !(closed && at_start && !ends) && !pen.thin) cap(part.b, &s, true, pgx_v.cap1);
+                if (at > 0) part.a = (point){ s.a.x + d.x * at, s.a.y + d.y * at };
+                if (to < length) part.b = (point){ s.a.x + d.x * to, s.a.y + d.y * to };
+
+                const bool empty = to == 0 || left == 0;
+                const bool start = begins, corner = goes_on, smooth = at <= 0 && (inside_curve(i) || inside_curve(i + 1));
+                const uint32_t sides = (start ? start_side : 0) | (ends ? end_side : 0);
+                if (!any) first = part;
+                if (pen.thin) {
+                    if (!empty) thin_dash(&part, sides);
+                } else {
+                    if (!empty) body(&part, sides);
+                    if (corner) dash_join(&before, &part, smooth, ends);
+                    if (start && any) cap(part.a, &part, false, pgx_v.cap0);
+                    if (ends) cap(part.b, &part, true, pgx_v.cap1);
+                }
+                goes_on = !ends && !empty;
                 begins = false;
+                before = part;
+                any = true;
             }
-            left -= to - at;
+
+            reaches = on && !ends;                              /* even if less than a pixel is left */
             at = to;
-            if (ends) {
-                k = (k + 1) % entries;
+            left = (float)(int)(left - room);
+            if (ends || left == 0) {
+                /* If less than a pixel is left, the original library goes on with a gap or dash, but takes the same entry again. */
+                if (ends) k = (k + 1) % pgx_v.dashes;
                 left = pgx_v.dash[k];
                 on = !on;
                 begins = true;
+                goes_on = false;
+                ends = true;
             }
         }
-        goes_on = on && !begins;
-        before = s;
+        at = 0;
     }
-    if (!at_start || pen.thin) return;
-    if (closed && goes_on) join(&before, &first, false);
-    else cap(first.a, &first, false, pgx_v.cap0);
+    if (pen.thin || !any) return;
+
+    /* The original library joins the first dash of a closed path even if it starts elsewhere, because the path begins with a gap. */
+    if (closed && reaches) {
+        join(&before, &first, false);
+        return;
+    }
+    /* Also if the path ends in a gap: then the cap gets drawn twice, which is visible with translucent colours only. */
+    if (!ends && !closed) cap(before.b, &before, true, pgx_v.cap1);
+    cap(first.a, &first, false, pgx_v.cap0);
 }
 
 static void stroke_part(bool closed)
@@ -2218,8 +2250,9 @@ static void stroke(const pgx_v_shape *s, const float *m, float width)
     const size_t entries = pgx_v.dashes & ~(size_t)1;
     for (size_t i = 0; i < entries; i++) dash.total += pgx_v.dash[i];
     if (dash.total > 0) {
-        dash.phase = fmodf(pgx_v.dash_phase, dash.total);
-        if (dash.phase < 0) dash.phase += dash.total;
+        /* A phase of more than one period must not be reduced: the original library walks through it in its steps. */
+        dash.phase = pgx_v.dash_phase;
+        if (dash.phase < 0) dash.phase = fmodf(dash.phase, dash.total) + dash.total;
         dash.first = dash.phase;
     }
 
