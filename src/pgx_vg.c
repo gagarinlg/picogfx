@@ -2086,15 +2086,18 @@ static void dashed_part(int n, bool closed)
         if (length == 0) continue;
 
         const point d = { dx / length, dy / length };
+        point here = s.a;                                       /* the end of the last step; added up like in the original library */
         while (at < length) {
             const float room = at < 0 ? length : length - at, to = at + pgx_i_minf(left, room);
             ends = left <= room;
             /* A dash that ends just where a closed path does gets no end. */
             const bool shown = ends && !(closed && i + 2 == n && to >= length);
+            const float step = at < 0 ? pgx_i_maxf(to, 0) : to - at;
+            const point next = { here.x + d.x * step, here.y + d.y * step };
             if (on && to >= 0) {
                 segment_t part = s;
-                if (at > 0) part.a = (point){ s.a.x + d.x * at, s.a.y + d.y * at };
-                if (to < length) part.b = (point){ s.a.x + d.x * to, s.a.y + d.y * to };
+                part.a = here;
+                if (to < length) part.b = next;
 
                 const bool empty = to == 0 || left == 0;
                 if (!empty && (at > 0 || to < length)) part = segment(part.a, part.b);
@@ -2116,6 +2119,7 @@ static void dashed_part(int n, bool closed)
             }
 
             const bool was_on = on;
+            here = next;
             at = to;
             left = (float)(int)(left - room);
             if (ends || left == 0) {
