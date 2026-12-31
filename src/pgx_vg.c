@@ -2092,7 +2092,7 @@ static void dashed_part(int n, bool closed)
             ends = left <= room;
             /* A dash that ends just where a closed path does gets no end. */
             const bool shown = ends && !(closed && i + 2 == n && to >= length);
-            const float step = at < 0 ? pgx_i_maxf(to, 0) : to - at;
+            const float step = at < 0 ? pgx_i_maxf(to, 0) : pgx_i_minf(left, room);
             const point next = { here.x + d.x * step, here.y + d.y * step };
             if (on && to >= 0) {
                 segment_t part = s;
