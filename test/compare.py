@@ -112,6 +112,18 @@ def distance(P, Q): return [max(abs(P[k] - Q[k]), abs(P[k + 1] - Q[k + 1]), abs(
 
 def rgb(p): return b''.join(p[i:i + 3] for i in range(0, len(p), 4))
 
+def alpha_differs(p, q, tol): return [abs(p[i] - q[i]) > tol for i in range(3, len(p), 4)]
+
+def errors(m, prefix):                                          # of the library, which forgets them
+    found = []
+    for name in prefix + 'get_error', prefix + 'vg_get_error':
+        try: found.append(m.call(name) if name in m.sym else 0)
+        except UcError: found.append(0)                         # the vendor's function crashes before nema_vg_init()
+    if 'test_vg_error' in m.sym:                                # the test program has asked already
+        found[1] |= m.words(m.sym['test_vg_error'])[0]
+        m.u.mem_write(m.sym['test_vg_error'], bytes(4))
+    return tuple(found)
+
 if __name__ == '__main__':
     mine, vendor, chip, sheet = sys.argv[1:5]
     sim = os.path.join(HERE, '..', 'build', 'pgx_sim.dll')
@@ -124,10 +136,12 @@ if __name__ == '__main__':
     for i, (name, tol) in enumerate(a.cases()):
         if len(sys.argv) > 5 and name not in sys.argv[5:]: continue
         p, s, t = a.picture(i)
+        found = errors(a, 'pgx_')
         q, r, e = b.picture(i) if b and tol > -2 else (p, s, '')       # -2: the vendor's function crashes, -3: there is none
+        expected = errors(b, 'nema_') if b and tol > -2 else found
         P, Q = rgb(p), rgb(q)
         d = distance(P, Q)
-        over = sum(x > abs(tol) for x in d)
+        over = sum(x > abs(tol) or y for x, y in zip(d, alpha_differs(p, q, abs(tol))))
         ok = s[0] == 0 and (tol < 0 or over <= (0 if tol == 0 else len(d) // 100))
         if tol < 0:
             path = os.path.join(HERE, 'reference', '%s_%s.png' % (chip, name))
@@ -140,6 +154,9 @@ if __name__ == '__main__':
         print('%-18s max %3d  over tolerance %5d  mean %6.2f  list words %5d / %5d  pixels %6d / %6d%s' % (name, max(d), over, sum(d) / len(d), s[1], r[1], s[2], r[2], note))
         if b and r[0]: print('   simulator, vendor library:', e.split('\n')[0])
         if s[0]: print('   simulator:', t.replace('\n', '\n   '))
+        if found != expected:
+            print('   errors %x, vector graphics %x; the vendor library: %x, %x' % (*found, *expected))
+            if tol >= 0: bad += ok
         rows.append((P, Q, b''.join(bytes([min(255, 4 * x)]) * 3 for x in d)))
     print('list words %d / %d, pixels %d / %d, program words %d / %d' % tuple(x for k in range(3) for x in (total[0][k], total[1][k])))
     print('%d pictures, %d failed' % (len(rows), bad))

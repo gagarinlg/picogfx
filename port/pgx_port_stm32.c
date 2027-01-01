@@ -60,7 +60,6 @@ extern GPU2D_HandleTypeDef PGX_GPU2D_HANDLE;
 #error "define PGX_PORT_STM32H7S7, PGX_PORT_STM32U5G9 or PGX_PORT_STM32_HAL"
 #endif
 #define GPU_BIT (1u << 20)
-#define LINE 32u                        /* bytes of a cache line, Cortex-M7 and M55 */
 
 #ifndef PGX_HEAP_SIZE
 #define PGX_HEAP_SIZE (256 * 1024)
@@ -89,6 +88,8 @@ void pgx_reg_write(uint32_t reg, uint32_t value) { *(volatile uint32_t *)(GPU_BA
 
 /* ------------------------------------------------------------------ data cache of the core */
 #ifdef CORE_CACHE
+#define LINE 32u                        /* bytes of a cache line, Cortex-M7 and M55 */
+
 static void lines(uint32_t reg, const void *p, size_t n)
 {
     barrier();

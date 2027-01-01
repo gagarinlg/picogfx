@@ -278,7 +278,8 @@ static void c_text_align(void)
     nema_print("down\nhere", 4, 44, 120, 80, RED, NEMA_ALIGNY_BOTTOM); nema_print("middle", 60, 44, 60, 80, GREEN, NEMA_ALIGNY_CENTER | NEMA_ALIGNX_CENTER);
 }
 
-/* tolerance: levels that at most 1 % of the pixels may exceed; negative: intended differences, look at the picture */
+/* tolerance: 0 = the same as the original library in every pixel. -1 = intended differences, compared with test/reference. -2 = the same, and the
+   original crashes. -3 = the original does not have the function. */
 #define T(f, t) { #f, f, t }
 #ifdef TEST_VG
 #include "cases_vg.h"
@@ -287,14 +288,14 @@ static void c_text_align(void)
 #include "cases_api.h"
 #include "cases_raw.h"
 const test_case test_cases[] = {
-    T(c_clear, 0), T(c_clear_clip, 0), T(c_rects, 0), T(c_rect_blend, 0), T(c_lines, 0), T(c_lines_aa, 40), T(c_tri, 0), T(c_tri_aa, 40), T(c_quad, 0), T(c_quad_aa, 40), T(c_cull, -1),
-    T(c_circles, -1), T(c_circles_aa, 40), T(c_circle_blend, 40), T(c_rounded, 40), T(c_arcs, 40), T(c_arc_wrap, -1), T(c_outline, 40), T(c_strip, 0), T(c_gradient, 6), T(c_gradient_clip, 0), T(c_gradient_line, 0), T(c_tri_flags, 0),
-    T(c_blit, 0), T(c_blit_over, 0), T(c_blit_fit, 8), T(c_rot0, 0), T(c_rot1, 0), T(c_rot2, 0), T(c_rot3, 0), T(c_pivot, 40), T(c_blit_tri, 8), T(c_blit_quad, 8), T(c_blit_rounded, -1), T(c_wrap, 0), T(c_formats, 1), T(c_dst565, 0),
-    T(b_simple, 0), T(b_add, 0), T(b_xor, 0), T(b_dstover, 0), T(b_srcin, 0), T(b_dstout, 0), T(b_atop, 0), T(b_mul, 0), T(b_const, 0), T(b_recolor, 2), T(b_lut, 0), T(b_stxy, 1), T(b_sttx, 1),
-    T(b_noropbl, 1), T(b_noropbl_xor, 1), T(b_noropbl_simple, 1), T(b_dckey, 0), T(b_dckeyneg, 0), T(b_premult, 0), T(b_moda, 0), T(b_forcea, 0), T(b_modrgb, 0), T(b_modrgba, 1), T(b_sckey, 0), T(b_all, -1), T(b_st_mod_pre, -1),
-    T(b_compose, 1), T(b_compose_simple, 1), T(b_compose_mod, 1), T(b_compose_src, 1), T(b_fill_compose, 1), T(b_fill_stencil, 1),
-    T(t_lh, 1), T(t_lv, 1), T(t_ch, 24), T(t_cv, 24), T(t_ih, 8), T(t_iv, 8), T(t_sh, 4), T(t_sv, 4), T(t_fade, 4), T(t_zoom, 4),
-    T(c_text, 1), T(c_text1, 1), T(c_text4, 1), T(c_text_wrap, 1), T(c_text_align, 1),
+    T(c_clear, 0), T(c_clear_clip, 0), T(c_rects, 0), T(c_rect_blend, 0), T(c_lines, 0), T(c_lines_aa, 0), T(c_tri, 0), T(c_tri_aa, 0), T(c_quad, 0), T(c_quad_aa, 0), T(c_cull, 0),
+    T(c_circles, 0), T(c_circles_aa, 0), T(c_circle_blend, 0), T(c_rounded, 0), T(c_arcs, 0), T(c_arc_wrap, 0), T(c_outline, 0), T(c_strip, 0), T(c_gradient, 0), T(c_gradient_clip, 0), T(c_gradient_line, 0), T(c_tri_flags, 0),
+    T(c_blit, 0), T(c_blit_over, 0), T(c_blit_fit, 0), T(c_rot0, 0), T(c_rot1, 0), T(c_rot2, 0), T(c_rot3, 0), T(c_pivot, 0), T(c_blit_tri, 0), T(c_blit_quad, 0), T(c_blit_rounded, 0), T(c_wrap, 0), T(c_formats, 0), T(c_dst565, 0),
+    T(b_simple, 0), T(b_add, 0), T(b_xor, 0), T(b_dstover, 0), T(b_srcin, 0), T(b_dstout, 0), T(b_atop, 0), T(b_mul, 0), T(b_const, 0), T(b_recolor, 0), T(b_lut, 0), T(b_stxy, 0), T(b_sttx, 0),
+    T(b_noropbl, 0), T(b_noropbl_xor, 0), T(b_noropbl_simple, 0), T(b_dckey, 0), T(b_dckeyneg, 0), T(b_premult, 0), T(b_moda, 0), T(b_forcea, 0), T(b_modrgb, 0), T(b_modrgba, 0), T(b_sckey, 0), T(b_all, 0), T(b_st_mod_pre, 0),
+    T(b_compose, 0), T(b_compose_simple, 0), T(b_compose_mod, 0), T(b_compose_src, 0), T(b_fill_compose, 0), T(b_fill_stencil, 0),
+    T(t_lh, 0), T(t_lv, 0), T(t_ch, 0), T(t_cv, 0), T(t_ih, 0), T(t_iv, 0), T(t_sh, 0), T(t_sv, 0), T(t_fade, 0), T(t_zoom, 0),
+    T(c_text, 0), T(c_text1, 0), T(c_text4, 0), T(c_text_wrap, 0), T(c_text_align, 0),
     T(e_blur, -3), T(e_copy, -3), T(e_shadow, -3), T(e_patch, -3), T(e_grad, -3), T(e_mesh, -3), T(e_shader, -3), T(e_palette, -3), T(e_clear565, -3), T(e_persp, -3), T(e_filters, -3), T(e_debayer, -3), T(e_tables, -3), T(e_warp, -3),
     T(a_lists, 0), T(a_raw_commands, 0), T(a_own_memory, 0), T(a_circular, 0), T(a_sectored, 0), T(a_sizes, 0), T(a_dirty_region, 0), T(a_fixed_point, 0), T(a_depth, 0), T(a_overdraw, 0),
     T(a_hold, 0), T(a_transitions, 0), T(a_quad_matrix, 0), T(a_glyph_numbers, 0), T(a_text_layout, 0),
@@ -302,6 +303,6 @@ const test_case test_cases[] = {
     T(f_yuv, 0), T(f_kernels, 0), T(f_colours, 0), T(f_wrong, 0), T(f_table, 0), T(f_warp, 0), T(f_sensor, 0), T(f_planes, 0),
 #ifdef TEST_VG
 #include "cases_vg.inc"
-    T(a_vg_matrix, 0), T(a_vg_accurate_gradient, 0), T(a_vg_stencils, 0), T(a_vg_again, 0), T(a_vg_paint, -2), T(a_vg_values, 0), T(a_vg_clip_buffer, 0), T(r_vg, 0), T(e_exact_stops, -3), T(e_exact_conical, -3), T(e_exact_lines, -3), T(e_isolated, -3),
+    T(a_vg_matrix, -1), T(a_vg_accurate_gradient, -1), T(a_vg_stencils, 0), T(a_vg_again, 0), T(a_vg_paint, -2), T(a_vg_values, 0), T(a_vg_clip_buffer, -1), T(r_vg, 0), T(e_exact_stops, -3), T(e_exact_conical, -3), T(e_exact_lines, -3), T(e_isolated, -3),
 #endif
     { 0, 0, 0 } };

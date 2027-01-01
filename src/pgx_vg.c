@@ -1272,8 +1272,37 @@ static void coverage_words(program *p, uint8_t rule, bool texel, bool lookup, bo
     if (target) p->w[first].lo = LO_READ_XY(0, 2);                      /* r2 = target */
 }
 
+/* out = (source * fs + target * fd) * coverage + target * (1 - coverage). source and coverage: registers; the target is in r2. r1 is
+   free if the source is in r3, else r3. */
+static void mix_words(program *p, const painting *q, int source, int coverage)
+{
+    const int target = 2, spare = source == 3 ? 1 : 3;
+    const bool no_source = q->fs == PGX_BF_ZERO;
+    int fc, fa, sum = source;
+
+    if (no_source && q->fd == PGX_BF_ZERO) {
+        put(p, LO_IDLE, HI(C_MAD, target, coverage, 3, ZERO, 0, A_MAD, target, 4 + coverage, ZERO, 0));
+        return;
+    }
+
+    if (!no_source && q->fs != PGX_BF_ONE) {
+        pgx_i_factor((uint32_t)q->fs, source, target, &fc, &fa);
+        put(p, LO_IDLE, HI(C_MAD, source, fc & 15, fc >> 4, ZERO, spare, A_MAD, source, fa, ZERO, spare));
+        sum = spare;
+    }
+    if (q->fd != PGX_BF_ZERO) {
+        const int add = no_source ? ZERO : sum;
+        pgx_i_factor((uint32_t)q->fd, source, target, &fc, &fa);
+        put(p, LO_IDLE, HI(C_MAD, target, fc & 15, fc >> 4, add, spare, A_MAD, target, fa, add, spare));
+        sum = spare;
+    }
+
+    put(p, LO_IDLE, HI(C_MAD, sum, coverage, 1, ZERO, spare, A_MAD, sum, coverage, ZERO, spare));
+    put(p, LO_IDLE, HI(C_MAD, target, coverage, 3, spare, 0, A_MAD, target, 4 + coverage, spare, 0));
+}
+
 /* Program for the paint. how: 0 no coverage, 1 alpha of texture 3, 2 stencil without vector unit, 3 the same with the table of coverages.
-   false = too long */
+   false = one program cannot do it */
 static bool paint_program(const painting *q, uint8_t rule, int how)
 {
     if (how == 1 && !q->texel && !q->lerp) {                    /* most frequent: a colour times the coverage */
@@ -1285,7 +1314,7 @@ static bool paint_program(const painting *q, uint8_t rule, int how)
     program p;
     p.n = 0;
     uint32_t code = 0;
-    int T = 0, K = 1, F = 2, G = 3;     /* texel or colour, coverage, target, free */
+    int T = 0, K = 1;                   /* texel or colour, coverage */
     const uint32_t modulate = q->modulate ? HI(0, 0, 0, 0, 0, 0, A_MUL, 0, 0, 5, 0) : 0;
     if (how == 0) {
         if (!q->texel) {
@@ -1306,7 +1335,7 @@ static bool paint_program(const painting *q, uint8_t rule, int how)
     }
     if (how == 2) {
         if (!q->texel || modulate) return false;                /* the constants are in use, or no register is left for the colour */
-        T = 3; K = 0; G = 1;
+        T = 3; K = 0;
         code = CODE_PRELOAD(3, 1, 0);
         coverage_words(&p, rule, true, q->lookup, q->lerp);
         if (!q->lerp) {
@@ -1334,24 +1363,9 @@ static bool paint_program(const painting *q, uint8_t rule, int how)
             if (q->lerp) put(&p, LO_READ_XY(0, 2), 0);
         }
     }
-    if (q->lerp) {
-        /* out = (source * fs + target * fd) * coverage + target * (1 - coverage) */
-        int fc, fa, s = T;
-        if (q->fs != PGX_BF_ONE && q->fs != PGX_BF_ZERO) {
-            pgx_i_factor((uint32_t)q->fs, T, F, &fc, &fa);
-            put(&p, LO_IDLE, HI(C_MAD, T, fc & 15, fc >> 4, ZERO, G, A_MAD, T, fa, ZERO, G));
-            s = G;
-        }
-        if (q->fd != PGX_BF_ZERO) {
-            pgx_i_factor((uint32_t)q->fd, T, F, &fc, &fa);
-            if (q->fs == PGX_BF_ZERO) put(&p, LO_IDLE, HI(C_MAD, F, fc & 15, fc >> 4, ZERO, G, A_MAD, F, fa, ZERO, G));
-            else put(&p, LO_IDLE, HI(C_MAD, F, fc & 15, fc >> 4, s, G, A_MAD, F, fa, s, G));
-            s = G;
-        } else if (q->fs == PGX_BF_ZERO) { put(&p, LO_IDLE, HI(C_MAD, F, K, 3, ZERO, 0, A_MAD, F, 4 + K, ZERO, 0)); goto done; }
-        put(&p, LO_IDLE, HI(C_MAD, s, K, 1, ZERO, G, A_MAD, s, K, ZERO, G));
-        put(&p, LO_IDLE, HI(C_MAD, F, K, 3, G, 0, A_MAD, F, 4 + K, G, 0));
-    } else put(&p, how == 2 ? LO_IDLE : LO_NOT_EMPTY(K), HI(C_MAD, T, K, 1, ZERO, 0, A_MUL, 0, T, K, 0));
-done:
+    if (q->lerp) mix_words(&p, q, T, K);
+    else put(&p, how == 2 ? LO_IDLE : LO_NOT_EMPTY(K), HI(C_MAD, T, K, 1, ZERO, 0, A_MUL, 0, T, K, 0));
+
     if (p.n > pgx_i_dev.words) return false;
     if (how == 1 && p.n == 2) pgx_i_busy(p.w, p.n);
     run_program(&p, code, 0);
@@ -1859,7 +1873,7 @@ void pgx_v_end(uint8_t rule, const pgx_v_paint *q, const float *m, float alpha)
                 how = 1;
             }
         }
-        if (!paint_program(&p, rule, how)) {                    /* too long: in two passes */
+        if (!paint_program(&p, rule, how)) {                    /* not possible in one program: in two passes */
             convert(rule, 0);
             bind_stencil(PGX_A8);
             paint(q, m, alpha, &p);
@@ -2006,8 +2020,6 @@ static void body(const segment_t *s, uint32_t ends)
 }
 
 PGX_INLINE bool straight(const segment_t *a, const segment_t *b) { return fabsf(a->d.x * b->d.y - a->d.y * b->d.x) < 0.05f; }
-
-/* the end of a line, as it comes back from the middle of its corners */
 
 static int area(point a, point b, point c) { return (int)(0.5f * fabsf((b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x))); }
 
@@ -2751,8 +2763,6 @@ uint32_t pgx_v_draw(const pgx_v_shape *s, const float *box, const float *m, cons
     }
     return result(old);
 }
-
-/* Quad without stencil */
 
 /* Shapes without stencil, in the pieces of the original library */
 typedef enum shape_kind_e { SHAPE_DISC, SHAPE_CIRCLE, SHAPE_ELLIPSE, SHAPE_ROUNDED, SHAPE_RING, SHAPE_QUAD, SHAPE_FRAME, SHAPE_OUTLINE } shape_kind_t;
