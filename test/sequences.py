@@ -6,7 +6,7 @@ pictures: does every function leave the state as the original does, within a lis
     python test/sequences.py ELF_PICOGFX ELF_VENDOR h7s7|u5g9 COUNT [FIRST_SEED]
 
 The programs are those of test/build.sh. Prints sequences that differ, shortened to what is needed. Left out are functions
-after which the state is known to differ, see the README: vector graphics, filters, pgx_clear(), and images of size 0."""
+after which the state is known to differ, see the README: vector graphics and filters."""
 import os, random, struct, sys
 from compare import Machine, W, HERE, arguments
 
@@ -54,7 +54,8 @@ DRAW = {
     'draw_rounded_rect': lambda: (i(0, 60), i(0, 60), i(1, 60), i(1, 60), i(0, 24), colour()), 'draw_rect': lambda: (i(0, 60), i(0, 60), i(1, 60), i(1, 60), colour()),
     'draw_triangle_aa': lambda: xy(3) + [f(-3, 9), colour()], 'draw_quad_aa': lambda: (f(0, 30), f(0, 30), f(80, 127), f(0, 30), f(80, 127), f(80, 127), f(0, 30), f(80, 127), f(-1, 9), colour()),
     'draw_circle': lambda: (i(20, 100), i(20, 100), i(1, 40), colour()), 'draw_circle_aa': lambda: (f(20, 100), f(20, 100), f(4, 40), f(1, 6), colour()), 'draw_line': lambda: [i(0, 127) for _ in range(4)] + [colour()],
-    'blit': lambda: (i(-20, 90), i(-20, 90)), 'blit_rect_fit': lambda: (i(0, 60), i(0, 60), i(1, 90), i(1, 90)),
+    'clear': lambda: (colour(),), 'blit': lambda: (i(-20, 90), i(-20, 90)), 'blit_rect_fit': lambda: (i(0, 60), i(0, 60), R.choice([0, i(-9, 90), i(1, 90), i(1, 90)]), i(0, 90)),
+    'transition_fade_zoom': lambda: (1, 2, 1, R.choice([0., 1., R.random()]), i(20, 64), i(20, 64)),
     'blit_rounded': lambda: (i(0, 60), i(0, 60), i(1, 30)), 'blit_rotate': lambda: (i(0, 60), i(0, 60), i(0, 7)),
     'blit_quad_fit': lambda: (f(0, 20), f(0, 20), f(90, 120), f(0, 20), f(80, 120), f(80, 120), f(0, 30), f(80, 120)),
     'transition_fade': lambda: (1, 2, 1, R.random(), i(20, 64), i(20, 64)), 'transition_stack_hor': lambda: (1, 2, R.random() * .9, i(20, 64), i(20, 64)),

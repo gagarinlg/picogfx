@@ -471,6 +471,62 @@ static void e_exact_paths(void) {
     pgx_vg_set_exact_paths(0);
 }
 
+/* The radial mode belongs to one texture: texels of the others are read at the plain coordinates. From left to right:
+   read before the program from texture 1 and 2, in the program from texture 1 and 2; above texture 1 is radial, below
+   it is texture 2. */
+static void e_radial_units(void) {
+    static const uint32_t start[4] = {0x141f8000u, 0x141f8800u, 0x141f0000u, 0x141f0000u};
+    pgx_cl_add_cmd(0x118, 0);
+    static const float m[9] = {1, 0, -40, 0, 1, -50, 0, 0, 1};
+    for (uint32_t i = 0; i < 9; i++) {
+        union {
+            float f;
+            uint32_t u;
+        } x = {m[i]};
+
+        pgx_cl_add_cmd(0x160 + 4 * i, x.u);
+    }
+
+    for (uint32_t i = 0; i < 8; i++) {
+        const uint32_t radial = i < 4 ? 1 : 2;
+        for (uint32_t t = 1; t < 3; t++) {
+            pgx_cl_add_cmd(16 * t, SRCB);
+            pgx_cl_add_cmd(16 * t + 4, 0x01000100u | (t == radial ? 0x800000u : 0));
+            pgx_cl_add_cmd(16 * t + 8, 0x00400040u);
+        }
+
+        const bool read = (i & 2) != 0;
+        pgx_cl_add_cmd(0xc4, 0);
+        if (read) {
+            pgx_cl_add_cmd(0xc8, 0x000c0001u | (1 + (i & 1)) << 7 | 8u | 1u << 12);
+            pgx_cl_add_cmd(0xcc, 0);
+        }
+
+        pgx_cl_add_cmd(0xc8, 0x000c0002u);
+        pgx_cl_add_cmd(0xcc, 0x80000009u);
+        pgx_cl_add_cmd(0x1d0, 1);
+        pgx_cl_add_cmd(0x11c, start[i & 3]);
+        pgx_cl_add_cmd(0x104, (4 + 64 * (i >> 2)) << 16 | (32 * (i & 3)));
+        pgx_cl_add_cmd(0x108, (60 + 64 * (i >> 2)) << 16 | (32 * (i & 3) + 30));
+        pgx_cl_add_cmd(0xff000100u, 2);
+    }
+}
+
+/* Glyphs with smooth edges on every core, above the ones of the original function */
+static void e_raster_font(void) {
+    static pgx_font_t* fonts[2]; /* the GPU needs them until it has finished, so they are freed by the next run */
+    vstart();
+    pgx_vg_bind_font(&vfont);
+    for (int i = 0; i < 2; i++) {
+        pgx_vg_destroy_raster_font(fonts[i]);
+        fonts[i] = i ? pgx_vg_generate_raster_font(60, 0) : pgx_vg_generate_raster_font_exact(60, 0);
+        pgx_bind_font(fonts[i]);
+        pgx_print("AB", 5, 2 + 62 * i, 118, 60, 0xff00ffffu, 0);
+    }
+
+    DONE;
+}
+
 /* Input that once did not come to an end or drew nonsense: numbers that are too large, dashes that are too short, a
    file with text but no font, thin lines and text with the exact lines, a pattern of one length around a file. */
 static void e_extremes(void) {
@@ -480,6 +536,8 @@ static void e_extremes(void) {
     static const float pattern[] = {10, 5}, fine[] = {1e-6f, 1e-6f}, one[] = {20};
 
     vstart();
+    pgx_vg_handle_large_coords(1, 1);
+    pgx_vg_enable_radial_gradients(1);
     pgx_vg_set_fill_rule(PGX_VG_STROKE);
     pgx_vg_stroke_set_width(4);
     pgx_vg_stroke_set_dash_pattern(pattern, 2);
@@ -525,6 +583,8 @@ static void e_extremes(void) {
     pgx_vg_print(vq, "AB", 60, 90, 60, 40, 0, 0);
     DONE;
     pgx_vg_set_exact_thin_lines(0);
+    pgx_vg_enable_radial_gradients(0);
+    pgx_vg_handle_large_coords(0, 0);
 }
 
 static void e_exact_lines(void) {
@@ -544,7 +604,9 @@ static void e_exact_lines(void) {
 static void e_isolated(void) {
     vstart();
     pgx_vg_bind_font(&vfont);
+    pgx_vg_enable_radial_gradients(1);
     pgx_vg_draw_tsvg_isolated(tsvg_data);
+    pgx_vg_enable_radial_gradients(0);
     DONE;
 }
 #endif
@@ -556,6 +618,8 @@ static void e_isolated(void) {
 #define e_rings         e_none
 #define e_exact_paths   e_none
 #define e_extremes      e_none
+#define e_radial_units  e_none
+#define e_raster_font   e_none
 #define e_second_vg     e_none
 #define e_isolated      e_none
 #define e_warp          e_none

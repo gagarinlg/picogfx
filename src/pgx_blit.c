@@ -42,11 +42,11 @@ void pgx_blit_rounded(int x, int y, int r) {
 }
 
 PGX_INLINE void fit(int dst_x, int dst_y, int dst_w, int dst_h, int src_x, int src_y, int src_w, int src_h) {
-    if (dst_w <= 0 || dst_h <= 0)
-        return;
-
     const float a = (float)src_w / (float)dst_w, e = (float)src_h / (float)dst_h;
     pgx_i_scaling(a, (float)src_x - a * (float)dst_x, e, (float)src_y - e * (float)dst_y);
+    if (dst_w <= 0 || dst_h <= 0)
+        return; /* the matrix stays, like in the original library */
+
     pgx_i_rect(dst_x, dst_y, pgx_i_end_of(dst_x, dst_w), pgx_i_end_of(dst_y, dst_h));
 }
 
@@ -232,20 +232,23 @@ void pgx_interpolate_tri_colors(float x0, float y0, float x1, float y1, float x2
                                 pgx_color_var_t* c1, pgx_color_var_t* c2) {
     /* The determinants are divided last, like in the original: whole coordinates and colours give an exact start. */
     const float xa = y1 - y2, xb = y2 - y0, xc = y0 - y1, ya = x2 - x1, yb = x0 - x2, yc = x1 - x0;
-    const float a = x1 * y2 - x2 * y1, b = x2 * y0 - x0 * y2, c = x0 * y1 - x1 * y0, det = a + b + c;
-    if (det == 0)
+    const float a = x1 * y2 - x2 * y1, b = x2 * y0 - x0 * y2, c = x0 * y1 - x1 * y0,
+                det = c + x1 * y2 - x2 * y1 + x2 * y0 - x0 * y2;
+    if (fabsf(det) <= 1e-5f) {
+        pgx_set_gradient(c0->r, c0->g, c0->b, c0->a, 0, 0, 0, 0, 0, 0, 0, 0);
         return;
-
-    /* the core starts at the uppermost corner */
-    const bool second = y1 < y0 || (y1 == y0 && x1 < x0);
-    float x = second ? x1 : x0, y = second ? y1 : y0;
-    if (y2 < y || (y2 == y && x2 < x)) {
-        x = x2;
-        y = y2;
     }
 
-    x = (float)pgx_i_max((int)(x + 0.5f), 0);
-    y = (float)pgx_i_max((int)(y + 0.5f), 0);
+    /* the core starts at the uppermost corner; pixels decide which one that is */
+    int left = (int)(x0 + 0.5f), top = (int)(y0 + 0.5f);
+    const int px[2] = {(int)(x1 + 0.5f), (int)(x2 + 0.5f)}, py[2] = {(int)(y1 + 0.5f), (int)(y2 + 0.5f)};
+    for (int i = 0; i < 2; i++)
+        if (py[i] < top || (py[i] == top && px[i] < left)) {
+            left = px[i];
+            top = py[i];
+        }
+
+    const float x = (float)pgx_i_max(left, 0), y = (float)pgx_i_max(top, 0);
 
     const float* const v[3] = {&c0->r, &c1->r, &c2->r};
     float start[4], dx[4], dy[4];

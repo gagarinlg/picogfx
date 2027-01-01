@@ -22,9 +22,16 @@ static bool begin(void) {
         return false;
     }
 
+    pgx_i_nothing_left();
     if (pgx_i.lost)
         pgx_i_restore(PGX_LOST_CLIP | PGX_LOST_TEX(0) | PGX_LOST_TEX(1) | PGX_LOST_TEX(2) | PGX_LOST_TEX(3));
-    pgx_i.lost |= CHANGED;
+    if (pgx_i.keep_state)
+        pgx_i.lost |= CHANGED;
+    else { /* the original library leaves its program and constants behind */
+        pgx_i.lost &= ~CHANGED;
+        pgx_i.left = CHANGED;
+    }
+
     pgx_i_set(PGX_REG_ROP, 1);
 
     return true;
@@ -479,6 +486,7 @@ static bool begin_image(const pgx_image_t* dst, const pgx_image_t* src) {
     if (!pgx_i_usable(dst, src) || dst->w != src->w || dst->h != src->h)
         return false;
 
+    pgx_i_nothing_left();
     pgx_i.lost |= IMAGES;
     pgx_i_bind_image(0, dst, 0);
     pgx_i_bind_image(1, src, 0);
@@ -506,6 +514,7 @@ int pgx_image_warp(const pgx_image_t* dst, const pgx_image_t* src, const pgx_ima
     if (pgx_stride_size(map->format, 0, 8) != 32 || dst->base == src->base || dst->base == map->base)
         return -1;
 
+    pgx_i_nothing_left();
     pgx_i.lost |= IMAGES | PGX_LOST_TEX(2);
     pgx_i_bind_image(0, dst, 0);
     pgx_i_bind_image(1, src, mode);

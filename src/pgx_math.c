@@ -502,10 +502,11 @@ int pgx_mat4x4_obj_to_win_coords(pgx_matrix4x4_t mvp, float x_orig, float y_orig
 
 /* ------------------------------------------------------------------ easing. "in" functions; the others follow by
    symmetry */
-#define SIN_QUARTER(p) pgx_sin_r((p) * (PI / 2)) /* p quarter turns */
-#define SIN_HALF(p)    pgx_sin_r((p) * PI)
-#define COS_HALF(p)    pgx_cos_r((p) * PI)
-#define SIN_13(p)      pgx_sin_r(13 * PI / 2 * (p)) /* 13 quarter turns */
+#define DEGREES        57.2957795f /* the way through degrees gives the last bits of the original library */
+#define SIN_QUARTER(p) pgx_sin((p) * (PI / 2) * DEGREES) /* p quarter turns */
+#define SIN_HALF(p)    pgx_sin((p) * PI * DEGREES)
+#define COS_HALF(p)    pgx_cos((p) * PI * DEGREES)
+#define SIN_13(p)      pgx_sin((p) * (13 * PI / 2) * DEGREES) /* 13 quarter turns */
 
 float pgx_ez_linear(float p) {
     return p;

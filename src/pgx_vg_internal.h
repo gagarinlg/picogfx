@@ -26,6 +26,7 @@ typedef struct pgx_v_paint_s {
     uint8_t type, wrap;
     bool locked;
     bool exact; /* conical: by the true angle */
+    bool plain; /* radial, but this GPU has no unit for it: drawn in the plain colour, which is an error */
     uint32_t color;
     float opacity;
     pgx_v_grad* grad;
@@ -68,7 +69,9 @@ typedef struct pgx_v_context_s {
     size_t dashes;
     float dash_phase;
     bool dash_reset;
-    bool masking, masking_shapes; /* the second one: also what is drawn without stencil */
+    bool radial_table;                     /* radial gradients without a unit for them */
+    bool cut_large, cut_alloc, cut_buffer; /* large coordinates: enabled, without buffer, buffer bound */
+    bool masking, masking_shapes;          /* the second one: also what is drawn without stencil */
     pgx_img_obj_t* mask;
     float mask_x, mask_y;
     int grad_size;

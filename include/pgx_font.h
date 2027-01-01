@@ -78,7 +78,8 @@ void pgx_print_to_position(const char* str, int* pos_x, int* pos_y, int x, int y
 /* Single line, given by the numbers of the glyphs in font->indexed_glyphs */
 void pgx_print_indexed(const int* ids, int id_count, int x, int y, uint32_t fg_col);
 void pgx_print_char_indexed(const int id, int x, int y, uint32_t fg_col);
-/* Always gives the width 0, like the original library. pgx_string_indexed_size() gives the real one. */
+/* With the offsets of the glyphs, which the printed text does not add up, like the original library.
+   pgx_string_indexed_size() gives the way the pen takes. */
 void pgx_string_indexed_get_bbox(const int* ids, int id_count, int* w, int* h, int max_w);
 void pgx_string_indexed_size(const int* ids, int id_count, int* w, int* h);
 int pgx_font_get_x_advance(void);

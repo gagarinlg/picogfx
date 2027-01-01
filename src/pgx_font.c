@@ -65,12 +65,9 @@ static const pgx_glyph_t* find(int c, const pgx_font_range_t** range) {
     return 0;
 }
 
-static int advance(int c, int last) {
-    const pgx_font_range_t* r;
-    const pgx_glyph_t* g = find(c, &r);
-    if (!g)
-        return font->xAdvance;
+#define NO_LIMIT 0xffffff /* width of a line */
 
+PGX_INLINE int kerned(const pgx_glyph_t* g, int last) {
     int x = g->xAdvance;
     if (font->kern_pairs)
         for (int i = 0; i < g->kern_length; i++)
@@ -78,6 +75,13 @@ static int advance(int c, int last) {
                 x += font->kern_pairs[g->kern_offset + (uint32_t)i].x_offset;
 
     return x;
+}
+
+static int advance(int c, int last) {
+    const pgx_font_range_t* r;
+    const pgx_glyph_t* g = find(c, &r);
+
+    return g ? kerned(g, last) : font->xAdvance;
 }
 
 static void begin(uint32_t color) {
@@ -146,6 +150,25 @@ typedef struct line_s {
     bool ends_line; /* the text ends with a line feed */
 } line;
 
+/* The line up to its end, without its width */
+static line whole_line(const char* s, int x) {
+    line l = {s, 0, x, 0, false};
+    for (;;) {
+        l.end = s;
+        const int c = (uint8_t)*s < 0x80 ? *s++ : pgx_i_utf8(&s);
+        if (!c)
+            return l;
+
+        if (c == '\n') {
+            if (*s)
+                l.next = s;
+            else
+                l.ends_line = true;
+            return l;
+        }
+    }
+}
+
 /* One line from s on, which begins at x. A word belongs to the line with one space behind it, even if that space is too
    much, and a word that is wider than a line is not split. The width includes the spaces at the end. */
 static line measure(const char* s, int x, int max_w, bool wrap) {
@@ -197,6 +220,8 @@ static line measure(const char* s, int x, int max_w, bool wrap) {
     }
 }
 
+/* This is not the width of the printed text: here a space is as wide as the font says, kerning begins anew with each
+   word, and a new line at the end does not count. So does the original library. */
 int pgx_string_get_bbox(const char* str, int* w, int* h, int max_w, uint32_t wrap) {
     int lines = 0, width = 0;
     if (w)
@@ -205,21 +230,45 @@ int pgx_string_get_bbox(const char* str, int* w, int* h, int max_w, uint32_t wra
         *h = 0;
     if (!font) {
         pgx_i_error(PGX_ERR_NO_BOUND_FONT);
-        return 0;
+        return -1;
     }
 
-    if (!str || !*str)
-        return 0;
+    if (!str)
+        return -1;
+    if (max_w <= 0)
+        max_w = NO_LIMIT;
 
-    for (const char* s = str; s;) {
-        line l = measure(s, 0, max_w, wrap != 0);
-        width = pgx_i_max(width, l.width);
-        lines++;
-        s = l.next;
+    for (const char* s = str; *s; lines++) {
+        int before = 0;
+        for (;;) {
+            const char* const word = s;
+            const char* at = s;
+            int c, last = 0, x = before;
+            while (c = pgx_i_utf8(&s), c && c != '\n' && c != ' ') {
+                x += advance(c, last);
+                last = c;
+                at = s;
+            }
+
+            if (wrap && before > 0 && x > max_w) {
+                x = before;
+                s = word;
+                c = '\n';
+            } else if (c == ' ') {
+                x += font->xAdvance;
+                before = x;
+                if (*s)
+                    continue;
+            } else if (!c)
+                s = at;
+
+            width = pgx_i_max(width, x);
+            break;
+        }
     }
 
     if (w)
-        *w = max_w > 0 ? pgx_i_min(width, max_w) : width;
+        *w = pgx_i_min(width, max_w);
     if (h)
         *h = lines * font->yAdvance;
 
@@ -266,7 +315,7 @@ void pgx_print_to_position(const char* str, int* pos_x, int* pos_y, int x, int y
 
     begin(fg_col);
     for (const char* s = str; s;) {
-        line l = measure(s, start, w, wrap);
+        line l = wrap || side ? measure(s, start, w, wrap) : whole_line(s, start);
         const bool pushed = start != 0 && (wrap || side) && l.width > w;
         const bool below = pushed || l.next == s;
         l.width -= start;
@@ -303,7 +352,7 @@ void pgx_print_to_position(const char* str, int* pos_x, int* pos_y, int x, int y
             if (!g)
                 continue; /* takes no space here, although the width includes it */
 
-            const int a = advance(c, last);
+            const int a = kerned(g, last);
             if (g->width) {
                 const int left = (int)px + a - g->xAdvance + g->xOffset;
                 draw(g->bitmapOffset, bitmap_end(r, g), g->width, left, baseline + g->yOffset, &box);
@@ -347,17 +396,17 @@ static const pgx_glyph_indexed_t* indexed(int id) {
     if (!g)
         return 0;
 
-    for (int i = 0; i < 65536 && g[i].bitmapOffset >= 0 && g[i].bitmapOffset < font->bitmap_size; i++)
-        if (g[i].id == id)
-            return &g[i];
+    for (; g->id != id; g++)
+        if (g[1].id < 0)
+            return 0;
 
-    return 0;
+    return g;
 }
 
 static int draw_indexed(int id, int x, int y) {
     const pgx_glyph_indexed_t* g = indexed(id);
     if (!g)
-        return font->xAdvance;
+        return 0;
 
     int end = g[1].bitmapOffset > g->bitmapOffset && g[1].bitmapOffset < font->bitmap_size ? g[1].bitmapOffset
                                                                                            : font->bitmap_size;
@@ -384,15 +433,23 @@ void pgx_print_char_indexed(const int id, int x, int y, uint32_t fg_col) {
 }
 
 void pgx_string_indexed_get_bbox(const int* ids, int id_count, int* w, int* h, int max_w) {
-    (void)ids;
-    (void)id_count;
-    (void)max_w;
     if (!font) {
         pgx_i_error(PGX_ERR_NO_BOUND_FONT);
         return;
     }
 
-    *w = 0;
+    if (!ids)
+        return;
+
+    int width = 0;
+    if (max_w <= 0)
+        max_w = NO_LIMIT;
+    for (int i = 0; i < id_count && width <= max_w; i++) {
+        const pgx_glyph_indexed_t* g = indexed(ids[i]);
+        width += g ? g->xOffset + g->xAdvance : 0;
+    }
+
+    *w = pgx_i_min(width, max_w);
     *h = font->yAdvance;
 }
 
@@ -405,7 +462,7 @@ void pgx_string_indexed_size(const int* ids, int id_count, int* w, int* h) {
     int width = 0;
     for (int i = 0; i < id_count; i++) {
         const pgx_glyph_indexed_t* g = indexed(ids[i]);
-        width += g ? g->xAdvance : font->xAdvance;
+        width += g ? g->xAdvance : 0;
     }
 
     *w = width;

@@ -296,8 +296,8 @@ enum counter_command_e {
 
 static void all_counters(uint32_t command) {
     /* counters in the upper bits, number of the group below */
-    static const uint32_t groups[3] = {0x1fffc0u, 0x1ffffc1u, 0xc2u};
-    for (int i = 0; i < 3; i++)
+    static const uint32_t groups[] = {0x1fffc0u, 0x1ffffc1u, 0xc2u, 0x7fc3u, 0x3fffffcdu};
+    for (size_t i = 0; i < sizeof groups / sizeof *groups; i++)
         pgx_ocd_write(command, groups[i]);
 }
 

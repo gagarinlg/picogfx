@@ -44,19 +44,24 @@ typedef struct pgx_i_tex_s {
 #define PGX_LOST_VERTEX_MODE 2048u /* the matrix of the vertices is still on */
 #define PGX_RAW_CODE         4u    /* in prog_const0: the program was chosen with a raw command, it is not prog[] */
 
+#define PGX_LEFT_BLEND 0x10000u /* no bit of a blend mode */
+
 typedef struct pgx_i_context_s {
     pgx_cmdlist_t *root, *cl; /* bound list; the piece of it that is being written */
     uint32_t shadow[PGX_SHADOW / 4];
     uint32_t known[PGX_SHADOW / 128 + 1];
     pgx_word imem[32];
     uint32_t imem_known;
-    int imem_next;
-    bool no_plain;    /* a program of full length has overwritten the resident word */
-    bool bent;        /* the last row of the matrix is not 0, 0, 1 */
-    bool blend_since; /* a blend mode with texture has been set after the last translation */
-    bool matrix_off;  /* a fill has switched the whole matrix to translation only, or a command of the user may have */
+    int imem_next, imem_last; /* where the next program goes, where the last one that was asked for begins */
+    bool no_plain;            /* a program of full length has overwritten the resident word */
+    bool bent;                /* the last row of the matrix is not 0, 0, 1 */
+    bool blend_since;         /* a blend mode with texture has been set after the last translation */
+    bool keep_state;          /* pgx_keep_state() */
+    bool matrix_off; /* a fill has switched the whole matrix to translation only, or a command of the user may have */
 
     uint32_t lost;
+    uint32_t left;       /* lost as well, but like in the original library only given back with the next blend mode */
+    uint32_t left_blend; /* PGX_LEFT_BLEND | the mode that the original library leaves, instead of that of the user */
     pgx_i_tex tex[4];
     uint32_t tex_color;
     int fg;            /* source of images: 0..3, -1 = none */
@@ -71,7 +76,7 @@ typedef struct pgx_i_context_s {
                                    that is not drawn */
     int gradient;
     float grad[3][4]; /* start, dx, dy */
-    float tri[6];     /* vertices set one by one */
+    float tri[6];     /* the last triangle */
     int overdraw;
     bool composed; /* a shape of several parts is being drawn; its gradient begins at ox, oy */
     int ox, oy;
@@ -99,6 +104,7 @@ extern pgx_i_device pgx_i_dev;
 void pgx_i_error(uint32_t e);
 void pgx_i_forget(void); /* the contents of the registers are unknown from here on */
 uint32_t* pgx_i_more(int words);
+uint32_t* pgx_i_more_state(int words);                   /* no error if there is no list */
 void pgx_i_poly(const float* v, int n, uint32_t cmd);    /* n corners and DRAW_CMD, nothing else */
 void pgx_i_strip(const float* v, int odd, uint32_t cmd); /* the next quad of a strip */
 void pgx_i_clip(int x0, int y0, int x1, int y1);
@@ -112,9 +118,11 @@ void pgx_i_close(pgx_cmdlist_t* cl);                                  /* finish 
 void pgx_i_factor(uint32_t f, int s, int d, int* colour, int* alpha); /* pgx_state.c */
 /* bring back what every list finds and leaves behind: the resident word, the last row of the matrix */
 void pgx_i_settle(void);
-int pgx_i_program(const pgx_word* w, int n); /* load if necessary, returns the address */
-void pgx_i_code(uint32_t ptr);               /* CODEPTR, both of them if there are two */
-void pgx_i_restore(uint32_t what);           /* give back state in "lost" */
+int pgx_i_program(const pgx_word* w, int n);           /* load if necessary, returns the address */
+void pgx_i_code(uint32_t ptr);                         /* CODEPTR, both of them if there are two */
+void pgx_i_restore(uint32_t what);                     /* give back state in "lost" */
+void pgx_i_foreign_blend(uint32_t mode, pgx_tex_t fg); /* without changing the blend mode of the user */
+void pgx_i_blend_left(uint32_t mode);
 void pgx_i_tex_regs(int unit, const pgx_i_tex* t);
 void pgx_i_draw(uint32_t cmd); /* restore, gradient, DRAW_CMD */
 void pgx_i_matrix(const float m[9]);
@@ -133,6 +141,12 @@ void pgx_i_gradient_regs(void);
 void pgx_i_gradient(int x, int y);    /* x, y: first pixel of what comes next */
 bool pgx_i_compose(float x, float y); /* a shape of several parts begins, x, y: its upper left corner */
 
+/* The library is about to draw on its own, or the user has set a blend mode: nothing is left as it was any more. */
+static inline void pgx_i_nothing_left(void) {
+    pgx_i.lost |= pgx_i.left;
+    pgx_i.left = 0;
+}
+
 /* what pgx_i_compose() returned */
 static inline void pgx_i_composed(bool begun) {
     if (begun)
@@ -145,9 +159,10 @@ void pgx_i_cover(int w, int h); /* one rectangle over the whole target */
 bool pgx_i_usable(const pgx_image_t* d, const pgx_image_t* s);
 void pgx_i_rect(int x0, int y0, int x1, int y1); /* x1, y1 exclusive */
 void pgx_i_image(float tx, float ty, int x0, int y0, int w, int h);
-void pgx_i_quad(const float* v, uint32_t aa); /* 8 values */
-void pgx_i_tri(const float* v, uint32_t aa);  /* 6 values */
-float pgx_i_sin_r(float r);                   /* exact */
+void pgx_i_quad(const float* v, uint32_t aa);                /* 8 values */
+void pgx_i_tri(const float* v, uint32_t aa);                 /* 6 values */
+void pgx_i_tri_corner(int i, float x, float y, uint32_t aa); /* the last triangle with one corner moved */
+float pgx_i_sin_r(float r);                                  /* exact */
 float pgx_i_cos_r(float r);
 int pgx_i_utf8(const char** s); /* next character, 0 at the end */
 void* pgx_i_alloc(size_t n);    /* zeroed */
@@ -213,6 +228,14 @@ PGX_INLINE uint32_t* pgx_i_room(int words) {
     const pgx_cmdlist_t* cl = pgx_i.cl;
     return cl && cl->offset + words + PGX_CL_TAIL <= cl->size ? (uint32_t*)cl->bo.base_virt + cl->offset
                                                               : pgx_i_more(words);
+}
+
+/* The same for functions that only set state. Without a list they report nothing, like those of the original library;
+   drawing functions do. */
+PGX_INLINE uint32_t* pgx_i_room_state(int words) {
+    const pgx_cmdlist_t* cl = pgx_i.cl;
+    return cl && cl->offset + words + PGX_CL_TAIL <= cl->size ? (uint32_t*)cl->bo.base_virt + cl->offset
+                                                              : pgx_i_more_state(words);
 }
 
 /* Registers whose value stays until the next write. STARTXY, ENDXY and the vertices share storage and are always
@@ -282,7 +305,7 @@ PGX_INLINE void pgx_i_set_known(uint32_t reg, uint32_t value) {
     if (pgx_i.known[reg / 128] >> (reg / 4 & 31) & 1u && pgx_i.shadow[reg / 4] == value)
         return;
 
-    uint32_t* p = pgx_i_room(2); /* a new list may begin here, after which nothing is known */
+    uint32_t* p = pgx_i_room_state(2); /* a new list may begin here, after which nothing is known */
     if (!p)
         return;
 

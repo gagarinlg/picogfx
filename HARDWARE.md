@@ -3,7 +3,7 @@
 | | |
 |---|---|
 | Document type | Unofficial reference manual, written from measurements |
-| Revision | 2.10, 1 January 2027 |
+| Revision | 2.11, 1 January 2027 |
 | Reference device | STM32H7S7 on an STM32H7S78-DK board |
 | Second device | STM32U5G9 on an STM32U5G9J-DK2 board, core variant with vector unit, section 11 |
 | Core identification | IDREG `0x86362000`, CONFIG `0xf4010104`, CONFIGH `0x00000023` |
@@ -285,7 +285,7 @@ Used by library functions; not measured (L).
 | 0x08c | Breakpoints: `0xffff` = enable, 0 = disable |
 | 0x098, 0x09c | Dirty region; writing `0x098` = 0 clears it. `0x098` reads `0xffffffff` (M). `0x098` holds the smallest, `0x09c` the largest y and x, inclusive, layout as CLIPMIN (M5) |
 | 0x0d0 | BURST_SIZE (H): (a << 4) + b, 16 encoded as 0. Not writable and without effect on speed on the STM32U5G9 (M5) |
-| 0x2f0, 0x2f4, 0x2f8, 0x2fc | DBG_STATUS, DBG_ADDR, DBG_DATA, DBG_CTRL (H). Write: index to `0x2f8`, value to `0x2f4`. Read: poll `0x2f0` until non-zero, then read `0x2f8`. Counter n: `0x2f8` = n, `0x2f4` = 8, then read. All read 0 on the STM32U5G9, no counter answered (M5) |
+| 0x2f0, 0x2f4, 0x2f8, 0x2fc | DBG_STATUS, DBG_ADDR, DBG_DATA, DBG_CTRL (H). Write: index to `0x2f8`, value to `0x2f4`. Read: poll `0x2f0` until non-zero, then read `0x2f8`. Counter n: `0x2f8` = n, `0x2f4` = 8, then read. Five groups of counters, `0x2f8` = `0x1fffc0`, `0x1ffffc1`, `0xc2`, `0x7fc3`, `0x3fffffcd`, each followed by `0x2f4` = 1 to start, 2 to stop, 4 to clear (L). All read 0 on the STM32U5G9, no counter answered (M5) |
 | 0x090, 0x094 | CGCMD, CGCTRL (H), clock gating. On the STM32U5G9 `0x094` is writable without effect on picture or speed (M5) |
 | 0xff0 | IRQ_ID (H). Reads 0 on the STM32U5G9 (M5) |
 | 0xff8 | SYS_INTERRUPT (H). On the STM32U5G9 it shows bits [3:0] of `0xff4` (M5) |
@@ -572,6 +572,8 @@ Formats 0x13 and 0x40..0x4d (2222, AL88, AL44, 1555, BGR variants, TSC12) are de
 - **RGB24 and BGR24** read the right channel order, but from wrong addresses with a line length of 256 bytes. Whether another layout works is unknown (?). On the STM32U5G9 both work as packed 24-bit formats, section 11.6.
 - **TSC** is a block compression. The encoding was not analysed (?).
 - **Raw data:** formats 0x01 and 0x1e pass 32 bits unchanged in both directions. Coordinates can therefore be read from a texture.
+
+**A8 as a target:** the STM32H7S7 stores the whole 32-bit colour of every pixel whose address is a multiple of 4 and ignores the other three (M). The STM32U5G9 writes the alpha of each pixel (section 11.6). For coverage use L8 on both.
 
 ### 6.2 Texture mode, FSTRIDE [23:16]
 | Bits | Meaning | |
@@ -1014,6 +1016,8 @@ The stencil has room for 15 windings in each direction. Compared with exact area
 
 Bit 7 of the texture mode, FSTRIDE [23], replaces the coordinate (u, v) by (0, sqrt(u² + v²)). The gradient is a texture one texel wide whose rows are the colours from the centre outwards. The matrix places the centre and scales the radius, so ellipses are possible. Clamp, repeat, border and mirror act on the radius. For 32,768 random positions the row was the integer part of the radius, except for radii less than 0.1 from a whole number.
 
+The bit belongs to the texture that is read: that texture is read at (0, length), whether it is preloaded or read by the program with the coordinates in r1. Other textures use their plain coordinates in the same draw command, also if TEX1 has the bit set.
+
 **Other observations (M5)**
 
 - MATMULT bit 28 = 1: u and v advance by 1 per pixel, m02 and m12 still apply, the scale factors do not. This is the bypass bit of the matrix (H). With the bit set, a primitive takes 24 cycles less (M, M5: 1,532 and 1,529 cycles less for 64 rectangles). Set it for everything without a texture as well, since the coordinates are calculated there too.
@@ -1311,16 +1315,16 @@ The library contains 24 image filters (`nema_blit_*`) that were found in none of
 - **Leftover constants.** `nema_blit_gamma` leaves C0 = `0x00000ff0`, `nema_blit_ycbcr_to_rgb` leaves C0 = `0x00ff0088`. A following `nema_set_blend` expects C0 = 0 but does not write it. A blend after gamma was tinted by up to 240 in red and 15 in green (M). Write `0x200` = 0 after these filters.
 - **Gamma table.** `nema_blit_gamma` spreads 256 bytes over a 4096-byte buffer, entry i at byte 16 * i + (i >> 4). A smaller buffer is overrun. The program reads only the first 256 bytes, so a grey ramp comes out black (M).
 - **`nema_blit_sharpen_gauss`** ends with writes to IMEM addresses 0x18..0x1f. They wrap around to words 8..15 and destroy the program. Without these writes and with an own draw command the result is correct, mean error 0.6 (M).
-- **`nema_vg_generate_raster_font`** never returns if the bitmap is smaller than 8192 bytes (L, S). It works at sizes 8 to 48 and returns NULL from 49 upwards (L).
+- **`nema_vg_generate_raster_font`** never returns if all bitmaps together have less than 8192 bytes (L, S). It returns NULL without an error if no target is bound that is at least as high as a line (S). It binds each glyph as an A8 target, which the STM32H7S7 cannot write: groups of four pixels at the edges get the same value (M). The fonts of the STM32U5G9 are clean (M5).
+- **Dashed strokes:** the loop that divides a line into dashes does not end for some lengths, 1 to 7 % of random TSVG files (S).
 - **Table filters.** Both filters with a table put entry i to byte 16 * i + (i >> 4), but the program looks at (i & 15) * 16 + (i >> 4). Only the first 16 entries are where they are read. `nema_blit_hist_equalization` allocates 256 bytes and writes up to byte 4095, beyond the end of its buffer; later calls read what earlier ones left (L).
 - **`nema_blit_gamma`** also exchanges red and blue and scales texture 1 to w x h (M).
 - **`nema_blit_warp`** draws a rectangle of the size of texture 1; w and h describe the map only (L).
 - **`nema_blit_bayer_L8_to_RGB`** reads texture 3, and w and h are half the size of the image (L).
 - **`nema_blit_yuv420_planar`, `nema_blit_yuv422_planar`** with stride -1 give the U and V planes a stride of 0 (L).
-- **`nema_blit_contrast_linear`** multiplies a sum that is already limited, which is too bright for ranges below 128, and writes beyond its array of 16 words for ranges below 18 (L).
+- **`nema_blit_contrast_linear`** multiplies a sum that is already limited, which is too bright for ranges below 128, and writes beyond its array of 16 words for very small ranges (L). On a core with 16 program words it then also overwrites the resident words, and nothing is drawn correctly until the next initialisation (S).
 - **`nema_blit_median`, `nema_blit_sharpen_laplace`, `nema_blit_debayer`** also write to rows above the target (M). The last pass of `debayer` starts with DRAW_COLOR in r0, so its result depends on what was drawn before (L).
 - **Filled ellipses, circles and rounded rectangles of the build without vector unit** lack parts with the non-zero rule (M).
-- **Strokes under a mask after a radial gradient** use constants that the gradient left behind (L).
 - **Accurate gradients:** the entries between two colour stops that the GPU does not fill keep what was in the memory (L).
 - **Failed initialisation.** If the ID check fails, the library treats all capability bits as 0 (L).
 
@@ -1346,7 +1350,7 @@ The library contains 24 image filters (`nema_blit_*`) that were found in none of
 Per shape the fill is drawn first, then the stroke. A file without the identifier is refused with error `0x8000`. Text needs a bound vector font.
 
 ### B.5 Parts of the library that were not executed
-Almost all functions were run in an emulator with many arguments. 71 % of the instructions of the Cortex-M33 PVG build and 73 % of those of the Cortex-M7 build were executed. The rest was searched for constants that did not occur before (S). It consists of error paths, text and memory functions, easing functions, combinations of path segments and programs for cores without a blend unit. All registers that it uses are listed in this manual: breakpoints (`0x080`, `0x08c`), debug registers (`0x2f0` to `0x2f8`), identification (`0x1ec`, `0x1f4`), initialisation (`0x0e8`, `0x0fc`). The only format that occurs nowhere else is the depth format `0x1d` (16 bits), which the two measured devices do not support. No further unknown bit was found.
+Almost all functions were run in an emulator with many arguments. 80 % of the instructions of the Cortex-M33 PVG build and 81 % of those of the Cortex-M7 build were executed. The rest was searched for constants that did not occur before (S). It consists of error paths, text and memory functions, easing functions, combinations of path segments and programs for cores without a blend unit. All registers that it uses are listed in this manual: breakpoints (`0x080`, `0x08c`), debug registers (`0x2f0` to `0x2f8`), identification (`0x1ec`, `0x1f4`), initialisation (`0x0e8`, `0x0fc`). The only format that occurs nowhere else is the depth format `0x1d` (16 bits), which the two measured devices do not support. No further unknown bit was found.
 
 ---
 
@@ -1382,6 +1386,7 @@ The scripts expect STM32CubeIDE 1.14 in `C:/ST` and a board connected through it
 ## Appendix D. Revision history
 | Revision | Date | Changes |
 |---|---|---|
+| 2.11 | 1 January 2027 | Radial mode belongs to the texture that is read; the statement on strokes under a mask after a radial gradient was wrong and is gone (11.3, B.2). Writing A8 on the STM32H7S7 confirmed (M). Groups of counters (4.7). Defects of raster fonts, dashes and the contrast filter (B.2) |
 | 2.10 | 1 January 2027 | ROP bit 26: when the library writes it, and comparison with and without it (8.2). Published together with picogfx (12.1, 12.3, appendix C) |
 | 2.9 | 1 January 2027 | Found while the vendor's pictures were reproduced exactly: smooth edges depend on direction and on the shape before (7.3), origin of the gradient of lines (7.4), ROP bit 26 (8.2), A8 as target with blending (11.6), return from a list needs `0x00050000` (3.5), more defects of the image filters (B.2), search of the code that was never executed (B.5) |
 | 2.8 | 31 December 2026 | Register sweep repeated on the STM32H7S7 (4.8, 11.6, 12.2). Speed of fills by pixel size and of tables (10.3) |

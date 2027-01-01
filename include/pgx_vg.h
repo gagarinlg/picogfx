@@ -35,16 +35,16 @@ typedef float pgx_vg_float_t;
 #define PGX_VG_ERR_INVALID_FILL_RULE      0x00000004U
 #define PGX_VG_ERR_INVALID_PAINT_TYPE     0x00000008U
 #define PGX_VG_ERR_INVALID_VERTEX_DATA    0x00000010U /* also a coordinate that is not a number or infinite */
-#define PGX_VG_ERR_NO_RADIAL_ENABLED      0x00000020U /* not used: radial gradients work on every core */
+#define PGX_VG_ERR_NO_RADIAL_ENABLED      0x00000020U /* no unit for them, see pgx_vg_enable_radial_gradients() */
 #define PGX_VG_ERR_NO_BOUND_CL            0x00000040U
 #define PGX_VG_ERR_INVALID_ARGUMENTS      0x00000080U
-#define PGX_VG_ERR_INVALID_ARC_DATA       0x00000100U /* not used: such an arc becomes a line */
+#define PGX_VG_ERR_INVALID_ARC_DATA       0x00000100U /* a ring without length. In paths such an arc becomes a line */
 #define PGX_VG_ERR_CL_FULL                0x00000200U
 #define PGX_VG_ERR_DRAW_OUT_OF_BOUNDS     0x00000400U /* not used: an invisible shape is no error */
 #define PGX_VG_ERR_INVALID_MASKING_OBJ    0x00000800U
 #define PGX_VG_ERR_INVALID_MASKING_FORMAT 0x00001000U
 #define PGX_VG_ERR_INVALID_LUT_IDX_FORMAT 0x00002000U
-#define PGX_VG_ERR_COORDS_OUT_OF_RANGE    0x00004000U /* not used: large coordinates are cut */
+#define PGX_VG_ERR_COORDS_OUT_OF_RANGE    0x00004000U /* see pgx_vg_handle_large_coords() */
 #define PGX_VG_ERR_EMPTY_TSVG             0x00008000U
 #define PGX_VG_ERR_NO_BOUND_FONT          0x00010000U
 #define PGX_VG_ERR_UNSUPPORTED_FONT       0x00020000U
@@ -82,7 +82,8 @@ void pgx_vg_set_fill_rule(uint8_t fill_rule); /* default: even-odd */
 uint32_t pgx_vg_set_global_matrix(pgx_matrix3x3_t m); /* applied after the matrix of the path */
 void pgx_vg_reset_global_matrix(void);
 /* Default PGX_BL_SRC_OVER | PGX_BLOP_SRC_PREMULT. Works with every mode: where the shape does not cover, the target
-   stays. Of the operations (PGX_BLOP_...) only SRC_PREMULT counts, the others are ignored. */
+   stays. Of the operations (PGX_BLOP_...) SRC_PREMULT is meant for it. The others act like in the original library:
+   all of them on shapes that are drawn without stencil, only some on paths and text. */
 void pgx_vg_set_blend(uint32_t blend);
 
 #define PGX_VG_QUALITY_BETTER  0x00U
@@ -118,19 +119,24 @@ void pgx_vg_stroke_set_dash_phase(float dash_phase);
    the part before it ended, as a dash. */
 void pgx_vg_stroke_reset_dash_phase(uint8_t enable);
 
-/* A mask (A1, A2, A4, A8 and their LE forms) multiplies the coverage of paths and text; outside of it nothing is drawn.
+/* A mask (A1, A2, A4 or A8) multiplies the coverage of paths and text; outside of it nothing is drawn.
    Its pixels are never interpolated. Like in the original library pgx_vg_masking() has no effect on shapes that are
    drawn without stencil: rectangles, circles, ellipses, rings and lines in most cases. With pgx_vg_masking_all() the
    mask acts on them, too. */
 void pgx_vg_masking(uint8_t masking);
 void pgx_vg_masking_all(uint8_t masking);
 uint32_t pgx_vg_set_mask(pgx_img_obj_t* mask_obj);
+/* also A1LE, A2LE and A4LE, which the original library refuses */
+uint32_t pgx_vg_set_mask_any_order(pgx_img_obj_t* mask_obj);
 void pgx_vg_set_mask_translation(float x, float y);
 
-/* These functions exist for old source code and change nothing. Shapes beyond the range of the hardware are always cut,
-   where the original library does it with large coordinates enabled; no buffer is needed. */
+/* Paths, lines and all shapes that need the stencil, such as rounded rectangles with a gradient, are refused with
+   PGX_VG_ERR_COORDS_OUT_OF_RANGE if they are visible and reach too far outside, see pgx_vg_get_coord_limits().
+   With enable = 1 they are cut instead. That needs a buffer of the program or allow_internal_alloc = 1, otherwise it is
+   PGX_VG_ERR_BAD_BUFFER. This library does not use the buffer, but asks for it like the original one. */
 void pgx_vg_handle_large_coords(uint8_t enable, uint8_t allow_internal_alloc);
 uint32_t pgx_vg_bind_clip_coords_buffer(void* segs, uint32_t segs_size, void* data, uint32_t data_size);
+/* always fails with PGX_VG_ERR_BAD_BUFFER, like the original one */
 uint32_t pgx_vg_bind_clip_coords_buf(void* segs, uint32_t segs_size_bytes, void* data, uint32_t data_size_bytes)
     PGX_OLD("use pgx_vg_bind_clip_coords_buffer");
 void pgx_vg_unbind_clip_coords_buf(void);
@@ -211,6 +217,10 @@ void pgx_vg_paint_set_grad_linear(PGX_VG_PAINT_HANDLE paint, PGX_VG_GRAD_HANDLE 
                                   float y1, pgx_tex_mode_t sampling_mode);
 void pgx_vg_paint_set_grad_conical(PGX_VG_PAINT_HANDLE paint, PGX_VG_GRAD_HANDLE grad, float cx, float cy,
                                    pgx_tex_mode_t sampling_mode);
+/* Cores without a unit for radial gradients draw the colour of the paint instead and report
+   PGX_VG_ERR_NO_RADIAL_ENABLED, like the original library. With 1 they draw the gradient with a table of 16 KB.
+   Call it after pgx_vg_init() and before pgx_vg_paint_set_type(), as paints take the setting over there. */
+void pgx_vg_enable_radial_gradients(int enable);
 void pgx_vg_paint_set_grad_radial(PGX_VG_PAINT_HANDLE paint, PGX_VG_GRAD_HANDLE grad, float x0, float y0, float r,
                                   pgx_tex_mode_t sampling_mode);
 /* The colours of the conical gradient follow an approximation of the angle, up to 4 degrees off, and no matrix. The
@@ -234,7 +244,7 @@ void pgx_vg_grad_destroy(PGX_VG_GRAD_HANDLE grad); /* only after the GPU has fin
 /* stops: rising from 0 to 1. Both functions copy the values. The accurate one does not mix the colours beyond a stop,
    which shows where two stops are at the same place; its first stop has to be at 0 and its last one at 1. Otherwise it
    leaves holes at the stops, like the original library; pgx_vg_grad_set_exact() is the same function without this
-   error. */
+   error. Both write to the bound command list, as the GPU draws the colours. */
 void pgx_vg_grad_set(PGX_VG_GRAD_HANDLE grad, int stops_count, float* stops, pgx_color_var_t* colors);
 void pgx_vg_grad_set_accurate(PGX_VG_GRAD_HANDLE grad, int stops_count, const float* stops,
                               const pgx_color_var_t* colors);
@@ -275,7 +285,8 @@ const pgx_buffer_t* pgx_vg_get_stencil(void);
 #define PGX_VG_TSVG_DISABLE_NONE    0x00000000U
 #define PGX_VG_TSVG_DISABLE_CAPS    0x00000001U
 #define PGX_VG_TSVG_DISABLE_JOINS   0x00000002U
-#define PGX_VG_TSVG_DISABLE_DASHING 0x00000003U /* a value of its own, not caps and joins together */
+#define PGX_VG_TSVG_DISABLE_DASHING 0x00000003U /* and with them caps and joins */
+/* One setting for each thread; pgx_init() and pgx_vg_init() set it back to NONE. */
 void pgx_vg_tsvg_disable_feature(uint32_t feature);
 void pgx_vg_draw_tsvg(const void* buffer); /* the buffer is trusted: offsets in it are not checked against its size */
 /* The same with a style of its own for each shape and the user's one afterwards. pgx_vg_draw_tsvg(), like the original
@@ -351,6 +362,9 @@ float pgx_vg_print_char(PGX_VG_PAINT_HANDLE paint, char ch, float x, float y, pg
    list is full, a glyph is larger than the stencil or 255 pixels wide, begins more than 128 pixels away from its place,
    or a height or advance is more than 255. */
 pgx_font_t* pgx_vg_generate_raster_font(int size, int pool);
+/* The same with smooth edges on every core. Cores without vector unit cannot write 8 bits of alpha: with the function
+   above, as with the original library, groups of four pixels at the edges get the same value there. */
+pgx_font_t* pgx_vg_generate_raster_font_exact(int size, int pool);
 void pgx_vg_destroy_raster_font(pgx_font_t* font);
 
 #ifdef __cplusplus

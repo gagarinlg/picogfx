@@ -472,11 +472,12 @@ TRANS(t_ih, NEMA_TRANS_INNERCUBE_H)
 TRANS(t_iv, NEMA_TRANS_INNERCUBE_V)
 TRANS(t_sh, NEMA_TRANS_STACK_H)
 TRANS(t_sv, NEMA_TRANS_STACK_V)
-TRANS(t_fade, NEMA_TRANS_FADE) TRANS(t_zoom, NEMA_TRANS_FADE_ZOOM)
+TRANS(t_fade, NEMA_TRANS_FADE)
+TRANS(t_zoom, NEMA_TRANS_FADE_ZOOM)
 
-    /* ------------------------------------------------------------------ text: a font with 95 made-up glyphs of 5 x 7
-       pixels */
-    static nema_glyph_t glyphs[96];
+/* ------------------------------------------------------------------ text: a font with 95 made-up glyphs of 5 x 7
+   pixels */
+static nema_glyph_t glyphs[96];
 static nema_font_range_t ranges[2];
 static nema_kern_pair_t kern[1] = {{'A', -2}};
 static uint8_t bitmaps[96 * 7 * 5] __attribute__((aligned(16)));
@@ -695,12 +696,12 @@ const test_case test_cases[] = {T(c_clear, 0),
 #ifdef TEST_VG
 #include "cases_vg.inc"
                                 T(a_vg_matrix, -1),
-                                T(a_vg_accurate_gradient, -1),
+                                T(a_vg_accurate_gradient, 1),
                                 T(a_vg_stencils, 0),
                                 T(a_vg_again, 0),
                                 T(a_vg_paint, -2),
                                 T(a_vg_values, 0),
-                                T(a_vg_clip_buffer, -1),
+                                T(a_vg_clip_buffer, 0),
                                 T(r_vg, 0),
                                 T(e_exact_stops, -3),
                                 T(e_exact_conical, -3),
@@ -711,5 +712,7 @@ const test_case test_cases[] = {T(c_clear, 0),
                                 T(e_rings, -3),
                                 T(e_exact_paths, -3),
                                 T(e_extremes, -3),
+                                T(e_radial_units, -3),
+                                T(e_raster_font, -3),
 #endif
                                 {0, 0, 0}};

@@ -84,6 +84,12 @@ void pgx_raster_quad_f(float x0, float y0, float x1, float y1, float x2, float y
 void pgx_raster_triangle_f(float x0, float y0, float x1, float y1, float x2, float y2) {
     const float v[6] = {x0, y0, x1, y1, x2, y2};
     float a = (x1 - x0) * (y2 - y0) - (x2 - x0) * (y1 - y0);
+    pgx_i.tri[0] = x0;
+    pgx_i.tri[1] = y0;
+    pgx_i.tri[2] = x1;
+    pgx_i.tri[3] = y1;
+    pgx_i.tri[4] = x2;
+    pgx_i.tri[5] = y2;
     if (a == 0 || (a > 0 && pgx_i.hidden & PGX_CULL_CW) || (a < 0 && pgx_i.hidden & PGX_CULL_CCW))
         return;
 
@@ -91,19 +97,15 @@ void pgx_raster_triangle_f(float x0, float y0, float x1, float y1, float x2, flo
 }
 
 void pgx_raster_triangle_p0_f(float x0, float y0) {
-    pgx_i.tri[0] = x0;
-    pgx_i.tri[1] = y0;
+    pgx_i_tri_corner(0, x0, y0, triangle_edges());
 }
 
 void pgx_raster_triangle_p1_f(float x1, float y1) {
-    pgx_i.tri[2] = x1;
-    pgx_i.tri[3] = y1;
+    pgx_i_tri_corner(1, x1, y1, triangle_edges());
 }
 
 void pgx_raster_triangle_p2_f(float x2, float y2) {
-    pgx_i.tri[4] = x2;
-    pgx_i.tri[5] = y2;
-    pgx_raster_triangle_f(pgx_i.tri[0], pgx_i.tri[1], pgx_i.tri[2], pgx_i.tri[3], x2, y2);
+    pgx_i_tri_corner(2, x2, y2, triangle_edges());
 }
 
 /* Corner i of a triangle goes into the registers of vertex 0, 1 or 2; the other two stay */
@@ -950,8 +952,9 @@ static void ring(float x, float y, float r, float w, bool smooth) {
 static void arc(float x, float y, float r, float w, float a, float b, float span, uint32_t aa, bool first, bool last) {
     float in, out;
     bend(r, w, &in, &out);
-    const float step = 90.0f / (float)steps(r);
-    const int n = pgx_i_ceil(span / step);
+    /* in this order: the original library rounds up to one piece more if the sum is just above a whole turn */
+    const float parts = span * (float)(4 * steps(r)) / 360, step = span / parts;
+    const int n = pgx_i_ceil(parts);
     const int32_t cx = fixed(x), cy = fixed(y);
     float c = pgx_cos(a), s = pgx_sin(a);
     corner_t v[4] = {{0, 0}, {cx + fixed(out * c), cy + fixed(out * s)}, {cx + fixed(in * c), cy + fixed(in * s)}};
@@ -1045,10 +1048,27 @@ static void frame(float x, float y, float w, float h, float r, float border) {
 }
 
 /* ------------------------------------------------------------------ shapes with a colour */
+/* Like in the original library the mode for filling stays. */
+static void leave_fill(const pgx_word* fill) {
+    if (pgx_i.keep_state) {
+        pgx_i.lost |= PGX_LOST_BLEND;
+        return;
+    }
+
+    pgx_i.prog[0] = *fill;
+    pgx_i.prog_n = 1;
+    pgx_i.prog_ptr = CODE(0);
+    pgx_i.prog_const0 = 0;
+    pgx_i.rop = 1;
+    pgx_i.left_blend = 0;
+}
+
 void pgx_clear(uint32_t rgba8888) {
     static const pgx_word fill = {LO_OUT, HI_END | HI_R0};
+    const uint32_t color = pgx_i.color;
     int gradient = pgx_i.gradient;
     pgx_i.gradient = 0;
+    pgx_i_nothing_left();
     pgx_i_restore(~(PGX_LOST_BLEND | PGX_LOST_GRAD));
     uint32_t still = pgx_i.lost & PGX_LOST_GRAD;
     pgx_i.lost = 0;
@@ -1074,22 +1094,25 @@ void pgx_clear(uint32_t rgba8888) {
     } else
         pgx_i_rect(0, 0, t->w > 0 ? t->w : 0x7fff, t->h > 0 ? t->h : 0x7fff);
     pgx_i.gradient = gradient;
-    pgx_i.lost = still | PGX_LOST_BLEND;
+    pgx_i.lost = still;
+    if (pgx_i.keep_state) {
+        pgx_i.color = color;
+        pgx_i.lost |= PGX_LOST_COLOR;
+    }
+
+    leave_fill(&fill);
 }
 
 void pgx_clear_depth(uint32_t val) {
-    if (!(pgx_i_dev.config & PGX_CONFIG_DEPTH) || pgx_i.tex[3].w <= 0)
+    if (!pgx_i.cl) {
+        pgx_i_error(PGX_ERR_NO_BOUND_CL);
         return;
+    }
 
-    static const pgx_word fill = {LO_OUT | 3u << 7, HI_END | HI_R0};
-    pgx_i_restore(~(PGX_LOST_BLEND | PGX_LOST_GRAD));
-    uint32_t still = pgx_i.lost & PGX_LOST_GRAD;
-    pgx_i.lost = 0;
-    pgx_i_set(PGX_REG_ROP, 1);
-    pgx_i_code(CODE(pgx_i_program(&fill, 1)));
+    /* Like the original library, which does this on cores without a depth unit as well */
+    pgx_set_blend(PGX_BL_SRC, PGX_TEX3, PGX_NOTEX, PGX_NOTEX);
     pgx_set_raster_color(val);
-    pgx_i_rect(0, 0, pgx_i.tex[3].w, pgx_i.tex[3].h);
-    pgx_i.lost = still | PGX_LOST_BLEND;
+    pgx_raster_rect(0, 0, pgx_i.tex[3].w, pgx_i.tex[3].h);
 }
 
 void pgx_draw_line(int x0, int y0, int x1, int y1, uint32_t c) {

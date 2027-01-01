@@ -64,13 +64,18 @@ static const pgx_vg_glyph_t* find(int c) {
     return 0;
 }
 
-static float kerning(const pgx_vg_glyph_t* g, int last) {
+static const pgx_vg_kern_pair_t* pair(const pgx_vg_glyph_t* g, int last) {
     const pgx_vg_kern_pair_t* k = pgx_v.font->kern_pairs;
     if (k && last)
         for (int i = 0; i < g->kern_length; i++)
             if (k[g->kern_offset + (uint32_t)i].left == (uint32_t)last)
-                return k[g->kern_offset + (uint32_t)i].x_offset;
+                return &k[g->kern_offset + (uint32_t)i];
     return 0;
+}
+
+static float kerning(const pgx_vg_glyph_t* g, int last) {
+    const pgx_vg_kern_pair_t* k = pair(g, last);
+    return k ? k->x_offset : 0;
 }
 
 static float advance(int c, int last) {
@@ -152,6 +157,7 @@ static line_t measure(const char* s, float max_w, bool wrap) {
     }
 }
 
+/* Like pgx_string_get_bbox() this is not the width of the printed text. Kerning takes half a pixel more. */
 int pgx_vg_string_get_bbox(const char* str, float* w, float* h, float max_w, uint32_t wrap) {
     int lines = 0;
     float width = 0;
@@ -160,18 +166,51 @@ int pgx_vg_string_get_bbox(const char* str, float* w, float* h, float max_w, uin
     if (h)
         *h = 0;
     if (!ready() || !str)
-        return 0;
+        return -1;
 
-    for (const char* s = str; s; lines++) {
-        const line_t l = measure(s, max_w, wrap != 0);
-        width = pgx_i_maxf(width, l.width);
-        s = l.next;
+    const pgx_vg_font_t* f = pgx_v.font;
+    const float k = pgx_v.font_scale;
+    if (!(max_w > 0))
+        max_w = 2147483648.0f;
+
+    for (const char* s = str; *s; lines++) {
+        float before = 0;
+        for (;;) {
+            const char* const word = s;
+            const char* at = s;
+            int c, last = 0;
+            float x = 0; /* on its own, so that the sum rounds like in the original library */
+            while (c = pgx_i_utf8(&s), c && c != '\n' && c != ' ') {
+                const pgx_vg_glyph_t* g = find(c);
+                x += k * (g ? g->xAdvance : f->xAdvance);
+                const pgx_vg_kern_pair_t* p = g ? pair(g, last) : 0;
+                if (p)
+                    x += k * p->x_offset - 0.5f;
+                last = c;
+                at = s;
+            }
+
+            x += before;
+            if (wrap && before > 0 && x > max_w) {
+                x = before;
+                s = word;
+            } else if (c == ' ') {
+                x += f->xAdvance * k;
+                before = x;
+                if (*s)
+                    continue;
+            } else if (!c)
+                s = at;
+
+            width = pgx_i_maxf(width, x);
+            break;
+        }
     }
 
     if (w)
-        *w = width;
+        *w = pgx_i_minf(width, max_w);
     if (h)
-        *h = (float)lines * pgx_v.font->size * pgx_v.font_scale;
+        *h = f->size * k * (float)lines;
 
     return lines;
 }
@@ -403,7 +442,9 @@ static bool small(int v, int low, int high) {
     return v >= low && v <= high;
 }
 
-pgx_font_t* pgx_vg_generate_raster_font(int size, int pool) {
+/* The bitmaps are laid out like those of the original library: each is as high as a line, with a column of room at both
+   sides. The original never returns if all bitmaps together have less than 8192 bytes. */
+static pgx_font_t* raster_font(int size, int pool, pgx_tex_format_t format) {
     if (!ready())
         return 0;
     if (size <= 0) {
@@ -422,19 +463,31 @@ pgx_font_t* pgx_vg_generate_raster_font(int size, int pool) {
     }
 
     const pgx_vg_font_t* f = pgx_v.font;
-    float k = scale_for(f, (float)size), b[4];
+    const float k = scale_for(f, (float)size);
+    const int height = ((int)(f->size * k + 0.5f) + 3) & ~3, missing = (int)(f->xAdvance * k);
     size_t glyphs = 0, ranges = 0, kerns = 0;
+    uint32_t columns = 0;
     for (const pgx_vg_font_range_t* r = f->ranges; r && r->glyphs; r++) {
         ranges++;
-        for (uint32_t i = 0; i <= r->last - r->first; i++, glyphs++)
-            if (f->kern_pairs && r->glyphs[i].kern_length
-                && r->glyphs[i].kern_offset + r->glyphs[i].kern_length > kerns)
-                kerns = r->glyphs[i].kern_offset + r->glyphs[i].kern_length;
+        for (uint32_t i = 0; i <= r->last - r->first; i++, glyphs++) {
+            const pgx_vg_glyph_t* g = &r->glyphs[i];
+            const int width = (int)((float)(g->bbox_xmax - g->bbox_xmin) * k) + 2;
+            if (!small(width, 0, 255) || width > pgx_v.w || !small((int)(g->xAdvance * k + 0.5f), 0, 255)
+                || !small((int)((float)g->bbox_xmin * k + 0.5f), -128, 127)) {
+                pgx_v_error(PGX_VG_ERR_INVALID_ARGUMENTS);
+                return 0;
+            }
+
+            columns += (uint32_t)width;
+            if (f->kern_pairs && g->kern_length && g->kern_offset + g->kern_length > kerns)
+                kerns = g->kern_offset + g->kern_length;
+        }
     }
 
-    int ascender = pgx_i_round(f->ascender * k), line_height = pgx_i_round(f->size * k),
-        missing = pgx_i_round(f->xAdvance * k);
-    if (!glyphs || !small(ascender, 0, 255) || !small(line_height, 0, 255) || !small(missing, 0, 255)) {
+    if (height > pgx_i.tex[0].h)
+        return 0; /* without an error, like the original library */
+
+    if (!glyphs || !small(height, 1, 255) || !small(missing, 0, 255) || height > pgx_v.h) {
         pgx_v_error(PGX_VG_ERR_INVALID_ARGUMENTS);
         return 0;
     }
@@ -455,41 +508,26 @@ pgx_font_t* pgx_vg_generate_raster_font(int size, int pool) {
         nr->glyphs = o;
         for (uint32_t i = 0; i <= r->last - r->first; i++, o++) {
             const pgx_vg_glyph_t* g = &r->glyphs[i];
-            int x0 = 0, y0 = 0, w = 0, h = 0, a = pgx_i_round(g->xAdvance * k);
-            if (glyph_box(g, k, 0, 0, b)) {
-                x0 = pgx_i_floor(b[0]);
-                y0 = pgx_i_floor(b[1]);
-                w = pgx_i_ceil(b[2]) - x0;
-                h = pgx_i_ceil(b[3]) - y0;
-            }
-
-            if (!small(x0, -128, 127) || !small(y0, -128, 127) || !small(w, 0, pgx_i_min(255, pgx_v.w)) || h > pgx_v.h
-                || !small(a, 0, 255)) {
-                pgx_v_error(PGX_VG_ERR_INVALID_ARGUMENTS);
-                pgx_host_free(n);
-                return 0;
-            }
-
             o->bitmapOffset = bytes;
-            o->width = (uint8_t)w;
-            o->xAdvance = (uint8_t)a;
-            o->xOffset = (int8_t)x0;
-            o->yOffset = (int8_t)y0;
-            if (f->kern_pairs) {
-                o->kern_offset = g->kern_offset;
-                o->kern_length = g->kern_length;
-            }
-
-            bytes += (uint32_t)(w * h);
+            o->width = (uint8_t)((int)((float)(g->bbox_xmax - g->bbox_xmin) * k) + 2);
+            o->xAdvance = (uint8_t)(int)(g->xAdvance * k + 0.5f);
+            o->xOffset = (int8_t)(int)((float)g->bbox_xmin * k + 0.5f);
+            o->yOffset = 0;
+            o->kern_offset = g->kern_offset;
+            o->kern_length = f->kern_pairs ? g->kern_length : 0;
+            bytes += (uint32_t)o->width * (uint32_t)height;
         }
     }
 
     for (size_t i = 0; i < kerns; i++) {
         nk[i].left = f->kern_pairs[i].left;
-        nk[i].x_offset = (int8_t)pgx_i_min(127, pgx_i_max(-128, pgx_i_round(f->kern_pairs[i].x_offset * k)));
+        nk[i].x_offset = (int8_t)(int)(f->kern_pairs[i].x_offset * k - 0.5f);
     }
 
-    pgx_buffer_t bo = pgx_buffer_create_pool(pool, (int)bytes + 4);
+    /* the glyph behind the last one is needed for the height of that one; whole words, as they are cleared */
+    o->bitmapOffset = bytes;
+    bytes = ((columns + 3) & ~3u) * (uint32_t)height;
+    pgx_buffer_t bo = pgx_buffer_create_pool(pool, (int)bytes);
     void* p = bo.base_virt ? pgx_buffer_map(&bo) : 0;
     if (!p) {
         pgx_v_error(PGX_VG_ERR_BAD_BUFFER);
@@ -497,7 +535,7 @@ pgx_font_t* pgx_vg_generate_raster_font(int size, int pool) {
         return 0;
     }
 
-    memset(p, 0, bytes + 4);
+    memset(p, 0, bytes);
     pgx_buffer_flush(&bo);
     pgx_buffer_unmap(&bo);
     const pgx_font_t whole = {.bo = bo,
@@ -505,50 +543,50 @@ pgx_font_t* pgx_vg_generate_raster_font(int size, int pool) {
                               .bitmap_size = (int)bytes,
                               .bitmap = bo.base_virt,
                               .xAdvance = (uint8_t)missing,
-                              .yAdvance = (uint8_t)line_height,
-                              .max_ascender = (uint8_t)ascender,
+                              .yAdvance = (uint8_t)height,
                               .bpp = 8,
                               .kern_pairs = kerns ? nk : 0};
     pgx_i_copy(n, &whole, sizeof whole);
 
     /* the glyphs, each with its bitmap as target */
-    pgx_i_tex target = pgx_i.tex[0];
+    const pgx_i_tex target = pgx_i.tex[0];
     int clip[4];
     const bool masking = pgx_v.masking;
-    const uint32_t blend = pgx_v.blend;
+    const float base = (float)(int)(f->ascender * k + 0.5f);
     pgx_i_copy(clip, pgx_i.clip, sizeof clip);
     pgx_v.masking = false;
-    pgx_v.blend = PGX_BL_SRC_OVER | PGX_BLOP_SRC_PREMULT;
+    /* The original library leaves these two as they are here. */
+    pgx_v.blend = PGX_BL_SRC_OVER;
+    pgx_v.quality = PGX_VG_QUALITY_MAXIMUM;
     pgx_v_paint q;
     pgx_v_paint_init(&q);
     q.color = 0xffffffffu;
-    static const float one[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
     o = ng;
     for (const pgx_vg_font_range_t* r = f->ranges; r && r->glyphs; r++)
         for (uint32_t i = 0; i <= r->last - r->first; i++, o++) {
-            if (!o->width)
+            const pgx_vg_glyph_t* g = &r->glyphs[i];
+            if (!g->segment_length)
                 continue;
 
-            int h =
-                (int)(o[1].width || o[1].bitmapOffset ? o[1].bitmapOffset - o->bitmapOffset : bytes - o->bitmapOffset)
-                / o->width;
-            if (h <= 0)
-                continue;
-
-            const pgx_v_shape s = shape(&r->glyphs[i], k, -(float)o->xOffset, -(float)o->yOffset);
-            const float box[4] = {0, 0, o->width, (float)h};
-            pgx_i.tex[0] = (pgx_i_tex){(uint32_t)bo.base_phys + o->bitmapOffset, PGX_L8, 0, o->width, h, o->width};
+            const pgx_v_shape s = {f->segment + g->segment_offset,
+                                   g->segment_length,
+                                   f->data + g->data_offset,
+                                   g->data_length,
+                                   1,
+                                   1,
+                                   0,
+                                   0};
+            const float box[4] = {g->bbox_xmin, g->bbox_ymin, g->bbox_xmax, g->bbox_ymax};
+            const float m[9] = {k, 0, 1 - k * (float)g->bbox_xmin, 0, -k, base, 0, 0, 1};
+            pgx_i.tex[0] = (pgx_i_tex){(uint32_t)bo.base_phys + o->bitmapOffset, format, 0, o->width, height, o->width};
             pgx_i.clip[0] = pgx_i.clip[1] = 0;
             pgx_i.clip[2] = o->width;
-            pgx_i.clip[3] = h;
+            pgx_i.clip[3] = height;
             pgx_i.lost |= PGX_LOST_TEX(0) | PGX_LOST_CLIP;
-            if (pgx_v_begin(box, one, 0, &q, PGX_VG_FILL_NON_ZERO)) {
-                pgx_v_add_fill(&s, one);
-                pgx_v_end(PGX_VG_FILL_NON_ZERO, &q, one, 1);
-            }
+            pgx_v_draw(&s, box, m, &q, PGX_VG_FILL_NON_ZERO);
         }
+
     pgx_v.masking = masking;
-    pgx_v.blend = blend;
     pgx_i.tex[0] = target;
     pgx_i_copy(pgx_i.clip, clip, sizeof clip);
     pgx_i.lost |= PGX_LOST_TEX(0) | PGX_LOST_CLIP;
@@ -559,6 +597,14 @@ pgx_font_t* pgx_vg_generate_raster_font(int size, int pool) {
     }
 
     return n;
+}
+
+pgx_font_t* pgx_vg_generate_raster_font(int size, int pool) {
+    return raster_font(size, pool, PGX_A8);
+}
+
+pgx_font_t* pgx_vg_generate_raster_font_exact(int size, int pool) {
+    return raster_font(size, pool, PGX_L8);
 }
 
 void pgx_vg_destroy_raster_font(pgx_font_t* n) {

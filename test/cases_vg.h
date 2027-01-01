@@ -553,7 +553,7 @@ static void v_raster_font(void) {
     static nema_font_t* f;
     vstart();
     nema_vg_bind_font(&vfont);
-    f = nema_vg_generate_raster_font(20, 0);
+    f = nema_vg_generate_raster_font(86, 0); /* with less than 8192 bytes the original library hangs */
     nema_bind_font(f);
     nema_print("ABA\nB", 5, 5, 118, 118, 0xff00ffffu, 0);
     DONE;

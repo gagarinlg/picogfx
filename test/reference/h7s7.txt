@@ -15,7 +15,7 @@ a_text_layout 69dd38f9 0 0
 a_transitions fe8ef36d 0 0
 a_vg_accurate_gradient a7aaddbf 0 0
 a_vg_again d4f9b9d7 0 0
-a_vg_clip_buffer 390556a4 0 0
+a_vg_clip_buffer c0a5c326 0 2
 a_vg_matrix 6dee099f 0 0
 a_vg_paint 70bab0dc 0 0
 a_vg_stencils a4c4560a 0 0
@@ -110,8 +110,10 @@ e_mesh 5618039d 0 0
 e_palette ed96ba67 0 0
 e_patch 0f1d5409 0 0
 e_persp bbfb92a0 0 0
-e_rings b6efc820 0 0
-e_second 75c8890d 0 0
+e_radial_units 9e5f5a36 0 0
+e_raster_font 2f9c8a98 0 0
+e_rings 3eb5de53 0 0
+e_second 0ef59768 0 0
 e_second_vg bbef6ae9 0 0
 e_shader e6b5be93 0 0
 e_shadow e91bf469 0 0
@@ -172,7 +174,7 @@ v_mask_shapes 152621e7 0 0
 v_mask_smooth a14e1bcb 0 0
 v_mask_stroke 3c4c817e 0 0
 v_mask_text c0a5c326 0 0
-v_mask_tsvg 7697cced 0 0
+v_mask_tsvg 7697cced 0 20
 v_matrix f7f74d81 0 0
 v_palette bf68fbbb 0 0
 v_parts f52b67f1 0 0
@@ -180,9 +182,9 @@ v_persp 19513113 0 0
 v_polygon 19513113 0 0
 v_polyrel 19513113 0 0
 v_quads 97cbc685 0 0
-v_radial ea88a9fd 0 0
-v_radial2 161e066b 0 0
-v_raster_font 1fb827ab 0 0
+v_radial d78e9b1f 0 20
+v_radial2 d78e9b1f 0 20
+v_raster_font 40512f1c 0 0
 v_ring 01160c83 0 0
 v_ring_full 16c55887 0 0
 v_ring_turns 1ec0015a 0 0
@@ -206,4 +208,4 @@ v_text_right 62ba2cfc 0 0
 v_text_wrap fbb1a384 0 0
 v_texture 7f603e9f 0 0
 v_texture_repeat e37e4f7a 0 0
-v_tsvg c978348d 0 0
+v_tsvg bc2a6336 0 20

@@ -215,6 +215,7 @@ int pgx_reinit(void) {
     start_registers();
     pgx_i_forget();
     pgx_i.lost = PGX_LOST_ALL;
+    pgx_i.left = pgx_i.left_blend = 0;
 
     return 0;
 }
@@ -592,6 +593,10 @@ PGX_FAST uint32_t* pgx_i_more(int words) {
     return (uint32_t*)cl->bo.base_virt + cl->offset;
 }
 
+uint32_t* pgx_i_more_state(int words) {
+    return pgx_i.cl ? pgx_i_more(words) : 0;
+}
+
 PGX_FAST void pgx_i_cmd(uint32_t reg, uint32_t value) {
     uint32_t* p = pgx_i_room(2);
     if (!p)
@@ -608,12 +613,12 @@ PGX_FAST void pgx_i_set_any(uint32_t reg, uint32_t value) {
         if (pgx_i.known[reg / 128] >> (reg / 4 & 31) & 1u && pgx_i.shadow[reg / 4] == value)
             return;
 
-        p = pgx_i_room(2); /* a new list may begin here, after which nothing is known */
+        p = pgx_i_room_state(2); /* a new list may begin here, after which nothing is known */
         if (!p)
             return;
 
         pgx_i_note(reg, value);
-    } else if (!(p = pgx_i_room(2)))
+    } else if (!(p = pgx_i_room_state(2)))
         return;
 
     p[0] = reg;
@@ -661,6 +666,8 @@ static PGX_RARE void restore_before(uint32_t reg) {
     if (reg >= PGX_REG_GRAD_DX(0) && reg <= PGX_REG_GRAD_START(3) && !pgx_i.gradient)
         pgx_i_gradient_regs();
 
+    if (pgx_i.left_blend)
+        pgx_i_restore(PGX_LOST_BLEND);
     if (reg == PGX_REG_CODEPTR && pgx_i.lost & PGX_LOST_BLEND) { /* instead of the blend mode comes another program */
         pgx_i_set(PGX_REG_ROP, pgx_i.rop);
         pgx_i.lost &= ~PGX_LOST_BLEND;
@@ -672,6 +679,17 @@ static PGX_RARE void restore_before(uint32_t reg) {
                              || reg == PGX_REG_CODEPTR2 || reg == PGX_REG_CMDADDR || reg == PGX_REG_CMDSIZE
                              || reg >= PGX_SHADOW;
     pgx_i_restore(~(PGX_LOST_GRAD | (needs_blend ? 0 : PGX_LOST_BLEND)));
+}
+
+/* A raw command replaces what vector graphics have left in a register, so the next blend mode must not undo it. */
+static PGX_RARE void left_no_more(uint32_t reg) {
+    reg &= 0xffffffu;
+    if (reg < PGX_REG_TEX_BASE(4))
+        pgx_i.left &= ~PGX_LOST_TEX(reg / 16);
+    else if (reg == PGX_REG_TEX_COLOR || reg == PGX_REG_DRAW_COLOR)
+        pgx_i.left &= ~PGX_LOST_COLOR;
+    else if (reg == PGX_REG_DST_KEY || reg == PGX_REG_ROP_COLOR || (reg >= PGX_REG_CONST(0) && reg <= PGX_REG_CONST(3)))
+        pgx_i.left &= ~PGX_LOST_CONST;
 }
 
 /* Most registers only have to be remembered: those of pgx_i_filtered() without matrix, programs and ROP. Drawing and
@@ -689,8 +707,13 @@ PGX_INLINE bool noted(uint32_t r, uint32_t value) {
 
 void pgx_cl_add_cmd(uint32_t reg, uint32_t data) {
     const uint32_t r = reg & 0xffffffu;
+    if (!pgx_i.cl)
+        return; /* no error, as in the original library */
+
     if (pgx_i.lost)
         restore_before(reg);
+    if (pgx_i.left)
+        left_no_more(reg);
 
     if (!noted(r, data)) {
         if (of_matrix(r) && pgx_i_translated())
@@ -698,7 +721,7 @@ void pgx_cl_add_cmd(uint32_t reg, uint32_t data) {
         observe(reg, data);
     }
 
-    uint32_t* p = pgx_i_room(2);
+    uint32_t* p = pgx_i_room_state(2);
     if (!p)
         return;
 
@@ -718,6 +741,8 @@ int pgx_cl_add_multiple_cmds(int cmd_no, uint32_t* cmd) {
 
     for (int i = 0; pgx_i.lost && i < cmd_no; i++)
         restore_before(cmd[2 * i]);
+    for (int i = 0; pgx_i.left && i < cmd_no; i++)
+        left_no_more(cmd[2 * i]);
     for (int i = 0; pgx_i_translated() && i < cmd_no; i++)
         if (of_matrix(cmd[2 * i] & 0xffffffu))
             pgx_i_whole_matrix();
@@ -740,6 +765,7 @@ uint32_t* pgx_cl_get_space(int cmd_no) {
         return 0;
     if (pgx_i.lost)
         pgx_i_restore(~PGX_LOST_GRAD); /* afterwards it could undo what the caller writes */
+    pgx_i.left = 0;
     if (pgx_i_translated())
         pgx_i_whole_matrix();
 
@@ -1004,6 +1030,19 @@ void pgx_cl_return(void) {
 }
 
 /* ------------------------------------------------------------------ programs */
+/* Are these words in the program memory, beginning at word s? */
+PGX_INLINE bool loaded(int s, const pgx_word* w, int n, int size) {
+    if (s + n > size || pgx_i.imem[s].hi != w[0].hi)
+        return false;
+
+    for (int i = 0; i < n; i++) {
+        if (!(pgx_i.imem_known >> (s + i) & 1u) || pgx_i.imem[s + i].lo != w[i].lo || pgx_i.imem[s + i].hi != w[i].hi)
+            return false;
+    }
+
+    return true;
+}
+
 int pgx_i_program(const pgx_word* w, int n) {
     static const pgx_word plain = PGX_I_PLAIN;
     const int size = pgx_i_dev.words;
@@ -1016,13 +1055,14 @@ int pgx_i_program(const pgx_word* w, int n) {
         return (int)PGX_I_PLAIN_AT;
     }
 
+    if (loaded(pgx_i.imem_last, w, n, size))
+        return pgx_i.imem_last;
+
     for (int s = 0; s + n <= size && pgx_i.imem_known >> s; s++) {
-        int i = 0;
-        while (i < n && pgx_i.imem_known >> (s + i) & 1u && pgx_i.imem[s + i].lo == w[i].lo
-               && pgx_i.imem[s + i].hi == w[i].hi)
-            i++;
-        if (i == n)
+        if (loaded(s, w, n, size)) {
+            pgx_i.imem_last = s;
             return s;
+        }
     }
 
     int at = pgx_i.imem_next + n < size ? pgx_i.imem_next : 0;
@@ -1047,6 +1087,7 @@ int pgx_i_program(const pgx_word* w, int n) {
 
     pgx_i_end(p);
     pgx_i.imem_next = at + n;
+    pgx_i.imem_last = at;
     if (n == size)
         pgx_i.no_plain = true;
 
@@ -1126,13 +1167,13 @@ void pgx_ext_hold_deassert_imm(uint32_t n) {
 }
 
 void pgx_ext_hold_assert(uint32_t n, int stop) {
-    if (n < 4)
-        pgx_i_cmd((stop ? 0x08000000u : 0u) | PGX_REG_HOLD, 0x10001u << n);
+    if (pgx_i.cl)
+        pgx_i_cmd((stop ? 0x08000000u : 0u) | PGX_REG_HOLD, n < 4 ? 0x10001u << n : 0);
 }
 
 void pgx_ext_hold_deassert(uint32_t n) {
-    if (n < 4)
-        pgx_i_cmd(PGX_REG_HOLD, 0x10000u << n);
+    if (pgx_i.cl)
+        pgx_i_cmd(PGX_REG_HOLD, n < 4 ? 0x10000u << n : 0);
 }
 
 /* ------------------------------------------------------------------ allocator

@@ -83,7 +83,9 @@ static int lists(void) {
     CHECK(pgx_cl_check(&cl, &stats, &at) != PGX_CHECK_GOOD && at == 0);
 
     pgx_cl_unbind();
-    pgx_set_raster_color(0xff00ff00u);
+    pgx_set_raster_color(0xff00ff00u); /* only sets state */
+    CHECK(pgx_get_error() == 0);
+    pgx_fill_rect(0, 0, 4, 4, 0xff00ff00u);
     CHECK(pgx_get_error() == PGX_ERR_NO_BOUND_CL);
     pgx_cl_submit(0);
     CHECK(pgx_get_error() == PGX_ERR_INVALID_CL);
@@ -146,7 +148,7 @@ static int without_list(void) {
             break;
         }
 
-        CHECK(pgx_get_error() & PGX_ERR_NO_BOUND_CL);
+        CHECK(!(pgx_get_error() & PGX_ERR_NO_BOUND_CL) == (i == 5)); /* which only sets state */
     }
 
     return 0;

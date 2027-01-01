@@ -316,6 +316,9 @@ void pgx_set_tex_color(uint32_t color);
 int pgx_format_size(pgx_tex_format_t format);
 int pgx_stride_size(pgx_tex_format_t format, pgx_tex_mode_t wrap_mode, int width);
 int pgx_texture_size(pgx_tex_format_t format, pgx_tex_mode_t wrap_mode, int width, int height);
+/* The same, but with whole blocks of 4 rows for textures in Morton order, which the GPU reads; the original library
+   leaves the last rows out. */
+int pgx_texture_bytes(pgx_tex_format_t format, pgx_tex_mode_t wrap_mode, int width, int height);
 uint32_t pgx_rgba(unsigned char R, unsigned char G, unsigned char B, unsigned char A);
 uint32_t pgx_premultiply_rgba(uint32_t rgba);
 
@@ -378,6 +381,11 @@ void pgx_set_blend(uint32_t blending_mode, pgx_tex_t dst_tex, pgx_tex_t fg_tex, 
    - LUT takes the palette from the background texture if there is one, else from texture 2.
    pgx_set_blend_complete() applies all operations, SRC_PREMULT with the final alpha. */
 void pgx_set_blend_complete(uint32_t blending_mode, pgx_tex_t dst_tex, pgx_tex_t fg_tex, pgx_tex_t bg_tex);
+/* Like the original library, pgx_clear() leaves the mode for filling without blending. Vector graphics leave their
+   blend mode, colour and texture 1, and filters their program: set the blend mode again after them. With 1 the library
+   gives back everything that the program has set. Call it before the drawing whose state it is to keep. One setting
+   for each thread, back to 0 with pgx_init(). */
+void pgx_keep_state(int enable);
 
 static inline void pgx_set_blend_fill(uint32_t blending_mode) {
     pgx_set_blend(blending_mode, PGX_TEX0, PGX_NOTEX, PGX_NOTEX);
@@ -511,7 +519,8 @@ void pgx_raster_rounded_rect(int x0, int y0, int w, int h, int r);
 void pgx_raster_triangle(int x0, int y0, int x1, int y1, int x2, int y2);
 void pgx_raster_triangle_fx(int x0fx, int y0fx, int x1fx, int y1fx, int x2fx, int y2fx);
 void pgx_raster_triangle_f(float x0, float y0, float x1, float y1, float x2, float y2);
-/* set vertices one by one; p2 draws, so that strips and fans repeat only what changes */
+/* The last triangle again with one corner moved, for strips and fans. Each of them draws. Only directly after a
+   triangle: other shapes use the same registers. */
 void pgx_raster_triangle_p0_f(float x0, float y0);
 void pgx_raster_triangle_p1_f(float x1, float y1);
 void pgx_raster_triangle_p2_f(float x2, float y2);

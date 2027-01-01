@@ -4,13 +4,10 @@
 
     python test/maths.py ELF_PICOGFX ELF_VENDOR h7s7|u5g9 COUNT
 
-The programs are those of test/build.sh. The easing functions may be off by LAST_BITS: the original's compiler has joined operations
-in them."""
+The programs are those of test/build.sh."""
 import random, struct, sys
 from compare import arguments
 from fuzz import Program
-
-LAST_BITS = 3e-6
 
 R = random.Random(5)
 f32 = lambda x: struct.unpack('f', struct.pack('f', x))[0]
@@ -60,7 +57,6 @@ def main():
             different += 1
             worst = max([worst] + [abs(a - b) for a, b in zip(results[0][1], results[1][1]) if a == a and b == b])
             first = first or str((args, results[0][1][:4], results[1][1][:4]))
-        if name.startswith('ez_') and worst <= LAST_BITS: different = 0
         bad += different > 0
         if different: print('%-28s %d of %s different, at most %.3g, first: %s' % (name, different, count, worst, first))
 

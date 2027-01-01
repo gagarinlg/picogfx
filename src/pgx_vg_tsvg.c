@@ -114,17 +114,21 @@ static bool gradient(bytes t, pgx_v_paint* q) {
 
     pgx_vg_grad_set(pgx_v.tsvg_grad, (int)n, (float*)(uintptr_t)floats(stops), c);
     q->grad = pgx_v.tsvg_grad;
-    q->wrap = (uint8_t)(byte(t, 7, 0) & 0xc);
-    if (q->wrap == PGX_TEX_BORDER)
-        q->wrap = PGX_TEX_CLAMP;
+    q->wrap = (uint8_t)(byte(t, 7, 0) & 0xf); /* with the filter bits, like the original library */
     if (field(t, 10) && byte(t, 10, 1) == 0) {
         q->type = PGX_VG_PAINT_GRAD_RADIAL;
         q->g[0] = number(t, 4, 0);
         q->g[1] = number(t, 5, 0);
         q->g[2] = number(t, 6, 0.5f);
         q->g[3] = number(t, 11, 0.5f);
+        if (!pgx_i_dev.radial && !pgx_v.radial_table) { /* the original library then paints it black */
+            q->plain = true;
+            q->color = 0xff000000u;
+        }
     } else {
         q->type = PGX_VG_PAINT_GRAD_LINEAR;
+        if ((q->wrap & PGX_TEX_MIRROR) == PGX_TEX_BORDER)
+            q->wrap &= 1;
         for (uint32_t i = 0; i < 4; i++)
             q->g[i] = number(t, i, 0);
     }
@@ -154,19 +158,27 @@ static void stroke_style(bytes t) {
     if (!t)
         return;
 
+    /* a bit each: without dashes there are neither caps nor joins of the file */
     const int j = byte(t, 0, 0), c = byte(t, 1, 0);
-    if (pgx_v.tsvg_off != PGX_VG_TSVG_DISABLE_JOINS && j < (int)PGX_VG_JOIN_MAX)
-        pgx_v.join = (uint8_t)j;
-    if (pgx_v.tsvg_off != PGX_VG_TSVG_DISABLE_CAPS && c < (int)PGX_VG_CAP_MAX)
+    if (!(pgx_v.tsvg_off & PGX_VG_TSVG_DISABLE_JOINS)) {
+        if (j < (int)PGX_VG_JOIN_MAX)
+            pgx_v.join = (uint8_t)j;
+        pgx_v.miter = number(t, 2, 4);
+    }
+
+    if (!(pgx_v.tsvg_off & PGX_VG_TSVG_DISABLE_CAPS) && c < (int)PGX_VG_CAP_MAX)
         pgx_v.cap0 = pgx_v.cap1 = (uint8_t)c;
-    pgx_v.miter = number(t, 2, 4);
+
+    if ((pgx_v.tsvg_off & PGX_VG_TSVG_DISABLE_DASHING) == PGX_VG_TSVG_DISABLE_DASHING)
+        return;
 
     const bytes d = target(t, 3), n = field(t, 4);
     pgx_v.dashes = 0;
-    if (d && n && pgx_v.tsvg_off != PGX_VG_TSVG_DISABLE_DASHING) {
+    if (d && n && u32(n)) {
         const uint32_t k = u32(n);
         pgx_vg_stroke_set_dash_pattern(floats(d), k < length(d) ? k : length(d));
         pgx_v.dash_phase = number(t, 5, 0);
+        pgx_v.dash_reset = true; /* every part of a path begins with the first dash */
     }
 }
 
@@ -198,11 +210,8 @@ static void draw(bytes s, const float* outer, pgx_v_paint* q, bool apart) {
         float rx = number(d, 9, 0), ry = number(d, 10, 0);
         switch (byte(d, 0, 0)) {
         case 1:
-            if (rx > 0 || ry > 0)
-                pgx_vg_draw_rounded_rect(number(d, 1, 0), number(d, 2, 0), number(d, 7, 0), number(d, 8, 0),
-                                         rx > 0 ? rx : ry, ry > 0 ? ry : rx, t, h);
-            else
-                pgx_vg_draw_rect(number(d, 1, 0), number(d, 2, 0), number(d, 7, 0), number(d, 8, 0), t, h);
+            /* unlike in SVG files a missing radius is not the same as the other one */
+            pgx_vg_draw_rounded_rect(number(d, 1, 0), number(d, 2, 0), number(d, 7, 0), number(d, 8, 0), rx, ry, t, h);
             break;
         case 2:
             pgx_vg_draw_line(number(d, 3, 0), number(d, 4, 0), number(d, 5, 0), number(d, 6, 0), t, h);
@@ -277,8 +286,10 @@ static void draw_file(const void* buffer, bool apart) {
             pgx_v.width = number(line, 3, 1);
             if (apart && !style)
                 default_style();
+            const bool reset = pgx_v.dash_reset;
             stroke_style(style);
             draw(s, outer, &q, apart);
+            pgx_v.dash_reset = reset;
         }
     }
 

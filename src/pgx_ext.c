@@ -152,6 +152,7 @@ bool pgx_i_usable(const pgx_image_t* d, const pgx_image_t* s) {
 static void copy(const pgx_image_t* dst, const pgx_image_t* src, uint32_t mode) {
     static const pgx_word w = {LO_OUT, HI_END | HI_R0};
     const float m[9] = {(float)src->w / (float)dst->w, 0, 0, 0, (float)src->h / (float)dst->h, 0, 0, 0, 1};
+    pgx_i_nothing_left();
     pgx_i.lost |= LOST;
     pgx_i_bind_image(0, dst, 0);
     pgx_i_bind_image(1, src, mode);
@@ -190,6 +191,7 @@ static void blur_pass(const pgx_image_t* dst, const pgx_image_t* src, int dx, in
     blur3d_constants(c);
     c[2] = pgx_i_yx(-16 * dx, -16 * dy);
     c[3] = pgx_i_yx(16 * dx, 16 * dy);
+    pgx_i_nothing_left();
     pgx_i.lost |= LOST;
     pgx_i_bind_image(0, dst, 0);
     pgx_i_bind_image(1, src, 0);
@@ -359,6 +361,7 @@ static void state_save(uint32_t* s) {
 static void state_back(const uint32_t* s) {
     uint32_t grad = pgx_i.lost & PGX_LOST_GRAD;
     pgx_i_copy((uint8_t*)&pgx_i + STATE_AT, s, STATE_SIZE);
+    pgx_i_nothing_left();
     pgx_i.lost |= grad | LOST | PGX_LOST_COLOR;
 }
 
@@ -464,6 +467,8 @@ int pgx_set_shader(const uint32_t (*code)[2], int words, uint32_t codeptr, const
     if (constants)
         for (int i = 0; i < 4; i++)
             pgx_set_const_reg(i, constants[i]);
+    pgx_i_nothing_left();
+    pgx_i.left_blend = 0;
     pgx_i.lost |= PGX_LOST_BLEND;
     if (pgx_i.cl)
         pgx_i_restore(PGX_LOST_BLEND);

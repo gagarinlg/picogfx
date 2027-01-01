@@ -243,6 +243,11 @@ static uint32_t texel(int u, int x, int y) {
 static uint32_t sample(int u, uint32_t co) /* co: y << 16 | x, 12.4 each */
 {
     int x = s16(co), y = s16(co >> 16);
+    if (chip == PGX_SIM_U5G9 && reg[4 * u + 1] >> 23 & 1) { /* radial, a mode of this texture alone (M5) */
+        y = (int)fmin(floor(sqrt((double)x * x + (double)y * y) + 1e-4), 32767);
+        x = 0;
+    }
+
     if ((reg[4 * u + 1] >> 16 & 3) != 1)
         return texel(u, x >> 4, y >> 4);
 
@@ -358,6 +363,16 @@ static void output(int u, int x, int y, uint32_t s, int w, int direct) {
         uint8_t* p = mem(base + (uint32_t)y * stride + (uint32_t)x, 1, "target");
         if (p)
             *p = (uint8_t)o[3];
+        st.written++;
+        return;
+    }
+
+    /* measured: the other core stores the whole colour of every fourth pixel */
+    if (f == 0x08) {
+        const uint32_t adr = base + (uint32_t)y * stride + (uint32_t)x;
+        uint8_t* p = adr & 3 ? 0 : mem(adr, 4, "target");
+        for (int i = 0; p && i < 4; i++)
+            p[i] = (uint8_t)o[i];
         st.written++;
         return;
     }
@@ -689,11 +704,6 @@ static uint32_t coord(int x, int y) {
 
     u /= w;
     v /= w;
-    int mode = (int)(reg[5] >> 16);
-    if (chip == PGX_SIM_U5G9 && mode & 0x80) {
-        v = sqrt(u * u + v * v);
-        u = 0;
-    } /* radial, mode of texture 1 */
     double a = floor(u * 16 + 1e-4), b = floor(v * 16 + 1e-4);
     if (a > 32767)
         a = 32767;

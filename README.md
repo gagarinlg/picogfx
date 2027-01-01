@@ -89,51 +89,55 @@ Each of them does what the function of the original interface was probably meant
 | `pgx_set_blend` | `pgx_set_blend_complete` | applies every operation of the mode; the original leaves some out of some combinations |
 | `pgx_mat4x4_load_perspective_rh` | `pgx_mat4x4_perspective_rh` | last element 0 |
 | `pgx_draw_rounded_rect_aa` | `pgx_stroke_rounded_rect_aa` | leaves the flags of `pgx_enable_aa()` as they were |
-| `pgx_string_indexed_get_bbox` | `pgx_string_indexed_size` | the real width instead of 0 |
+| `pgx_string_indexed_get_bbox` | `pgx_string_indexed_size` | the width as it is printed; the original adds the offsets of all glyphs |
+| `pgx_vg_generate_raster_font` | `pgx_vg_generate_raster_font_exact` | smooth edges on the STM32H7S7 as well, whose GPU cannot write the format that the original uses |
 | `pgx_blit_sharpen_...`, `pgx_blit_debayer`, `pgx_blit_warp` and others | `pgx_image_...`, `pgx_table_...` | filters that do what their names say |
 | `pgx_vg_draw_path` | `pgx_vg_draw_path_perspective` | uses the last row of the matrix |
 | `pgx_vg_draw_ring` | `pgx_vg_draw_ring_transformed` | follows the global matrix and one of its own; takes any angle |
 | `pgx_vg_draw_tsvg` | `pgx_vg_draw_tsvg_isolated` | the style of one shape does not go on into the next |
 | `pgx_vg_grad_set_accurate` | `pgx_vg_grad_set_exact` | no holes at the stops |
 | `pgx_vg_paint_set_grad_conical` | `pgx_vg_paint_set_grad_conical_exact` | the true angle instead of an approximation, and follows the matrices |
+| `pgx_vg_set_mask` | `pgx_vg_set_mask_any_order` | takes the formats with the other bit order (`PGX_A1LE` and so on) as well |
+| `pgx_texture_size` | `pgx_texture_bytes` | rounds the height up as well for formats in Morton order |
 | `pgx_vg_masking` | `pgx_vg_masking_all` | the mask acts on rectangles, circles and lines too |
+| default | `pgx_keep_state(1)` | after vector graphics, filters and `pgx_clear()` everything that the program has set is valid again |
+| default | `pgx_vg_enable_radial_gradients(1)` | radial gradients on the STM32H7S7 as well, with a table of 16 KB; the original draws one colour and reports an error |
+| default | `pgx_vg_handle_large_coords(1, 1)` | shapes with large coordinates are cut; otherwise paths and lines are refused. An original function, its buffer is not needed here |
 | default | `pgx_vg_set_exact_paths(1)` | elliptical arcs are right if the matrix turns or mirrors, and closed parts have a corner at their start if another part follows |
 | default | `pgx_vg_set_exact_thin_lines(1)` | translucent lines thinner than a pixel are not mixed twice where they cross, at about ten times the cost |
 
 ## Differences from the original
 Known differences in the pictures, all others are mistakes of this library:
 
-- STM32H7S7: radial gradients are drawn, also in TSVG files. The original reports an error, since this GPU has no unit for them. They need a table of 16 KB.
-- STM32H7S7: filled ellipses, circles and rounded rectangles are complete with the non-zero fill rule; the original leaves parts out.
-- `pgx_vg_grad_set_accurate()`: the holes at the stops are transparent black. In the original they contain what was in the memory before.
-- A large shape is drawn if the clip buffer (`pgx_vg_bind_clip_coords_buffer()`) is too small; the original draws nothing.
-- Masked strokes do not depend on constants that an earlier drawing has left.
+- STM32H7S7: filled ellipses, circles and rounded rectangles are complete with the non-zero fill rule, also in TSVG files. The original uses a program there that it has never loaded, so the result depends on what was drawn before.
+- STM32H7S7: after `pgx_blit_contrast_linear()` with a very small range everything else is still drawn. The original overwrites its own programs then, or memory beyond an array.
+- A path that reaches out of the box given with `pgx_vg_path_set_shape_and_bbox()` is cut about one pixel earlier. Paths inside their box are the same.
+- Accurate gradients: where the original reads beyond the end of the array of stops, or leaves entries of the table as they were in memory, the entries are transparent black.
 - Nothing is written outside the target. `pgx_blit_median()`, `pgx_blit_sharpen_laplace()` and `pgx_blit_debayer()` of the original write to rows above it. On the STM32U5G9 the original's `debayer` leaves most pixels untouched, and here it does too, with other pixels in a few places.
-- Single pixels at the edges of rings, ellipses, arcs, dashes and very large shapes: corners may differ by 1/65536 of a pixel. In some turned letters this is a whole edge, and on the STM32U5G9 the faint seams that the original leaves in filled paths can lie elsewhere.
-- Vector graphics with large coordinates, and arcs of very flat ellipses, are drawn; the original refuses them with an error.
+- Single pixels at the edges of rings, ellipses, arcs, rounded rectangles, dashes and very large shapes, in about one of 200 random drawings: corners may differ by 1/65536 of a pixel. Rings whose line reaches their centre differ most often. In some turned letters this is a whole edge, and on the STM32U5G9 the faint seams that the original leaves in filled paths can lie elsewhere.
+- Large coordinates, if `pgx_vg_handle_large_coords()` is on: most shapes are the same, but about one of eight random paths differs in more than 20 pixels where it is cut. The original sometimes draws wedges there that do not belong to the path.
+- Large coordinates: with a clip buffer that is too small for a shape it is drawn; the original draws nothing. The outline of a rectangle that reaches beyond 1536 is drawn as an outline; the original fills it. Circles and rounded rectangles that reach far outside differ along their edge, and beyond +-32767 altogether.
 - Parts of a path that have only a start and no line: the original sometimes draws caps there, without a rule that could be found.
-- The easing functions with sine, exponent or root are up to 3e-6 off.
+- Drawing functions that follow vector graphics without setting the blend mode, colour and texture anew find the same state as with the original in most cases, but not after thin lines and opaque strokes of paths, and not after `pgx_blit_sharpen_gauss()` and the conversions from and to YCbCr and from Bayer patterns.
+- A colour key of the source (`PGX_BLOP_SRC_CKEY`) in vector graphics, with translucent colours or thin lines: smooth edges differ, mostly by 1 or 2 of 255 levels, for thin translucent lines by up to 58. The original headers do not allow this key there. 31 of 54,000 pictures of `test/vg_blend.py`, all with this key.
+- Operations with the stencils (`PGX_BLOP_STENCIL_...`) in vector graphics use coordinates that an earlier drawing has left; single pixels can differ.
 - `pgx_load_shader_codeptr()` and the like: a program in the last word of the program memory is overwritten by the next drawing function.
 
 Other differences:
 
-- `pgx_texture_size()` rounds the height up as well for formats in Morton order.
-- After vector graphics, filters and `pgx_clear()` the blend mode, colours, constants, clip rectangle and textures that the program has set are valid again. The original leaves what it needed itself, so a drawing that follows without setting them anew can differ.
-- Without a bound command list, functions that only set state report `PGX_ERR_NO_BOUND_CL` too; the original does so only when drawing.
-- After an image of size 0, also the last step of `pgx_transition_fade_zoom()`, the matrix stays as it was; the original writes one that cannot be used.
+- STM32U5G9: a second clip rectangle (`pgx_set_clip2()`) stays. The original uses it itself and switches it off after some rectangles and lines of the vector graphics.
 - A raw command that changes a single element of the matrix needs a matrix set by the program before it; what the drawing functions leave there is not the same.
-- `pgx_draw_rounded_rect()` and dashes return for every argument; the original does not with sizes around 10^9.
-- `pgx_vg_set_blend()` ignores all operations except `PGX_BLOP_SRC_PREMULT`, the only one the original allows there. The original does not check this, and some others, like the colour key of the target, act on a part of the shapes.
-- Locked paints act on each letter of a text.
-- Mask formats with the other bit order (`PGX_A1LE` and so on) are accepted.
+- Every function returns. The original does not in these cases: `pgx_draw_rounded_rect()` with sizes around 10^9, some dashed strokes (1 to 7 % of random TSVG files), and `pgx_vg_generate_raster_font()` if all glyphs together have less than 8192 bytes.
+
+The list comes from tests, and about 19 % of the original's code never ran in them: mostly error paths, memory functions, the cutting of large coordinates and variants for other cores. Further special cases are possible.
 
 ## Speed
 CPU and GPU time of the 185 comparable test pictures, sums in cycles. The library is measured against the original with the same test program, on the STM32U5G9J-DK2 and the STM32H7S78-DK:
 
 | | CPU | GPU |
 |---|---|---|
-| STM32U5G9 | 79 % of the original | 92 % |
-| STM32H7S7 | 40 % | 67 % |
+| STM32U5G9 | 78 % of the original | 92 % |
+| STM32H7S7 | 39 % | 68 % |
 
 No single picture takes longer, up to 1 % that depends on where the linker puts things. The exception is the clip-buffer case above, in which the original draws nothing.
 
@@ -159,11 +163,15 @@ python test/maths.py build/own_h7s7.elf build/vendor_h7s7.elf h7s7 200          
 python test/fuzz.py build/own_h7s7.elf build/vendor_h7s7.elf h7s7 100                  # random arguments
 python test/fuzz_vg.py build/own_h7s7.elf build/vendor_h7s7.elf h7s7 100               # random vector graphics
 python test/sequences.py build/own_h7s7.elf build/vendor_h7s7.elf h7s7 500            # random sequences of state changes
+python test/vg_blend.py build/own_h7s7.elf build/vendor_h7s7.elf h7s7                  # the same for vector graphics
+python test/direct.py build/own_h7s7.elf build/vendor_h7s7.elf h7s7 0 100              # functions the pictures do not reach
+python test/fuzz_tsvg.py build/own_h7s7.elf build/vendor_h7s7.elf h7s7 0 200           # random TSVG files
+python test/vg_masks.py build/own_h7s7.elf build/vendor_h7s7.elf h7s7 200              # masks after other drawings
 python test/blend.py build/own_h7s7.elf build/vendor_h7s7.elf h7s7 blit 2              # combinations of blend operations; also fill, compose, ...
 python -m nemac.test gcc                                                               # the shader compiler
 python test/board/board.py u5g9 --show sheet.png                                       # on a board; --show: on its display as well
 ```
-There are 209 test pictures. Those that exist in the original have to be the same in every pixel, including alpha, and leave the same error codes. The others, and those that differ on purpose, are compared with the checksums in `test/reference/`. Without `VENDOR`, use `-` in place of the vendor's program of `compare.py`; then all pictures are compared with the checksums. `lists.py`, `units.py` and the compiler's test do not need it, the others do. `UPDATE=1` writes new ones: look at the pictures before committing them.
+There are 211 test pictures. Those that exist in the original have to be the same in every pixel, including alpha, and leave the same error codes. The others, and those that differ on purpose, are compared with the checksums in `test/reference/`. Without `VENDOR`, use `-` in place of the vendor's program of `compare.py`; then all pictures are compared with the checksums. `lists.py`, `units.py` and the compiler's test do not need it, the others do. `UPDATE=1` writes new ones: look at the pictures before committing them.
 
 The simulator rounds the smoothed edges of triangles in its own way. So its pictures are not those of a chip, but the comparison of both libraries is valid, and has been repeated on both boards.
 
