@@ -7,8 +7,8 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
-void pgx_port_clean(const void *p, size_t n);           /* CPU has written, GPU will read */
-void pgx_port_invalidate(void *p, size_t n);            /* GPU has written, CPU will read. Also writes back first */
+void pgx_port_clean(const void* p, size_t n); /* CPU has written, GPU will read */
+void pgx_port_invalidate(void* p, size_t n);  /* GPU has written, CPU will read. Also writes back first */
 #ifdef __cplusplus
 }
 #endif

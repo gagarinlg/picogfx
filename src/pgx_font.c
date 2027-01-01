@@ -3,68 +3,91 @@
 /* Text with bitmap fonts. */
 #if defined(__GNUC__) && !defined(__clang__)
 /* whatever the project is built with; and no calls of memcpy() and memset(), which may be slow, in place of loops */
-#pragma GCC optimize ("O3", "no-tree-loop-distribute-patterns", "align-functions=16")
+#pragma GCC optimize("O3", "no-tree-loop-distribute-patterns", "align-functions=16")
 #endif
 
 #include "pgx_internal.h"
 #include "pgx_font.h"
 
-static PGX_THREAD_LOCAL pgx_font_t *font;
+static PGX_THREAD_LOCAL pgx_font_t* font;
 
-/* Next character of a UTF-8 string, 0 at the end. Invalid bytes are returned as they are, so Latin-1 text stays legible. */
-int pgx_i_utf8(const char **s)
-{
-    const uint8_t *p = (const uint8_t *)*s;
-    if (!*p) return 0;
-    int n = *p >= 0xf0 && *p < 0xf8 ? 3 : *p >= 0xe0 && *p < 0xf0 ? 2 : *p >= 0xc2 && *p < 0xe0 ? 1 : 0, c = n ? *p & (0x3f >> n) : *p;
+/* Next character of a UTF-8 string, 0 at the end. Invalid bytes are returned as they are, so Latin-1 text stays
+   legible. */
+int pgx_i_utf8(const char** s) {
+    const uint8_t* p = (const uint8_t*)*s;
+    if (!*p)
+        return 0;
+
+    int n = *p >= 0xf0 && *p < 0xf8   ? 3
+            : *p >= 0xe0 && *p < 0xf0 ? 2
+            : *p >= 0xc2 && *p < 0xe0 ? 1
+                                      : 0,
+        c = n ? *p & (0x3f >> n) : *p;
     for (int i = 1; i <= n; i++) {
-        if ((p[i] & 0xc0) != 0x80) { *s += 1; return *p; }
+        if ((p[i] & 0xc0) != 0x80) {
+            *s += 1;
+            return *p;
+        }
+
         c = c << 6 | (p[i] & 0x3f);
     }
+
     *s += 1 + n;
+
     return c;
 }
 
-void pgx_bind_font(pgx_font_t *f)
-{
+void pgx_bind_font(pgx_font_t* f) {
     font = f;
-    if (!f) { pgx_i_error(PGX_ERR_NO_BOUND_FONT); return; }
-    if (!f->bo.base_virt && f->bitmap) {                        /* read the bitmaps where they are */
+    if (!f) {
+        pgx_i_error(PGX_ERR_NO_BOUND_FONT);
+        return;
+    }
+
+    if (!f->bo.base_virt && f->bitmap) { /* read the bitmaps where they are */
         f->bo.size = f->bitmap_size;
-        f->bo.base_virt = (void *)(uintptr_t)f->bitmap;
+        f->bo.base_virt = (void*)(uintptr_t)f->bitmap;
         f->bo.base_phys = (uintptr_t)f->bitmap;
     }
 }
 
-int pgx_font_get_x_advance(void) { return font ? font->xAdvance : 0; }
+int pgx_font_get_x_advance(void) {
+    return font ? font->xAdvance : 0;
+}
 
 /* ------------------------------------------------------------------ glyphs */
-static const pgx_glyph_t *find(int c, const pgx_font_range_t **range)
-{
-    for (const pgx_font_range_t *r = font->ranges; r && r->glyphs; r++)
-        if ((uint32_t)c >= r->first && (uint32_t)c <= r->last) { *range = r; return &r->glyphs[(uint32_t)c - r->first]; }
+static const pgx_glyph_t* find(int c, const pgx_font_range_t** range) {
+    for (const pgx_font_range_t* r = font->ranges; r && r->glyphs; r++)
+        if ((uint32_t)c >= r->first && (uint32_t)c <= r->last) {
+            *range = r;
+            return &r->glyphs[(uint32_t)c - r->first];
+        }
     return 0;
 }
 
-static int advance(int c, int last)
-{
-    const pgx_font_range_t *r;
-    const pgx_glyph_t *g = find(c, &r);
-    if (!g) return font->xAdvance;
+static int advance(int c, int last) {
+    const pgx_font_range_t* r;
+    const pgx_glyph_t* g = find(c, &r);
+    if (!g)
+        return font->xAdvance;
+
     int x = g->xAdvance;
     if (font->kern_pairs)
         for (int i = 0; i < g->kern_length; i++)
-            if (font->kern_pairs[g->kern_offset + (uint32_t)i].left == (uint32_t)last) x += font->kern_pairs[g->kern_offset + (uint32_t)i].x_offset;
+            if (font->kern_pairs[g->kern_offset + (uint32_t)i].left == (uint32_t)last)
+                x += font->kern_pairs[g->kern_offset + (uint32_t)i].x_offset;
+
     return x;
 }
 
-static void begin(uint32_t color)
-{
-    if (color >> 24 == 255) pgx_set_blend_blit(PGX_BL_SRC_OVER | PGX_BLOP_SRC_PREMULT);
+static void begin(uint32_t color) {
+    if (color >> 24 == 255)
+        pgx_set_blend_blit(PGX_BL_SRC_OVER | PGX_BLOP_SRC_PREMULT);
     else {
         pgx_set_blend_blit(PGX_BL_SIMPLE | PGX_BLOP_MODULATE_A);
         pgx_set_const_color(color);
     }
+
     pgx_set_tex_color(color);
 }
 
@@ -73,12 +96,13 @@ typedef struct text_box_s {
     int x0, y0, x1, y1;
 } text_box;
 
-static void draw(uint32_t offset, uint32_t end, int width, int x, int y, const text_box *box)
-{
-    static const uint8_t formats[9] = { 0, PGX_A1, PGX_A2, 0, PGX_A4, 0, 0, 0, PGX_A8 };
+static void draw(uint32_t offset, uint32_t end, int width, int x, int y, const text_box* box) {
+    static const uint8_t formats[9] = {0, PGX_A1, PGX_A2, 0, PGX_A4, 0, 0, 0, PGX_A8};
     uint8_t format = font->bpp <= 8 ? formats[font->bpp] : 0;
     int stride = (width * font->bpp + 7) / 8;
-    if (!format || stride <= 0 || end <= offset) return;
+    if (!format || stride <= 0 || end <= offset)
+        return;
+
     int h = (int)(end - offset) / stride;
 
     bool cut = false;
@@ -89,54 +113,61 @@ static void draw(uint32_t offset, uint32_t end, int width, int x, int y, const t
         y0 = pgx_i_max(y0, box->y0);
         x1 = pgx_i_min(x1, box->x1);
         y1 = pgx_i_min(y1, box->y1);
-        if (x0 >= x1 || y0 >= y1) return;
+        if (x0 >= x1 || y0 >= y1)
+            return;
     }
 
     pgx_bind_src_tex(font->bo.base_phys + offset, (uint32_t)width, (uint32_t)h, format, stride, PGX_FILTER_PS);
-    if (cut) pgx_blit_subrect(x0, y0, x1 - x0, y1 - y0, x0 - x, y0 - y);
-    else pgx_blit(x, y);
+    if (cut)
+        pgx_blit_subrect(x0, y0, x1 - x0, y1 - y0, x0 - x, y0 - y);
+    else
+        pgx_blit(x, y);
 }
 
 /* The bitmap of a glyph ends where the next one begins. The last glyph of a range has no neighbour in the table. */
-static uint32_t bitmap_end(const pgx_font_range_t *range, const pgx_glyph_t *g)
-{
+static uint32_t bitmap_end(const pgx_font_range_t* range, const pgx_glyph_t* g) {
     uint32_t end = (uint32_t)font->bitmap_size;
-    if (g != &range->glyphs[range->last - range->first]) return pgx_min2(g[1].bitmapOffset, end);
-    for (const pgx_font_range_t *r = font->ranges; r->glyphs; r++) {
+    if (g != &range->glyphs[range->last - range->first])
+        return pgx_min2(g[1].bitmapOffset, end);
+
+    for (const pgx_font_range_t* r = font->ranges; r->glyphs; r++) {
         uint32_t o = r->glyphs[0].bitmapOffset;
-        if (o > g->bitmapOffset && o < end) end = o;
+        if (o > g->bitmapOffset && o < end)
+            end = o;
     }
+
     return end;
 }
 
 /* ------------------------------------------------------------------ lines */
 typedef struct line_s {
-    const char *end, *next;             /* first character that is not drawn; beginning of the next line, 0 = none */
-    int  width, spaces;
-    bool ends_line;                     /* the text ends with a line feed */
+    const char *end, *next; /* first character that is not drawn; beginning of the next line, 0 = none */
+    int width, spaces;
+    bool ends_line; /* the text ends with a line feed */
 } line;
 
-/* One line from s on, which begins at x. A word belongs to the line with one space behind it, even if that space is too much, and a word
-   that is wider than a line is not split. The width includes the spaces at the end. */
-static line measure(const char *s, int x, int max_w, bool wrap)
-{
-    line l = { s, 0, x, 0, false };
+/* One line from s on, which begins at x. A word belongs to the line with one space behind it, even if that space is too
+   much, and a word that is wider than a line is not split. The width includes the spaces at the end. */
+static line measure(const char* s, int x, int max_w, bool wrap) {
+    line l = {s, 0, x, 0, false};
     wrap = wrap && max_w > 0;
     int last = 0;
 
     for (;;) {
-        const char *const word = s;
+        const char* const word = s;
         const int begin = l.width;
         int c;
 
         for (;;) {
-            const char *before = s;
+            const char* before = s;
             c = pgx_i_utf8(&s);
             if (c == 0 || c == '\n' || c == ' ') {
                 l.end = before;
                 break;
             }
-            if (c == '\r') continue;
+
+            if (c == '\r')
+                continue;
 
             l.width += advance(c, last);
             last = c;
@@ -148,11 +179,16 @@ static line measure(const char *s, int x, int max_w, bool wrap)
             l.width = begin;
             return l;
         }
+
         if (c == '\n') {
-            if (*s) l.next = s;
-            else l.ends_line = true;
+            if (*s)
+                l.next = s;
+            else
+                l.ends_line = true;
         }
-        if (c != ' ') return l;
+
+        if (c != ' ')
+            return l;
 
         l.width += advance(' ', last);
         l.spaces++;
@@ -161,85 +197,111 @@ static line measure(const char *s, int x, int max_w, bool wrap)
     }
 }
 
-int pgx_string_get_bbox(const char *str, int *w, int *h, int max_w, uint32_t wrap)
-{
+int pgx_string_get_bbox(const char* str, int* w, int* h, int max_w, uint32_t wrap) {
     int lines = 0, width = 0;
-    if (w) *w = 0;
-    if (h) *h = 0;
-    if (!font) { pgx_i_error(PGX_ERR_NO_BOUND_FONT); return 0; }
-    if (!str || !*str) return 0;
+    if (w)
+        *w = 0;
+    if (h)
+        *h = 0;
+    if (!font) {
+        pgx_i_error(PGX_ERR_NO_BOUND_FONT);
+        return 0;
+    }
 
-    for (const char *s = str; s; ) {
+    if (!str || !*str)
+        return 0;
+
+    for (const char* s = str; s;) {
         line l = measure(s, 0, max_w, wrap != 0);
         width = pgx_i_max(width, l.width);
         lines++;
         s = l.next;
     }
 
-    if (w) *w = max_w > 0 ? pgx_i_min(width, max_w) : width;
-    if (h) *h = lines * font->yAdvance;
+    if (w)
+        *w = max_w > 0 ? pgx_i_min(width, max_w) : width;
+    if (h)
+        *h = lines * font->yAdvance;
+
     return lines;
 }
 
-/* Positions are added up in single precision and cut off at the end, since that decides on which pixel a letter of centred or
-   justified text lands. */
-void pgx_print_to_position(const char *str, int *pos_x, int *pos_y, int x, int y, int w, int h, uint32_t fg_col, uint32_t align)
-{
-    if (!font) { pgx_i_error(PGX_ERR_NO_BOUND_FONT); return; }
-    if (!str || *pos_y >= h) return;
+/* Positions are added up in single precision and cut off at the end, since that decides on which pixel a letter of
+   centred or justified text lands. */
+void pgx_print_to_position(const char* str, int* pos_x, int* pos_y, int x, int y, int w, int h, uint32_t fg_col,
+                           uint32_t align) {
+    if (!font) {
+        pgx_i_error(PGX_ERR_NO_BOUND_FONT);
+        return;
+    }
+
+    if (!str || *pos_y >= h)
+        return;
 
     const bool wrap = (align & PGX_TEXT_WRAP) != 0;
     const uint32_t side = align & PGX_ALIGNX_MASK, height = align & PGX_ALIGNY_MASK;
-    const text_box box = { x, y, x + w, y + h };
+    const text_box box = {x, y, x + w, y + h};
     const int dy = font->yAdvance, rise = y + font->max_ascender;
     int start = *pos_x;
     float line_step = (float)dy, line_y = (float)(rise + *pos_y);
 
     if (height) {
         int lines = 0;
-        for (const char *s = *str ? str : 0; s; lines++) s = measure(s, 0, w, wrap).next;
+        for (const char* s = *str ? str : 0; s; lines++)
+            s = measure(s, 0, w, wrap).next;
 
         const int free_y = h - lines * dy;
-        if (height == PGX_ALIGNY_BOTTOM) line_y += (float)free_y;
-        else if (height == PGX_ALIGNY_CENTER) line_y += (float)free_y * 0.5f;
-        else if (free_y > 0 && lines) line_step += (float)free_y / (float)lines;
+        if (height == PGX_ALIGNY_BOTTOM)
+            line_y += (float)free_y;
+        else if (height == PGX_ALIGNY_CENTER)
+            line_y += (float)free_y * 0.5f;
+        else if (free_y > 0 && lines)
+            line_step += (float)free_y / (float)lines;
     }
+
     if (!*str) {
         *pos_y = (int)line_y - rise;
         return;
     }
 
     begin(fg_col);
-    for (const char *s = str; s; ) {
+    for (const char* s = str; s;) {
         line l = measure(s, start, w, wrap);
         const bool pushed = start != 0 && (wrap || side) && l.width > w;
         const bool below = pushed || l.next == s;
         l.width -= start;
-        if (pushed) {                                           /* the whole line goes below when it does not fit behind the start */
+        if (pushed) { /* the whole line goes below when it does not fit behind the start */
             l.end = l.next = s;
             l.width = l.spaces = 0;
         }
 
         const int free_x = w - l.width, baseline = (int)line_y;
         float px = (float)(x + start), stretch = 0;
-        if (side == PGX_ALIGNX_RIGHT) px = (float)(x + free_x);
-        else if (side == PGX_ALIGNX_CENTER) px = (float)x + (float)free_x * 0.5f;
+        if (side == PGX_ALIGNX_RIGHT)
+            px = (float)(x + free_x);
+        else if (side == PGX_ALIGNX_CENTER)
+            px = (float)x + (float)free_x * 0.5f;
         else if (side == PGX_ALIGNX_JUSTIFY) {
             px = (float)x;
-            if (l.next == l.end && l.spaces) l.spaces--;        /* the space at which the line was broken */
-            if (l.spaces > 0 && free_x > 0) stretch = (float)free_x / (float)l.spaces;
+            if (l.next == l.end && l.spaces)
+                l.spaces--; /* the space at which the line was broken */
+            if (l.spaces > 0 && free_x > 0)
+                stretch = (float)free_x / (float)l.spaces;
         }
 
         int last = 0;
         float before_space = 0;
         while (s < l.end) {
             const int c = pgx_i_utf8(&s);
-            if (c == '\r') continue;
+            if (c == '\r')
+                continue;
 
-            const pgx_font_range_t *r;
-            const pgx_glyph_t *g = find(c, &r);
-            if (px >= (float)box.x1) break;
-            if (!g) continue;                                   /* takes no space here, although the width includes it */
+            const pgx_font_range_t* r;
+            const pgx_glyph_t* g = find(c, &r);
+            if (px >= (float)box.x1)
+                break;
+            if (!g)
+                continue; /* takes no space here, although the width includes it */
 
             const int a = advance(c, last);
             if (g->width) {
@@ -247,7 +309,8 @@ void pgx_print_to_position(const char *str, int *pos_x, int *pos_y, int x, int y
                 draw(g->bitmapOffset, bitmap_end(r, g), g->width, left, baseline + g->yOffset, &box);
             }
 
-            if (c == ' ') before_space = px;
+            if (c == ' ')
+                before_space = px;
             px += (float)a + (c == ' ' ? stretch : 0);
             last = c;
         }
@@ -256,9 +319,11 @@ void pgx_print_to_position(const char *str, int *pos_x, int *pos_y, int x, int y
         *pos_x = (int)px - x;
         *pos_y = baseline - rise;
         s = l.next;
-        if (!s && !l.ends_line) return;
-        if (baseline - y >= h && !below) {                      /* the position stays at the end of the last line that reaches the bottom */
-            if (last == ' ' && l.end == s) *pos_x = (int)before_space - x;
+        if (!s && !l.ends_line)
+            return;
+        if (baseline - y >= h && !below) { /* the position stays at the end of the last line that reaches the bottom */
+            if (last == ' ' && l.end == s)
+                *pos_x = (int)before_space - x;
             return;
         }
 
@@ -266,60 +331,80 @@ void pgx_print_to_position(const char *str, int *pos_x, int *pos_y, int x, int y
         line_y = next_y;
         *pos_x = 0;
         *pos_y = (int)line_y - rise;
-        if (*pos_y >= h) return;
+        if (*pos_y >= h)
+            return;
     }
 }
 
-void pgx_print(const char *str, int x, int y, int w, int h, uint32_t fg_col, uint32_t align)
-{
+void pgx_print(const char* str, int x, int y, int w, int h, uint32_t fg_col, uint32_t align) {
     int px = 0, py = 0;
     pgx_print_to_position(str, &px, &py, x, y, w, h, fg_col, align);
 }
 
 /* ------------------------------------------------------------------ fonts whose glyphs have numbers */
-static const pgx_glyph_indexed_t *indexed(int id)
-{
-    const pgx_glyph_indexed_t *g = font->indexed_glyphs;
-    if (!g) return 0;
-    for (int i = 0; i < 65536 && g[i].bitmapOffset >= 0 && g[i].bitmapOffset < font->bitmap_size; i++) if (g[i].id == id) return &g[i];
+static const pgx_glyph_indexed_t* indexed(int id) {
+    const pgx_glyph_indexed_t* g = font->indexed_glyphs;
+    if (!g)
+        return 0;
+
+    for (int i = 0; i < 65536 && g[i].bitmapOffset >= 0 && g[i].bitmapOffset < font->bitmap_size; i++)
+        if (g[i].id == id)
+            return &g[i];
+
     return 0;
 }
 
-static int draw_indexed(int id, int x, int y)
-{
-    const pgx_glyph_indexed_t *g = indexed(id);
-    if (!g) return font->xAdvance;
-    int end = g[1].bitmapOffset > g->bitmapOffset && g[1].bitmapOffset < font->bitmap_size ? g[1].bitmapOffset : font->bitmap_size;
-    if (g->width) draw((uint32_t)g->bitmapOffset, (uint32_t)end, g->width, x + g->xOffset, y + font->max_ascender + g->yOffset, 0);
+static int draw_indexed(int id, int x, int y) {
+    const pgx_glyph_indexed_t* g = indexed(id);
+    if (!g)
+        return font->xAdvance;
+
+    int end = g[1].bitmapOffset > g->bitmapOffset && g[1].bitmapOffset < font->bitmap_size ? g[1].bitmapOffset
+                                                                                           : font->bitmap_size;
+    if (g->width)
+        draw((uint32_t)g->bitmapOffset, (uint32_t)end, g->width, x + g->xOffset, y + font->max_ascender + g->yOffset,
+             0);
+
     return g->xAdvance;
 }
 
-void pgx_print_indexed(const int *ids, int id_count, int x, int y, uint32_t fg_col)
-{
-    if (!font) { pgx_i_error(PGX_ERR_NO_BOUND_FONT); return; }
-    begin(fg_col);
-    for (int i = 0; i < id_count; i++) x += draw_indexed(ids[i], x, y);
-}
-void pgx_print_char_indexed(const int id, int x, int y, uint32_t fg_col) { pgx_print_indexed(&id, 1, x, y, fg_col); }
+void pgx_print_indexed(const int* ids, int id_count, int x, int y, uint32_t fg_col) {
+    if (!font) {
+        pgx_i_error(PGX_ERR_NO_BOUND_FONT);
+        return;
+    }
 
-void pgx_string_indexed_get_bbox(const int *ids, int id_count, int *w, int *h, int max_w)
-{
+    begin(fg_col);
+    for (int i = 0; i < id_count; i++)
+        x += draw_indexed(ids[i], x, y);
+}
+
+void pgx_print_char_indexed(const int id, int x, int y, uint32_t fg_col) {
+    pgx_print_indexed(&id, 1, x, y, fg_col);
+}
+
+void pgx_string_indexed_get_bbox(const int* ids, int id_count, int* w, int* h, int max_w) {
     (void)ids;
     (void)id_count;
     (void)max_w;
-    if (!font) { pgx_i_error(PGX_ERR_NO_BOUND_FONT); return; }
+    if (!font) {
+        pgx_i_error(PGX_ERR_NO_BOUND_FONT);
+        return;
+    }
 
     *w = 0;
     *h = font->yAdvance;
 }
 
-void pgx_string_indexed_size(const int *ids, int id_count, int *w, int *h)
-{
-    if (!font) { pgx_i_error(PGX_ERR_NO_BOUND_FONT); return; }
+void pgx_string_indexed_size(const int* ids, int id_count, int* w, int* h) {
+    if (!font) {
+        pgx_i_error(PGX_ERR_NO_BOUND_FONT);
+        return;
+    }
 
     int width = 0;
     for (int i = 0; i < id_count; i++) {
-        const pgx_glyph_indexed_t *g = indexed(ids[i]);
+        const pgx_glyph_indexed_t* g = indexed(ids[i]);
         width += g ? g->xAdvance : font->xAdvance;
     }
 

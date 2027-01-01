@@ -16,24 +16,31 @@ static pgx_cmdlist_t list;
 static pgx_shadow_t shadow;
 static PGX_VG_PAINT_HANDLE paint;
 
-int hello_init(void)
-{
-    if (pgx_init()) return -1;
+int hello_init(void) {
+    if (pgx_init())
+        return -1;
+
     pgx_vg_init(W, H);
-    if (pgx_get_error() || pgx_vg_get_error()) return -1;
-    for (uint32_t y = 0; y < 32; y++) for (uint32_t x = 0; x < 32; x++) image[y * 32 + x] = pgx_rgba((uint8_t)(x * 8), (uint8_t)(y * 8), 128, 255);
+    if (pgx_get_error() || pgx_vg_get_error())
+        return -1;
+
+    for (uint32_t y = 0; y < 32; y++)
+        for (uint32_t x = 0; x < 32; x++)
+            image[y * 32 + x] = pgx_rgba((uint8_t)(x * 8), (uint8_t)(y * 8), 128, 255);
     pgx_port_clean(image, sizeof image);
     list = pgx_cl_create();
     pgx_cl_bind(&list);
-    if (pgx_shadow_create(&shadow, 12, 3)) return -1;           /* drawn once, used in every frame */
+    if (pgx_shadow_create(&shadow, 12, 3))
+        return -1; /* drawn once, used in every frame */
+
     pgx_cl_submit(&list);
     paint = pgx_vg_paint_create();
+
     return paint ? 0 : -1;
 }
 
-void hello_draw(float angle)
-{
-    pgx_cl_wait(&list);                                         /* the GPU must have finished the list before it is written again */
+void hello_draw(float angle) {
+    pgx_cl_wait(&list); /* the GPU must have finished the list before it is written again */
     pgx_cl_rewind(&list);
     pgx_cl_bind(&list);
     pgx_bind_dst_tex((uintptr_t)frame, W, H, PGX_RGB565, -1);
@@ -59,7 +66,7 @@ void hello_draw(float angle)
     pgx_cl_submit(&list);
 }
 
-const uint16_t *hello_frame(void)                               /* wait and give the picture to the CPU */
+const uint16_t* hello_frame(void) /* wait and give the picture to the CPU */
 {
     pgx_cl_wait(&list);
     pgx_port_invalidate(frame, sizeof frame);
