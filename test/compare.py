@@ -35,12 +35,13 @@ def simulator_copy():
     Machine.count += 1
     return os.path.join(folder, '%d_%d.dll' % (os.getpid(), Machine.count))
 
-def arguments(doc, least, chip_at=3):
-    """the arguments of a test script, after a check of the files and the chip"""
+def arguments(doc, least, chip_at=3, alone=False):
+    """the arguments of a test script, after a check of the files and the chip; alone: works without the vendor's program"""
     a = sys.argv
     if len(a) <= least: sys.exit(doc)
     if a[chip_at] not in CONFIG: sys.exit('unknown chip: ' + a[chip_at])
     for path in a[1:chip_at]:
+        if path == '-' and not alone: sys.exit('this test needs the vendor\'s program')
         if path != '-' and not os.path.isfile(path): sys.exit('no such file, run test/build.sh: ' + path)
     return a[1:]
 
@@ -145,7 +146,7 @@ def errors(m, prefix):                                          # of the library
     return tuple(found)
 
 if __name__ == '__main__':
-    mine, vendor, chip, sheet = arguments(__doc__, 4)[:4]
+    mine, vendor, chip, sheet = arguments(__doc__, 4, alone=True)[:4]
     update = os.environ.get('UPDATE') == '1'
     sums_path = os.path.join(HERE, 'reference', chip + '.txt')
     sums = dict(line.split(maxsplit=1) for line in open(sums_path)) if os.path.exists(sums_path) else {}

@@ -61,6 +61,7 @@ if __name__ == '__main__':
         for o in original(n): s += '#define %-40s %s\n' % (o, n)
     s += '#define %-40s %s\n' % ('NEMA_A1', 'PGX_BW1')
     for name, real in MORE.items(): s += '#define %-40s %s\n' % (name, real)
+    s += '#ifndef FORCE_INLINE\n#define FORCE_INLINE\n#endif\n'
     s += '#ifndef TLS_VAR\n#ifdef PGX_THREAD_LOCAL\n#define TLS_VAR PGX_THREAD_LOCAL\n#else\n#define TLS_VAR\n#endif\n#endif\n'
     s += '#endif\n#endif\n'
     put('include/pgx_nema_names.h', s)

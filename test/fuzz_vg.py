@@ -27,7 +27,7 @@ def main():
     own, vendor, chip, count = arguments(__doc__, 4)[:4]
     if not count.isdigit() or int(count) < 1: sys.exit('COUNT must be at least 1')
     if set(sys.argv[5:]) - set(KINDS): sys.exit('unknown kind: ' + ' '.join(sorted(set(sys.argv[5:]) - set(KINDS))))
-    machines = [Machine(e, chip, os.path.join(HERE, '..', 'build', 'pgx_sim.dll')) for e in (own, vendor) if e != '-']
+    machines = [Machine(e, chip, os.path.join(HERE, '..', 'build', 'pgx_sim.dll')) for e in (own, vendor)]
     for m in machines:
         if m.call('t_init'): sys.exit('t_init failed')
 

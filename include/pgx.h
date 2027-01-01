@@ -68,7 +68,8 @@ extern "C" {
 #define PGX_ERR_NO_INIT                  0x00008000u
 #define PGX_ERR_INVALID_SECTORED_CL_SIZE 0x00010000u
 /* All errors since the last call, or 0. The call clears them. MUTEX_INIT is for the platform code;
-   the library never sets it. DRIVER_FAILURE: waiting for the GPU failed. */
+   the library never sets it. DRIVER_FAILURE: a list could not be submitted, as waiting for room in the job ring failed.
+   pgx_cl_wait() and pgx_wait_idle() report a failure only with their result. */
 uint32_t pgx_get_error(void);
 
 /* =============================================================== platform: to be provided by the application or port/
@@ -307,7 +308,9 @@ void pgx_bind_lut_tex(uintptr_t addr_gpu, uint32_t width, uint32_t height, pgx_t
 void pgx_bind_depth_buffer(uintptr_t addr_gpu, uint32_t width, uint32_t height);
 void pgx_set_tex_color(uint32_t color);
 
-/* bytes per pixel; 1 for formats with less than 8 bits, 0 for unknown ones */
+/* Bytes per pixel, with the values of the original library: 1 for most formats with less than 8 bits, but 4 for L1 and
+   for A4LE, L1LE, L2LE and L4LE, and also for unknown formats. For the size of an image use the two functions after it.
+ */
 int pgx_format_size(pgx_tex_format_t format);
 int pgx_stride_size(pgx_tex_format_t format, pgx_tex_mode_t wrap_mode, int width);
 int pgx_texture_size(pgx_tex_format_t format, pgx_tex_mode_t wrap_mode, int width, int height);
@@ -574,6 +577,8 @@ typedef enum pgx_transition_e {
     PGX_TRANS_NONE
 } pgx_transition_t;
 
+/* step: 0 to 1. They leave another blend mode behind, and those that fade (stack, fade, fade_zoom) another constant
+   colour. The last two draw the same with every blending_mode. */
 void pgx_transition(pgx_transition_t effect, pgx_tex_t initial, pgx_tex_t final, uint32_t blending_mode, float step,
                     int width, int height);
 void pgx_transition_linear_hor(pgx_tex_t left, pgx_tex_t right, uint32_t blending_mode, float step, int width);
@@ -635,14 +640,17 @@ void pgx_ext_hold_deassert_imm(uint32_t hold_id);
 #define pgx_ceil(f)              ((int)(f) + ((int)(f) < (f)))
 #define pgx_truncf(x)            ((x) < 0.0f ? pgx_ceil(x) : pgx_floor(x))
 #define pgx_fmod(x, y)           ((x) - pgx_truncf((x) / (y)) * (y))
-float pgx_sin(float angle_degrees); /* error up to 3e-5, the same values as the original library */
+float pgx_sin(float angle_degrees); /* error up to 4e-5, the same values as the original library */
 float pgx_cos(float angle_degrees);
 float pgx_tan(float angle_degrees);
 float pgx_sin_r(float angle_radians);
 float pgx_cos_r(float angle_radians);
 float pgx_tan_r(float angle_radians);
-float pgx_atan(float x);
-float pgx_atan2(float y, float x); /* -180..180 */
+/* Fast and rough, with the values of the original library. The functions of <math.h> are the exact ones. Largest
+   errors: pgx_atan 0.3 degrees, pgx_atan2 4 degrees, pgx_pow 25 %, pgx_sqrt 0.18 %. Not for negative x in pgx_sqrt and
+   pgx_pow. */
+float pgx_atan(float x);           /* degrees */
+float pgx_atan2(float y, float x); /* -180..180 degrees; 90 for 0, 0 */
 float pgx_atan2_r(float y, float x);
 float pgx_pow(float x, float y);
 float pgx_sqrt(float x);
@@ -653,10 +661,12 @@ void pgx_mat3x3_copy(pgx_matrix3x3_t m, pgx_matrix3x3_t _m);      /* m = _m */
 void pgx_mat3x3_translate(pgx_matrix3x3_t m, float tx, float ty); /* these apply to points after what m already does */
 void pgx_mat3x3_scale(pgx_matrix3x3_t m, float sx, float sy);
 void pgx_mat3x3_shear(pgx_matrix3x3_t m, float shx, float shy);
-void pgx_mat3x3_mirror(pgx_matrix3x3_t m, int mx, int my);
+void pgx_mat3x3_mirror(pgx_matrix3x3_t m, int mx, int my);      /* mx: y becomes -y, my: x becomes -x */
 void pgx_mat3x3_rotate(pgx_matrix3x3_t m, float angle_degrees); /* clockwise on the screen */
 void pgx_mat3x3_rotate2(pgx_matrix3x3_t m, float cosa, float sina);
-void pgx_mat3x3_rotate_pivot(pgx_matrix3x3_t m, float angle_degrees, float x, float y); /* around the point x, y */
+/* These two replace the two upper rows of m, whatever it was. The result leads from the screen to an image that is
+   turned clockwise around the point x, y, so its own turn is the other way round. */
+void pgx_mat3x3_rotate_pivot(pgx_matrix3x3_t m, float angle_degrees, float x, float y);
 void pgx_mat3x3_scale_rotate_pivot(pgx_matrix3x3_t m, float sx, float sy, float angle_degrees, float x, float y);
 void pgx_mat3x3_mul(pgx_matrix3x3_t m, pgx_matrix3x3_t _m); /* m = m * _m */
 void pgx_mat3x3_mul_vec(pgx_matrix3x3_t m, float* x, float* y);

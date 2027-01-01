@@ -37,7 +37,7 @@ With `--chip u5g9` a shader may read `varying float v_coverage;`, the part of th
 
 ## Language
 - Types `float`, `vec2..vec4`, functions, `for` loops with constant bounds (unrolled), swizzles.
-- Uniforms become C0..C3. Expressions of uniforms are computed once by the generated `<name>_constants()` function on the CPU.
+- Uniforms can be `float`, `vec3`, `vec4` and `sampler2D`, one name per declaration. They become C0..C3. Expressions of uniforms are computed once by the generated `<name>_constants()` function on the CPU.
 - `mix`, `min`, `max`, `clamp`, `dot`, `texture2D`, `discard`.
 - Extensions: `texture2D(s, v_uv + pixels(x, y))` for neighbours, `textureRaw(s, vec4)` for a coordinate held in a texel, `yuv2rgb(vec4)`.
 - `#pragma nema`:
@@ -46,6 +46,7 @@ With `--chip u5g9` a shader may read `varying float v_coverage;`, the part of th
   - `opaque`: the alpha of the result does not matter.
   - `linear`: neighbours are always read at the exact distance. Needed if the image is scaled or read with a bilinear filter.
 - `#ifdef`, `#ifndef`, `#else` and `#endif`; only `GL_ES` is defined. No `#define`.
+- No arrays, no `out` and `inout` parameters. Coordinates (`v_uv`, `v_pos`) can only be used to read textures, not in calculations.
 - `int` only for numbers that are known at compile time.
 - `stencil_add.frag` and `blur4x4_masked.frag` need `--chip u5g9`.
 - No branches other than `discard`: the hardware has none.

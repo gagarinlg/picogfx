@@ -180,15 +180,19 @@ class Parser:
         self.shapes = set()         # vector values as written: hints for register layout
         self.funcs = {}
         src = re.sub(r'/\*.*?\*/', lambda m: '\n' * m[0].count('\n'), src, flags=re.S)
+        if '/*' in re.sub(r'//.*', '', src): raise ShaderError(f"line {re.sub(r'//.*', '', src).split('/*')[0].count(chr(10)) + 1}: this comment does not end")
         lines, used = [], [True]
+        opened = []                                            # lines of #ifdef without #endif so far
         for l in src.split('\n'):
             l = l.split('//')[0]
             d = re.match(r'\s*#\s*(\w*)\s*(.*)', l)
             if d and d[1] in ('ifdef', 'ifndef'):               # only GL_ES is defined
                 outer = all(used)
+                opened.append(len(lines) + 1)
                 used.append((d[2].strip() == 'GL_ES') == (d[1] == 'ifdef') if outer else False)
             elif d and d[1] in ('else', 'endif') and len(used) > 1:
                 last = used.pop()
+                if d[1] == 'endif': opened.pop()
                 if d[1] == 'else': used.append(not last)
             elif d and all(used):
                 m = re.match(r'nema\b\s*(\w*)\s*(.*)', d[2]) if d[1] == 'pragma' else None
@@ -196,7 +200,7 @@ class Parser:
                 elif d[1] not in ('version', 'pragma', 'extension'):
                     raise ShaderError(f'line {len(lines) + 1}: preprocessor line not supported: {l.strip()}')
             lines.append('' if d or not all(used) else l)
-        if len(used) > 1: raise ShaderError('#endif is missing')
+        if len(used) > 1: raise ShaderError(f'line {opened[-1]}: #endif is missing')
         self.toks = []
         for no, l in enumerate(lines, 1):
             p = 0
@@ -253,6 +257,7 @@ class Parser:
                 kind = self.next()[0]
                 self.accept('lowp', 'mediump', 'highp')
                 ty, name = self.ident(), self.ident()
+                if kind == 'uniform' and ty not in ('sampler2D', 'float', 'vec3', 'vec4'): self.err(f'uniform type {ty} not supported, only float, vec3, vec4 and sampler2D')
                 self.declare(name)
                 if name == 'c' and kind == 'uniform': self.err('"c" cannot be used as the name of a uniform: the C function has a parameter with this name')
                 self.expect(';')
@@ -265,11 +270,10 @@ class Parser:
                     self.env.declare(name, Coord(name[2:]), None)
                 elif ty == 'sampler2D':
                     self.samplers[name] = None
-                elif ty in ('float', 'vec3', 'vec4'):
+                else:
                     self.uniforms[name] = ty
                     v = [self.T.mk('u', name, i) for i in range(TYPES[ty])]
                     self.env.declare(name, v, None)
-                else: self.err(f'uniform type {ty} not supported')
             else:
                 const = self.accept('const')
                 self.accept('lowp', 'mediump', 'highp')
@@ -292,7 +296,7 @@ class Parser:
         units = {'dst': 0, 'src': 1, 'mask': 2, 'lut': 3}
         for s in self.pragmas.get('sampler', []):
             m = re.match(r'(\w+)\s+([0-3])$', s)
-            if not m or m[1] not in self.samplers: raise ShaderError(f'bad pragma: sampler {s}')
+            if not m or m[1] not in self.samplers: raise ShaderError(f'#pragma nema sampler {s}: needs the name of a sampler2D of this shader and a unit from 0 to 3')
             self.samplers[m[1]] = int(m[2])
         for n in self.samplers:
             if self.samplers[n] is None and n in units and units[n] not in self.samplers.values(): self.samplers[n] = units[n]
@@ -579,6 +583,7 @@ class Parser:
         elif t[0] in self.samplers: return t[0]
         else: self.p -= 1; self.err(f'unexpected "{t[0]}"')
         while self.accept('.'):
+            if isinstance(v, Coord): self.err('coordinates can only be used to read textures')
             if not isinstance(v, list): self.err('swizzle on something that is not a vector')
             v = [v[i] for i in self.swz(self.ident(), len(v))]
         return v

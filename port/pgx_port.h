@@ -7,6 +7,8 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
+/* The cache works with lines of 32 bytes. Memory that the GPU writes has to begin at a multiple of 32 and to be a
+   multiple of 32 long; else the CPU may write back a neighbour and with it old pixels. */
 void pgx_port_clean(const void* p, size_t n); /* CPU has written, GPU will read */
 void pgx_port_invalidate(void* p, size_t n);  /* GPU has written, CPU will read. Also writes back first */
 #ifdef __cplusplus

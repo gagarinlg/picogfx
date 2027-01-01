@@ -64,7 +64,7 @@ shapes = V([
 root = put(T({0: shapes, 1: F(128), 2: F(128), 3: V([1, 0, 0, 0, 1, 0, 0, 0, 1])}))
 out[0:4] = struct.pack('<I', root); align(4)
 with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'tsvg_data.h'), 'w', newline='\n') as f:
-    f.write('/* made by make_tsvg.py */\nstatic const uint32_t tsvg_data[] = {\n')
+    f.write('/* SPDX-License-Identifier: MIT */\n/* Copyright (c) 2026 Malte Langermann */\n/* made by make_tsvg.py */\nstatic const uint32_t tsvg_data[] = {\n')
     w = struct.unpack('<%dI' % (len(out) // 4), out)
     for i in range(0, len(w), 10): f.write('    ' + ', '.join('0x%08x' % x for x in w[i:i + 10]) + ',\n')
     f.write('};\n')

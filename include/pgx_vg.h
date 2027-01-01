@@ -64,8 +64,8 @@ void pgx_vg_init(int width, int height);
 void pgx_vg_init_stencil_pool(int width, int height, int pool);
 /* stencil of the application: width * height bytes, both rounded up to multiples of 4 */
 void pgx_vg_init_stencil_prealloc(int width, int height, pgx_buffer_t stencil_bo);
-void pgx_vg_reinit(void);                                                          /* after the GPU was without power */
-void pgx_vg_deinit(void);                                                          /* only after the GPU has finished */
+void pgx_vg_reinit(void); /* after the GPU was without power */
+void pgx_vg_deinit(void); /* only after the GPU has finished */
 /* in every further thread, if PGX_THREAD_LOCAL is used; followed by a stencil of its own */
 void pgx_vg_thread_init(void);
 /* another stencil, e.g. for another size. One that the library has allocated is freed. */
@@ -77,8 +77,8 @@ void pgx_vg_bind_stencil_prealloc(int width, int height, pgx_buffer_t stencil_bo
 #define PGX_VG_FILL_DRAW     0x00U
 #define PGX_VG_STROKE        0x00U /* draw the outline */
 #define PGX_VG_FILL_EVEN_ODD 0x01U
-#define PGX_VG_FILL_NON_ZERO 0x02U /* cores without vector unit count up to 7 windings at one place */
-void pgx_vg_set_fill_rule(uint8_t fill_rule);
+#define PGX_VG_FILL_NON_ZERO 0x02U            /* cores without vector unit count up to 7 windings at one place */
+void pgx_vg_set_fill_rule(uint8_t fill_rule); /* default: even-odd */
 uint32_t pgx_vg_set_global_matrix(pgx_matrix3x3_t m); /* applied after the matrix of the path */
 void pgx_vg_reset_global_matrix(void);
 /* Default PGX_BL_SRC_OVER | PGX_BLOP_SRC_PREMULT. Works with every mode: where the shape does not cover, the target
@@ -99,10 +99,10 @@ void pgx_vg_set_quality(uint8_t quality);
 #define PGX_VG_JOIN_MITER 0x01U
 #define PGX_VG_JOIN_ROUND 0x02U
 #define PGX_VG_JOIN_MAX   0x03U
-void pgx_vg_stroke_set_width(float width); /* below one pixel: one pixel wide and paler */
+void pgx_vg_stroke_set_width(float width); /* default 1. Below one pixel: one pixel wide and paler */
 void pgx_vg_stroke_set_cap_style(uint8_t start_cap_style, uint8_t end_cap_style);
 void pgx_vg_stroke_set_join_style(uint8_t join_style);
-void pgx_vg_stroke_set_miter_limit(float miter_limit);
+void pgx_vg_stroke_set_miter_limit(float miter_limit); /* default 4 */
 /* Strokes thinner than a pixel are drawn straight to the target, so where translucent pieces meet or cross, pixels are
    mixed twice. With 1 they go through the stencil: every pixel is mixed once, at about ten times the cost. */
 void pgx_vg_set_exact_thin_lines(int enable);
@@ -110,7 +110,8 @@ void pgx_vg_set_exact_thin_lines(int enable);
    too far if the matrix turns or mirrors, and with strokes the corner at the start of a closed part is missing if
    another part follows. With 1 both are right. Circles and paths of one part are right anyway. */
 void pgx_vg_set_exact_paths(int enable);
-/* Lengths of dash, gap, dash, gap ... The array must stay valid. Size 0 = solid. */
+/* Lengths of dash, gap, dash, gap ... The array must stay valid. Size 0 = solid. A single length is used for both; of
+   any other odd number of lengths the last one is ignored, unlike in SVG, which repeats the list. */
 void pgx_vg_stroke_set_dash_pattern(const float* dash_pattern, size_t dash_pattern_size);
 void pgx_vg_stroke_set_dash_phase(float dash_phase);
 /* 1: every part of a path begins with the phase again. 0 (default): it begins with the rest of the dash or gap in which
@@ -328,7 +329,7 @@ typedef struct pgx_vg_font_s { /* all lengths in font units, y points up */
     const uint8_t* segment;
     const size_t segment_length;
     const float size;     /* distance of lines */
-    const float xAdvance; /* for characters that the font does not have */
+    const float xAdvance; /* of missing characters, only when text is measured: drawing skips them without a gap */
     const float ascender, descender;
     const pgx_vg_kern_pair_t* kern_pairs;
     uint32_t flags;
@@ -345,9 +346,10 @@ int pgx_vg_string_get_bbox(const char* str, float* w, float* h, float max_w, uin
 int pgx_vg_get_ascender_pt(void);
 /* returns the advance */
 float pgx_vg_print_char(PGX_VG_PAINT_HANDLE paint, char ch, float x, float y, pgx_matrix3x3_t m, uint32_t orientation);
-/* Bitmap font with 8 bits per pixel. The bitmaps are drawn by the bound command list: the font can be used in this list
-   or later ones, by the CPU after the list has been run. 0 = no memory, the list is full, a glyph is larger than the stencil
-   or 255 pixels wide, begins more than 128 pixels away from its place, or a height or advance is more than 255. */
+/* Bitmap font with 8 bits per pixel; size as in pgx_vg_set_font_size(). The bitmaps are drawn by the bound command
+   list: the font can be used in this list or later ones, by the CPU after the list has been run. 0 = no memory, the
+   list is full, a glyph is larger than the stencil or 255 pixels wide, begins more than 128 pixels away from its place,
+   or a height or advance is more than 255. */
 pgx_font_t* pgx_vg_generate_raster_font(int size, int pool);
 void pgx_vg_destroy_raster_font(pgx_font_t* font);
 

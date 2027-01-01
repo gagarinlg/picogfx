@@ -42,7 +42,7 @@ def main():
 
         t = time.time()
         try:
-            p = compile_source(open(f, encoding='utf8').read(), name, o.width, o.seconds, chip=o.chip)
+            p = compile_source(open(f, encoding='utf-8-sig').read(), name, o.width, o.seconds, chip=o.chip)
             worst, mean, drop, n = p.verify()
         except ShaderError as e:
             print(f'{f}: error: {e}', file=sys.stderr)

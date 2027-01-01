@@ -798,6 +798,9 @@
 #define _img_obj_                                pgx_img_obj_t_
 #define img_obj_t                                pgx_img_obj_t
 #define _color_var_t                             pgx_color_var_t_
+#ifndef FORCE_INLINE
+#define FORCE_INLINE
+#endif
 #ifndef TLS_VAR
 #ifdef PGX_THREAD_LOCAL
 #define TLS_VAR PGX_THREAD_LOCAL

@@ -56,7 +56,7 @@ typedef struct pgx_font_s {
     const int bitmap_size;
     const uint8_t* bitmap;
     uint32_t flags;
-    uint8_t xAdvance; /* for characters that the font does not have */
+    uint8_t xAdvance; /* of missing characters, only when text is measured: drawing skips them without a gap */
     uint8_t yAdvance; /* distance of lines */
     uint8_t max_ascender;
     uint8_t bpp; /* 1, 2, 4 or 8 */
