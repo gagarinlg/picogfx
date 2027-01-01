@@ -540,14 +540,15 @@ PGX_INLINE uint32_t *fan_back(uint32_t *w)
 
 static void edge(point a, point b)
 {
-    if (!pgx_i_dev.vg) {
-        spoke(a, b, thin_spoke(a, b), g.linked && !g.begun ? 0.01f : 0);
-        return;
-    }
-
     if (g.measured) {
         extend(g.measured, a.x, a.y);
         extend(g.measured, b.x, b.y);
+        return;
+    }
+    if (g.cut && a.x == b.x && a.y == b.y) return;              /* both ends were moved into the same corner */
+
+    if (!pgx_i_dev.vg) {
+        spoke(a, b, thin_spoke(a, b), g.linked && !g.begun ? 0.01f : 0);
         return;
     }
 
@@ -681,14 +682,14 @@ static void halve_cubic(point a, point b, point c, point e, int depth)
 }
 
 static void quick_curve(const point *p, int n, uint32_t cmd);
+static void plain_cubic(const point *p);
 
 /* A curve inside the guard rectangle goes to the GPU or becomes chords. One outside is halved until its parts are inside or on one side
    of the rectangle, where only the ends matter. */
 static void curve(const point *p, int depth)
 {
     if (g.cut) {
-        /* With the vector unit the original library no longer follows a curve that is so close to the border. */
-        const float band = pgx_i_dev.vg ? 50 : 0;
+        const float band = 50;                                  /* the original library no longer follows a curve that is so close to the border */
         int in = 0;
         bool beyond = false;
         for (int i = 0; i < 4; i++) {
@@ -715,20 +716,23 @@ static void curve(const point *p, int depth)
             curve(r, depth + 1);
             return;
         }
-        if (pgx_i_dev.vg) {
-            if (in == 4 && g.measured) {
-                const float d[6] = { p[1].x, p[1].y, p[2].x, p[2].y, p[3].x, p[3].y };
-                extend(g.measured, p[0].x, p[0].y);
-                g.measured->x = p[0].x;
-                g.measured->y = p[0].y;
-                extend_cubic(g.measured, d);
-            } else if (in == 4) {
-                g.p = p[0];
-                quick_curve(p + 1, 3, PGX_DRAW_FAN_CUBIC);
-            } else cut_edge(p[0], p[3]);
-            return;
+        if (in == 4 && g.measured) {
+            const float d[6] = { p[1].x, p[1].y, p[2].x, p[2].y, p[3].x, p[3].y };
+            extend(g.measured, p[0].x, p[0].y);
+            g.measured->x = p[0].x;
+            g.measured->y = p[0].y;
+            extend_cubic(g.measured, d);
+        } else if (in < 4) {
+            cut_edge(p[0], p[3]);
+        } else if (pgx_i_dev.vg) {
+            g.p = p[0];
+            quick_curve(p + 1, 3, PGX_DRAW_FAN_CUBIC);
+        } else {
+            plain_cubic(p);
         }
+        return;
     }
+
     const int n = pgx_i_max(chords(p[0].x - 2 * p[1].x + p[2].x, p[0].y - 2 * p[1].y + p[2].y, 6), chords(p[1].x - 2 * p[2].x + p[3].x, p[1].y - 2 * p[2].y + p[3].y, 6));
     const float step = 1 / (float)n;
     point a = p[0];
@@ -817,6 +821,21 @@ static void fan_to_centre(point old, point a, point e)
     POLY(3, PGX_DRAW_TRIANGLE, g.fan[0], g.fan[1], a.x, a.y, e.x, e.y);
 }
 
+/* without vector unit */
+static void plain_cubic(const point *p)
+{
+    if (g.inverting) {
+        g.linked = false;
+        halve_cubic(p[0], p[1], p[2], p[3], 0);
+        g.linked = g.odd = true;
+        return;
+    }
+
+    const point f = fan_to_start(p[0]);
+    halve_cubic(p[0], p[1], p[2], p[3], 0);
+    fan_to_centre(f, p[0], p[3]);
+}
+
 static void fill_cubic(point a, point b, point e)
 {
     if (g.quick) {
@@ -828,16 +847,7 @@ static void fill_cubic(point a, point b, point e)
     const point p[4] = { g.p, moved(a), moved(b), moved(e) }, s[4] = { g.s, a, b, e };
     if (!g.flat) curve_in_perspective(s, p);
     else if (g.cut || pgx_i_dev.vg) curve(p, 0);
-    else if (g.inverting) {
-        g.linked = false;
-        halve_cubic(p[0], p[1], p[2], p[3], 0);
-        g.linked = g.odd = true;
-    }
-    else {
-        const point f = fan_to_start(p[0]);
-        halve_cubic(p[0], p[1], p[2], p[3], 0);
-        fan_to_centre(f, p[0], p[3]);
-    }
+    else plain_cubic(p);
     g.p = p[3];
     g.s = e;
 }
@@ -1552,8 +1562,14 @@ static PGX_RARE void turned(const float *m, float x, float y, float w, float h)
 
 static void fan_between(const float *box)
 {
-    g.centre[0] = g.fan[0] = (float)((pgx_i_floor(box[0]) + pgx_i_ceil(box[2])) / 2);
-    g.centre[1] = g.fan[1] = (float)((pgx_i_floor(box[1]) + pgx_i_ceil(box[3])) / 2);
+    for (int i = 0; i < 2; i++) {
+        const int sum = pgx_i_floor(box[i]) + pgx_i_ceil(box[i + 2]);
+        if (pgx_i_dev.vg) g.centre[i] = g.fan[i] = (float)(sum / 2);
+        else {
+            g.centre[i] = 0.5f * (float)sum + 0.5f;
+            g.fan[i] = (float)(int)g.centre[i];
+        }
+    }
     g.fan_x = pgx_i_fx(g.fan[0]);
     g.fan_y = pgx_i_fx(g.fan[1]);
 }
@@ -1624,8 +1640,7 @@ static bool visible(const float *box, const float *m, float grow)
     /* The limits of the original library, unless the target is too large for them */
     const bool same = g.box[2] < 1526 && g.box[3] < 1526;
     const float least = same ? -506.5f : -GUARD, most = same ? 1530.5f : GUARD;
-    if (pgx_i_dev.vg) g.cut = r[0] < least || r[1] < least || r[2] > most || r[3] > most;
-    else g.cut = r[0] < -GUARD || r[1] < -GUARD || r[2] > GUARD || r[3] > GUARD;
+    g.cut = r[0] < least || r[1] < least || r[2] > most || r[3] > most;
     g.near = g.inside || (!g.cut && (r[2] - r[0]) * (r[3] - r[1]) < 2.0f * (float)(g.box[2] - g.box[0]) * (float)(g.box[3] - g.box[1]) + 1000);
     if (g.cut) g.turned = false;
     if (g.cut || !g.inside) {
@@ -1771,7 +1786,7 @@ void pgx_v_add_fill(const pgx_v_shape *s, const float *m)
     static const sink k = { fill_move, fill_line, fill_quad, fill_cubic, fill_close, 0 };
     take_matrix(m);
 
-    if (g.cut && pgx_i_dev.vg) {                                /* the fan is in the middle of what is left */
+    if (g.cut) {                                                /* the fan is in the middle of what is left */
         extent e = { { 1e30f, 1e30f, -1e30f, -1e30f }, 0, 0, 0 };
         g.measured = &e;
         g.open = false;
