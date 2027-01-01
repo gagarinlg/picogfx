@@ -39,7 +39,7 @@ def names():
         text = re.sub(r'/\*.*?\*/', '', open(p, encoding='utf8').read(), flags=re.S)
         text = re.sub(r'#include.*', '', text)
         for n in re.findall(r'\b(?:pgx|PGX)_\w+', text):
-            if n not in seen and n not in OWN and not n.endswith('_t_'): seen.append(n)
+            if n not in seen and n not in OWN and not re.search(r'_(t_|s|e)$', n): seen.append(n)
     return seen
 
 def original(n):
