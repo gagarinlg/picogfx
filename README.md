@@ -2,11 +2,12 @@
 
 A C99 library for the GPU of the STM32H7S7 and the STM32U5G9. It draws rectangles, images, text and vector graphics without a vendor library. The variant is recognised at run time; the same code works on both.
 
-It is written from a hardware manual (`HARDWARE.md`, not part of this repository), which rests on measurements, and from the observed behaviour of the original library. It contains no code of the vendor.
+It is written from a [hardware manual](HARDWARE.md), which rests mainly on measurements, and from the observed behaviour of the original library. It contains no code of the vendor.
 
 ## Contents
 | Path | Content |
 |---|---|
+| `HARDWARE.md` | Reference manual of the GPU: registers, instruction set, formats, drawing rules, differences of the variants |
 | `include/pgx.h` | Core: start, command lists, textures, blending, drawing, images, transitions, matrices, easing |
 | `include/pgx_font.h` | Raster fonts |
 | `include/pgx_vg.h` | Vector graphics, vector fonts, TSVG |
@@ -122,6 +123,7 @@ Other differences:
 - After an image of size 0, also the last step of `pgx_transition_fade_zoom()`, the matrix stays as it was; the original writes one that cannot be used.
 - A raw command that changes a single element of the matrix needs a matrix set by the program before it; what the drawing functions leave there is not the same.
 - `pgx_draw_rounded_rect()` and dashes return for every argument; the original does not with sizes around 10^9.
+- `pgx_vg_set_blend()` ignores all operations except `PGX_BLOP_SRC_PREMULT`, the only one the original allows there. The original does not check this, and some others, like the colour key of the target, act on a part of the shapes.
 - Locked paints act on each letter of a text.
 - Mask formats with the other bit order (`PGX_A1LE` and so on) are accepted.
 

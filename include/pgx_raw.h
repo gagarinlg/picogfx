@@ -5,7 +5,7 @@
  * The original library exports these functions, but none of its headers declares them. They are for programs that go
  * below the usual interface. Unless something else is said, a function writes one or more registers through the bound
  * command list, and the value stays until another function needs the register. Section numbers refer to the hardware
- * manual HARDWARE.md, which is not part of this repository.
+ * manual HARDWARE.md.
  */
 #ifndef PGX_RAW_H
 #define PGX_RAW_H
