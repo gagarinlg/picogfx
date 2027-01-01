@@ -251,7 +251,9 @@ static void filled_pixels(int x0, int y0, int x1, int y1, int r) {
 
 /* the same, only the outermost pixels */
 static void outline_pixels(int x0, int y0, int x1, int y1, int r) {
-    if (pgx_i.flags & PGX_CULL_CCW) { /* only the straight parts are left */
+    const bool pieces = same_pieces(), lines = pieces && (x1 > x0 || y1 > y0);
+    const bool hidden = pgx_i.flags & PGX_CULL_CCW; /* only the straight parts are left */
+    if (hidden && !pieces) {
         uint32_t cull;
         lines_begin(&cull);
         pgx_i_rect(x0, y0 - r, x1, y0 - r + 1);
@@ -262,7 +264,6 @@ static void outline_pixels(int x0, int y0, int x1, int y1, int r) {
         return;
     }
 
-    const bool pieces = same_pieces(), lines = pieces && (x1 > x0 || y1 > y0);
     if (lines) {
         if (x1 > x0) {
             pgx_raster_line(x0, y0 - r, x1 - 1, y0 - r);
@@ -277,6 +278,8 @@ static void outline_pixels(int x0, int y0, int x1, int y1, int r) {
         if (r <= 1)
             return;
     }
+    if (hidden)
+        return;
 
     const bool composed = pgx_i_compose((float)(x0 - r), (float)(y0 - r));
     if (r <= 1) {
@@ -545,7 +548,7 @@ static void slices(corner_t centre, const corner_t* d, int n, uint32_t sides) {
 
     if (pgx_i.lost)
         pgx_i_restore(~PGX_LOST_GRAD);
-    const int strips = pgx_i.cl->flags & PGX_CL_CIRCULAR && pgx_i.cl->sector_size < 128 ? 1 : STRIPS;
+    const int strips = pgx_i.cl && pgx_i.cl->flags & PGX_CL_CIRCULAR && pgx_i.cl->sector_size < 128 ? 1 : STRIPS;
     uint32_t* p = pgx_i_room(4 + 28 * strips);
     if (!p)
         return;
@@ -1384,9 +1387,8 @@ static float hole_of_quad(const float* v) /* half the distance of a corner from 
 /* Outline of a polygon with 3 or 4 corners. Two triangles for every edge, of which the sides along the outline are
    smooth. Like the original it draws nothing if a quad is not convex; pgx_vg_draw_path() can do that. */
 static void outline(const float* v, int n, float w, uint32_t rgba) {
-    if (w < 0)
-        w = 1; /* like the original library */
-    if (!(w > 0)) {
+    const bool negative = n == 3 && w < 0; /* counts as 1 in the original library, also if the triangle is narrow */
+    if (!(w > (n == 4 ? 0.04f : 0)) && !negative) { /* the original draws no thinner quad */
         if (n == 3)
             pgx_set_raster_color(rgba);
         return;
@@ -1407,7 +1409,7 @@ static void outline(const float* v, int n, float w, uint32_t rgba) {
 
     pgx_set_raster_color(rgba);
 
-    w = pgx_i_minf(w, n == 3 ? hole_of_triangle(v) : hole_of_quad(v));
+    w = negative ? 1 : pgx_i_minf(w, n == 3 ? hole_of_triangle(v) : hole_of_quad(v));
     const float half = area > 0 ? -0.5f * w : 0.5f * w; /* the inner side first */
     edge_t edge[2][4];
     for (int i = 0; i < n; i++) {

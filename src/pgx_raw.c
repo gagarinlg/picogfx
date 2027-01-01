@@ -98,6 +98,13 @@ void pgx_set_matrix(const float m[9]) {
     matrix_unknown();
 }
 
+void pgx_i_whole_matrix(void) {
+    const uint32_t* s = &pgx_i.shadow[PGX_REG_MATRIX(0) / 4];
+    const bool on = pgx_i.blend_since; /* the original switches the matrix on with every such blend mode */
+    pgx_set_matrix((const float[9]){1, 0, pgx_i_float(s[2]), 0, 1, pgx_i_float(s[5]), 0, 0, 1});
+    pgx_i_cmd(PGX_REG_MATMULT, on ? 0 : PGX_MATMULT_TRANSLATE); /* writing MM00 has changed it */
+}
+
 void pgx_set_matrix_all(const float m[9]) {
     pgx_set_matrix(m);
 }
@@ -132,24 +139,11 @@ void pgx_set_matrix_scale(float x, float y, float w, float h, float src_x, float
 }
 
 void pgx_set_matmul_ctrl(uint32_t value) {
-    /* After a translation the library has not written the rest of the matrix. */
-    const uint32_t* s = &pgx_i.shadow[PGX_REG_MATRIX(0) / 4];
-    if (!pgx_i.matrix_off && pgx_i.shadow[PGX_REG_MATMULT / 4] == PGX_MATMULT_TRANSLATE) {
-        const union row_u {
-            uint32_t u[2];
-            float f[2];
-        } at = {{s[2], s[5]}};
-
-        pgx_set_matrix((const float[9]){1, 0, at.f[0], 0, 1, at.f[1], 0, 0, 1});
-    }
-
     pgx_cl_add_cmd(PGX_REG_MATMULT, value);
-    pgx_i.matrix_off = true;
 }
 
-void pgx_matmul_bypass(void) {
-    pgx_cl_add_cmd(PGX_REG_MATMULT, 0x80000000u | PGX_MATMULT_TRANSLATE);
-    pgx_i.matrix_off = true;
+void pgx_matmul_bypass(uint32_t enable) {
+    pgx_cl_add_cmd(PGX_REG_MATMULT, enable ? 0x80000000u | PGX_MATMULT_TRANSLATE : 0);
 }
 
 static uint32_t tiling(uint32_t bits) {
@@ -195,6 +189,8 @@ void pgx_set_gradient_fx(int r, int g, int b, int a, int r_dx, int r_dy, int g_d
 void pgx_load_frag_shader(const uint32_t* words, int count, uint32_t address) {
     if (count < 0)
         count = 0;
+    pgx_i_restore(PGX_LOST_BLEND); /* later its program would be written over this one */
+
     uint32_t* p = pgx_i_room(2);
     if (!p)
         return;

@@ -2,9 +2,9 @@
 # Copyright (c) 2026 Malte Langermann
 """Compares the pictures of picogfx and of the vendor library for all combinations of up to DEPTH additional blend operations.
 
-    python test/blend.py ELF_PICOGFX ELF_VENDOR h7s7|u5g9 fill|blit|compose|fill_compose DEPTH [PART PARTS]
+    python test/blend.py ELF_PICOGFX ELF_VENDOR h7s7|u5g9 fill|blit|compose|fill_compose|blit_same|fill_same DEPTH [PART PARTS]
 
-The programs are those of test/build.sh. Prints the smallest combinations with a difference."""
+compose: with a background in texture 2, same: with the target as the background. The programs are those of test/build.sh. Prints the smallest combinations with a difference."""
 import itertools, os, random, struct, sys
 from compare import W, arguments
 from fuzz import Program
@@ -33,7 +33,7 @@ def picture(p, kind, mode):
     if compose: p.call('bind_src2_tex', (p.second, 32, 32, 1, -1, 0))
     elif lut: p.call('bind_lut_tex', (p.index, 32, 32, 9, -1, 0, p.palette, 1))
     if not (lut and not compose): p.call('bind_src_tex', (p.src, 32, 32, 1, -1, 0))
-    p.call('set_blend', (mode, 0, -1 if kind.startswith('fill') else 1, 2 if compose else -1))
+    p.call('set_blend', (mode, 0, -1 if kind.startswith('fill') else 1, 2 if compose else 0 if 'same' in kind else -1))
     if kind.startswith('fill'):
         p.call('fill_rect', (0, 0, 32, 16, 0x9040c0f0)); p.call('fill_rect', (0, 16, 32, 16, 0xffff00ff))
     else: p.call('blit', (0, 0))
@@ -43,7 +43,7 @@ def picture(p, kind, mode):
 def main():
     own, vendor, chip, kind, depth = arguments(__doc__, 5)[:5]
     part, parts = (int(x) for x in sys.argv[6:8]) if len(sys.argv) > 7 else (0, 1)
-    if kind not in ('fill', 'blit', 'compose', 'fill_compose'): sys.exit('unknown kind: ' + kind)
+    if kind not in ('fill', 'blit', 'compose', 'fill_compose', 'blit_same', 'fill_same'): sys.exit('unknown kind: ' + kind)
     if not depth.isdigit() or not 0 <= part < parts: sys.exit(__doc__)
     a, b = Program(own, chip, True), Program(vendor, chip, False)
     setup(a); setup(b)

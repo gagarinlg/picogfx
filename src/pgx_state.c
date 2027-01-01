@@ -97,6 +97,8 @@ int pgx_format_size(pgx_tex_format_t format) {
     case PGX_L1LE:
     case PGX_L2LE:
     case PGX_L4LE:
+    case PGX_COV_EVENODD& PGX_FORMAT_MASK:
+    case PGX_COV_NONZERO& PGX_FORMAT_MASK:
         return 4; /* like the original library */
     default:
         return bits == 12 ? 2 : (bits + 7) / 8;
@@ -367,7 +369,8 @@ PGX_INLINE void matrix_for(uint32_t** p, bool texture) {
     } else if (pgx_i.matrix_off) {
         pgx_i_keep(p, PGX_REG_MATMULT, 0);
         pgx_i.matrix_off = false;
-    }
+    } else
+        pgx_i.blend_since = true;
 }
 
 /* most frequent: nothing but the blend equation */
@@ -425,7 +428,7 @@ static PGX_RARE void general_blend(uint32_t mode, pgx_tex_t dst_tex, pgx_tex_t f
 
 PGX_INLINE void set_blend(uint32_t mode, pgx_tex_t dst_tex, pgx_tex_t fg, pgx_tex_t bg, bool complete) {
     const bool operations = mode & ~(0xf0fu | PGX_BLOP_DST_CKEY | PGX_BLOP_DST_CKEY_NEG);
-    const bool background = bg != PGX_NOTEX && (mode >> 8 != PGX_BF_ZERO || of_target(mode & 15u));
+    const bool background = bg > PGX_TEX0 && (mode >> 8 != PGX_BF_ZERO || of_target(mode & 15u));
 
     if (operations || pgx_i.overdraw || background)
         general_blend(mode, dst_tex, fg, bg, complete);
@@ -455,6 +458,11 @@ static uint32_t like_original(uint32_t mode, bool in_program) {
 
 /* complete: apply all operations of the mode, else only what the original library applies */
 static void general_blend(uint32_t mode, pgx_tex_t dst_tex, pgx_tex_t fg, pgx_tex_t bg, bool complete) {
+    /* The original takes the palette from the background texture. */
+    const pgx_tex_t palette = bg != PGX_NOTEX && !complete ? bg : PGX_TEX2;
+    if (bg == PGX_TEX0)
+        bg = PGX_NOTEX; /* the target itself */
+
     builder b;
     b.n = 0;
     uint32_t src = mode & 15u, dst = mode >> 8 & 15u, code = CODE(0), rop,
@@ -501,7 +509,7 @@ static void general_blend(uint32_t mode, pgx_tex_t dst_tex, pgx_tex_t fg, pgx_te
     }
 
     if (index && fg != PGX_NOTEX)
-        low(&b, LO_READ_R(2, index, 0));
+        low(&b, LO_READ_R(palette, index, 0));
     int spare = -1; /* word that reads the background and can compute something else meanwhile */
     const int back = unread ? 1 : 2;
     if (in_program && !unread) {

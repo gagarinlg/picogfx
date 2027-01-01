@@ -118,18 +118,20 @@ Other differences:
 
 - `pgx_texture_size()` rounds the height up as well for formats in Morton order.
 - After vector graphics, filters and `pgx_clear()` the blend mode, colours, constants, clip rectangle and textures that the program has set are valid again. The original leaves what it needed itself, so a drawing that follows without setting them anew can differ.
+- Without a bound command list, functions that only set state report `PGX_ERR_NO_BOUND_CL` too; the original does so only when drawing.
 - After an image of size 0, also the last step of `pgx_transition_fade_zoom()`, the matrix stays as it was; the original writes one that cannot be used.
+- A raw command that changes a single element of the matrix needs a matrix set by the program before it; what the drawing functions leave there is not the same.
 - `pgx_draw_rounded_rect()` and dashes return for every argument; the original does not with sizes around 10^9.
 - Locked paints act on each letter of a text.
 - Mask formats with the other bit order (`PGX_A1LE` and so on) are accepted.
 
 ## Speed
-CPU and GPU time of the comparable test pictures (185 and 181), sums in cycles. The library is measured against the original with the same test program, on the STM32U5G9J-DK2 and the STM32H7S78-DK:
+CPU and GPU time of the 185 comparable test pictures, sums in cycles. The library is measured against the original with the same test program, on the STM32U5G9J-DK2 and the STM32H7S78-DK:
 
 | | CPU | GPU |
 |---|---|---|
 | STM32U5G9 | 79 % of the original | 92 % |
-| STM32H7S7 | 39 % | 67 % |
+| STM32H7S7 | 40 % | 67 % |
 
 No single picture takes longer, up to 1 % that depends on where the linker puts things. The exception is the clip-buffer case above, in which the original draws nothing.
 
@@ -155,7 +157,7 @@ python test/maths.py build/own_h7s7.elf build/vendor_h7s7.elf h7s7 200          
 python test/fuzz.py build/own_h7s7.elf build/vendor_h7s7.elf h7s7 100                  # random arguments
 python test/fuzz_vg.py build/own_h7s7.elf build/vendor_h7s7.elf h7s7 100               # random vector graphics
 python test/sequences.py build/own_h7s7.elf build/vendor_h7s7.elf h7s7 500            # random sequences of state changes
-python test/blend.py build/own_h7s7.elf build/vendor_h7s7.elf h7s7 blit 2              # combinations of blend operations
+python test/blend.py build/own_h7s7.elf build/vendor_h7s7.elf h7s7 blit 2              # combinations of blend operations; also fill, compose, ...
 python -m nemac.test gcc                                                               # the shader compiler
 python test/board/board.py u5g9 --show sheet.png                                       # on a board; --show: on its display as well
 ```

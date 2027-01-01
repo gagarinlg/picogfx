@@ -51,9 +51,10 @@ typedef struct pgx_i_context_s {
     pgx_word imem[32];
     uint32_t imem_known;
     int imem_next;
-    bool no_plain;   /* a program of full length has overwritten the resident word */
-    bool bent;       /* the last row of the matrix is not 0, 0, 1 */
-    bool matrix_off; /* a fill has switched the whole matrix to translation only, or a command of the user may have */
+    bool no_plain;    /* a program of full length has overwritten the resident word */
+    bool bent;        /* the last row of the matrix is not 0, 0, 1 */
+    bool blend_since; /* a blend mode with texture has been set after the last translation */
+    bool matrix_off;  /* a fill has switched the whole matrix to translation only, or a command of the user may have */
 
     uint32_t lost;
     pgx_i_tex tex[4];
@@ -117,6 +118,14 @@ void pgx_i_restore(uint32_t what);           /* give back state in "lost" */
 void pgx_i_tex_regs(int unit, const pgx_i_tex* t);
 void pgx_i_draw(uint32_t cmd); /* restore, gradient, DRAW_CMD */
 void pgx_i_matrix(const float m[9]);
+void pgx_i_whole_matrix(void); /* only if pgx_i_translated() */
+
+/* The library has set a translation and left out the other elements of the matrix. They are missing as soon as somebody
+   else writes matrix registers. */
+static inline bool pgx_i_translated(void) {
+    return !pgx_i.matrix_off && pgx_i.shadow[PGX_REG_MATMULT / 4] == PGX_MATMULT_TRANSLATE;
+}
+
 void pgx_i_blend_letters(void);
 void pgx_i_scaling(float a, float c, float e, float f);
 void pgx_i_translate(float x, float y);
@@ -297,6 +306,7 @@ PGX_INLINE bool pgx_i_after_mm12(const uint32_t* p) {
 
 PGX_INLINE uint32_t* pgx_i_translate_words(uint32_t* p, float x, float y) /* at most 8 */
 {
+    pgx_i.blend_since = false;
     const uint32_t u = pgx_i_bits(x), v = pgx_i_bits(y),
                    known = pgx_i.known[PGX_REG_MATRIX(0) / 128] >> (PGX_REG_MATRIX(0) / 4 & 31);
     uint32_t* s = &pgx_i.shadow[PGX_REG_MATRIX(0) / 4];

@@ -25,6 +25,16 @@ def matrix():
     return [f(-2, 2) if turn else R.choice([.5, 1., 2.]), f(-1, 1) if turn else 0., f(-40, 40), f(-1, 1) if turn else 0.,
             f(-2, 2) if turn else R.choice([.5, 1., 2.]), f(-40, 40), 0., 0., 1.]
 
+def raw():
+    """a register written with a raw command: MATMULT, colours, keys, constants"""
+    return R.choice([(0x118, 0), (R.choice([0x12c, 0x1d4, 0x1d8, 0x204, 0x208, 0x20c]), colour())])
+
+def raw_matrix():
+    """MM02 and MM12 first, as MM02 after MM12 would reset the others"""
+    m, words = matrix(), []
+    for n in 2, 5, 0, 1, 3, 4, 6, 7, 8: words += [0x160 + 4 * n, struct.unpack('<I', struct.pack('<f', m[n]))[0]]
+    return 10, tuple(words + [0x118, 0])
+
 STATE = {
     'set_blend': lambda: (R.choice(MODES), 0, R.choice([NONE, 1, 1, 2]), NONE), 'set_const_color': lambda: (colour(),),
     'set_raster_color': lambda: (colour(),), 'set_recolor_color': lambda: (colour(),), 'set_tex_color': lambda: (colour(),),
@@ -33,7 +43,7 @@ STATE = {
     'tri_cull': lambda: (R.choice([0, 0, 1, 2, 3]) << 28,), 'enable_gradient': lambda: (R.choice([0, 0, 1]),),
     'set_gradient': lambda: [f(0, 255) for _ in range(4)] + [f(-2, 2) for _ in range(8)],
     'set_matrix': lambda: (matrix(),), 'set_matrix_translate': lambda: (f(-40, 40), f(-40, 40)),
-    'set_matmul_ctrl': lambda: (0,), 'set_rop_const_color': lambda: (colour(),), 'NEXT': lambda: (),
+    'set_matmul_ctrl': lambda: (0,), 'matmul_bypass': lambda: (flag(),), 'cl_add_cmd': raw, 'cl_add_multiple_cmds': raw_matrix, 'set_rop_const_color': lambda: (colour(),), 'NEXT': lambda: (),
 }
 DRAW = {
     'raster_rect': lambda: (i(0, 100), i(0, 100), i(1, 90), i(1, 90)), 'raster_triangle_f': lambda: xy(3),
@@ -41,7 +51,9 @@ DRAW = {
     'raster_rounded_rect': lambda: (i(0, 80), i(0, 80), i(1, 60), i(1, 60), i(0, 30)), 'raster_circle': lambda: (f(20, 100), f(20, 100), f(1, 40)),
     'raster_circle_aa': lambda: (f(20, 100), f(20, 100), f(1, 40)), 'fill_rect': lambda: (i(0, 100), i(0, 100), i(1, 60), i(1, 60), colour()),
     'fill_circle': lambda: (i(20, 100), i(20, 100), i(1, 40), colour()), 'fill_rounded_rect_aa': lambda: (f(0, 60), f(0, 60), f(5, 60), f(5, 60), f(0, 20), colour()),
-    'draw_circle_aa': lambda: (f(20, 100), f(20, 100), f(4, 40), f(1, 6), colour()), 'draw_line': lambda: [i(0, 127) for _ in range(4)] + [colour()],
+    'draw_rounded_rect': lambda: (i(0, 60), i(0, 60), i(1, 60), i(1, 60), i(0, 24), colour()), 'draw_rect': lambda: (i(0, 60), i(0, 60), i(1, 60), i(1, 60), colour()),
+    'draw_triangle_aa': lambda: xy(3) + [f(-3, 9), colour()], 'draw_quad_aa': lambda: (f(0, 30), f(0, 30), f(80, 127), f(0, 30), f(80, 127), f(80, 127), f(0, 30), f(80, 127), f(-1, 9), colour()),
+    'draw_circle': lambda: (i(20, 100), i(20, 100), i(1, 40), colour()), 'draw_circle_aa': lambda: (f(20, 100), f(20, 100), f(4, 40), f(1, 6), colour()), 'draw_line': lambda: [i(0, 127) for _ in range(4)] + [colour()],
     'blit': lambda: (i(-20, 90), i(-20, 90)), 'blit_rect_fit': lambda: (i(0, 60), i(0, 60), i(1, 90), i(1, 90)),
     'blit_rounded': lambda: (i(0, 60), i(0, 60), i(1, 30)), 'blit_rotate': lambda: (i(0, 60), i(0, 60), i(0, 7)),
     'blit_quad_fit': lambda: (f(0, 20), f(0, 20), f(90, 120), f(0, 20), f(80, 120), f(80, 120), f(0, 30), f(80, 120)),
@@ -59,6 +71,7 @@ class Library:
         ints = []
         for x in args:
             if isinstance(x, list): self.m.u.mem_write(self.room, struct.pack('<%df' % len(x), *x)); ints.append(self.room)
+            elif isinstance(x, tuple): self.m.u.mem_write(self.room, struct.pack('<%dI' % len(x), *x)); ints.append(self.room)
             elif not isinstance(x, float): ints.append(x)
         self.m.call(self.prefix + name, *ints, fl=[x for x in args if isinstance(x, float)][:16])
     def next(self, submit=True):

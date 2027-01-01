@@ -166,7 +166,9 @@ void pgx_cl_destroy(pgx_cmdlist_t* cl);
 void pgx_cl_rewind(pgx_cmdlist_t* cl); /* start again at the beginning; only when the GPU has finished it */
 void pgx_cl_bind(pgx_cmdlist_t* cl);   /* following commands go into this list */
 /* Never full: filled parts are submitted automatically. The sectored version keeps the GPU busy while the CPU goes on.
-   At most 16 sectors. */
+   At most 16 sectors. If waiting for the GPU fails, nothing more is drawn until pgx_cl_rewind().
+   Submit a circular list before another one: a part of its commands may be on the way already, and what the other list
+   sets then applies to the rest. */
 void pgx_cl_bind_circular(pgx_cmdlist_t* cl);
 void pgx_cl_bind_sectored_circular(pgx_cmdlist_t* cl, int sectors);
 void pgx_cl_unbind(void);
@@ -370,9 +372,10 @@ void pgx_set_blend(uint32_t blending_mode, pgx_tex_t dst_tex, pgx_tex_t fg_tex, 
 /* pgx_set_blend() treats some combinations of operations like the original library:
    - SRC_PREMULT has no effect together with RECOLOR or MODULATE_RGB. With MODULATE_A or FORCE_A it multiplies by the
      alpha before these.
-   - With NO_USE_ROPBL or a background texture RECOLOR has no effect. A fill with a stencil then mixes with the texture
-     coordinates instead of the background.
+   - With NO_USE_ROPBL or a background texture RECOLOR has no effect; PGX_TEX0, the target itself, does not count as
+     one. A fill with a stencil then mixes with the texture coordinates instead of the background.
    - The stencils have no effect together with FORCE_A.
+   - LUT takes the palette from the background texture if there is one, else from texture 2.
    pgx_set_blend_complete() applies all operations, SRC_PREMULT with the final alpha. */
 void pgx_set_blend_complete(uint32_t blending_mode, pgx_tex_t dst_tex, pgx_tex_t fg_tex, pgx_tex_t bg_tex);
 
@@ -647,8 +650,8 @@ float pgx_sin_r(float angle_radians);
 float pgx_cos_r(float angle_radians);
 float pgx_tan_r(float angle_radians);
 /* Fast and rough, with the values of the original library. The functions of <math.h> are the exact ones. Largest
-   errors: pgx_atan 0.3 degrees, pgx_atan2 4 degrees, pgx_pow 25 %, pgx_sqrt 0.18 %. Not for negative x in pgx_sqrt and
-   pgx_pow. */
+   errors: pgx_atan 0.3 degrees, pgx_atan2 4.1 degrees, pgx_pow 25 % for y from -3 to 3 and more beyond, pgx_sqrt 0.18
+   %. Not for negative x in pgx_sqrt and pgx_pow. */
 float pgx_atan(float x);           /* degrees */
 float pgx_atan2(float y, float x); /* -180..180 degrees; 90 for 0, 0 */
 float pgx_atan2_r(float y, float x);

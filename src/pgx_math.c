@@ -104,8 +104,8 @@ float pgx_sqrt(float x) {
     return x * y * (1.5f - 0.5f * x * y * y);
 }
 
-/* Works on the bits, which are roughly the logarithm: up to 7 % off for powers of 2, 25 % for others. powf() is the
-   exact one. */
+/* Works on the bits, which are roughly the logarithm: up to 7 % off for powers of 2, 25 % for others up to 3. powf() is
+   the exact one. */
 float pgx_pow(float x, float y) {
     union signed_bits_u {
         float f;

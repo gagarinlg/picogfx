@@ -41,7 +41,7 @@ void pgx_set_matrix_translate(float x, float y); /* the pixel x, y shows the tex
 void pgx_set_matrix_scale(float x, float y, float w, float h, float src_x, float src_y, float src_w, float src_h);
 /* the rectangle x, y, w, h shows the rectangle src_... of the texture */
 void pgx_set_matmul_ctrl(uint32_t value); /* 0x118 */
-void pgx_matmul_bypass(void);             /* texture coordinates are those of the pixel, without the matrix */
+void pgx_matmul_bypass(uint32_t enable);  /* texture coordinates are those of the pixel, without the matrix */
 
 /* Order in which pixels are drawn: in blocks instead of rows, which can be faster with turned textures. Return the bits
    that are from now on part of every draw command. 0 switches it off */

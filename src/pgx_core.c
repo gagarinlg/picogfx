@@ -561,8 +561,11 @@ PGX_FAST uint32_t* pgx_i_more(int words) {
         return 0;
     }
 
-    if (cl->flags & PGX_CL_FULL)
+    if (cl->flags & PGX_CL_FULL) {
+        if (cl->flags & PGX_CL_CIRCULAR)
+            pgx_i_error(PGX_ERR_NON_EXPANDABLE_CL_FULL);
         return 0;
+    }
 
     int tail = cl->flags & PGX_CL_EXPANDABLE ? TAIL : 0;
     if (cl->offset + words + tail > cl->size) {
@@ -618,6 +621,10 @@ PGX_FAST void pgx_i_set_any(uint32_t reg, uint32_t value) {
     pgx_i.cl->offset += 2;
 }
 
+static bool of_matrix(uint32_t reg) {
+    return reg == PGX_REG_MATMULT || (reg >= PGX_REG_MATRIX(0) && reg <= PGX_REG_MATRIX(8));
+}
+
 /* Commands from outside: remember what they change. */
 static PGX_RARE void observe(uint32_t reg, uint32_t value) {
     uint32_t r = reg & 0xffffffu;
@@ -636,6 +643,8 @@ static PGX_RARE void observe(uint32_t reg, uint32_t value) {
 
     if (r >= PGX_REG_MATRIX(6) && r <= PGX_REG_MATRIX(8))
         pgx_i.bent = true;
+    if (of_matrix(r))
+        pgx_i.matrix_off = true; /* the next blend mode with a texture switches it on */
     if (r == PGX_REG_ROP)
         pgx_i.rop = value;
     if (r == PGX_REG_CODEPTR) { /* a program of the user is active; the library must not put its own there again */
@@ -654,9 +663,21 @@ static PGX_RARE void restore_before(uint32_t reg) {
     reg &= 0xffffffu;
     if (reg >= PGX_REG_GRAD_START(0) && reg <= PGX_REG_GRAD_DY(3) && !pgx_i.gradient)
         pgx_i_gradient_regs();
-    /* whoever loads a program does not need the one before it */
-    const bool program = (reg >= PGX_REG_IMEM_ADDR && reg <= PGX_REG_IMEM_HIGH) || reg == PGX_REG_CODEPTR;
-    pgx_i_restore(~(PGX_LOST_GRAD | (program ? PGX_LOST_BLEND : 0)));
+    /* whoever selects a program does not need the one before it */
+    pgx_i_restore(~(PGX_LOST_GRAD | (reg == PGX_REG_CODEPTR ? PGX_LOST_BLEND : 0)));
+}
+
+/* Most registers only have to be remembered: those of pgx_i_filtered() without matrix, programs and ROP. Drawing and
+   corners not even that. false: observe() has to look at it. */
+PGX_INLINE bool noted(uint32_t r, uint32_t value) {
+    static const uint32_t simple[(PGX_SHADOW + 127) / 128] = {0x0000ffffu, 0, 0x00000830u, 0xffe00000u, 0x0000000fu};
+    if (r < PGX_SHADOW && simple[r / 128] >> (r / 4 & 31) & 1u) {
+        pgx_i.shadow[r / 4] = value;
+        pgx_i.known[r / 128] |= 1u << (r / 4 & 31);
+        return true;
+    }
+
+    return r - 0x100u < 0x60u && r - 0x110u >= 0x10u;
 }
 
 void pgx_cl_add_cmd(uint32_t reg, uint32_t data) {
@@ -664,13 +685,19 @@ void pgx_cl_add_cmd(uint32_t reg, uint32_t data) {
     if (pgx_i.lost)
         restore_before(reg);
 
-    /* drawing and corners are most frequent and change nothing that has to be remembered */
-    const bool drawing = r - 0x100u < 0x60u && r - 0x110u >= 0x10u;
-    if (!drawing)
+    if (!noted(r, data)) {
+        if (of_matrix(r) && pgx_i_translated())
+            pgx_i_whole_matrix();
         observe(reg, data);
-    else if (r == PGX_REG_DRAW_COLOR)
-        pgx_i_note(PGX_REG_DRAW_COLOR, data);
-    pgx_i_cmd(reg, data);
+    }
+
+    uint32_t* p = pgx_i_room(2);
+    if (!p)
+        return;
+
+    p[0] = reg;
+    p[1] = data;
+    pgx_i.cl->offset += 2;
 }
 
 /* More commands than any list can hold must not overflow. */
@@ -682,8 +709,11 @@ int pgx_cl_add_multiple_cmds(int cmd_no, uint32_t* cmd) {
     if (cmd_no <= 0)
         return 0;
 
-    for (int i = 0; pgx_i.lost & ~PGX_LOST_GRAD && i < cmd_no; i++)
+    for (int i = 0; pgx_i.lost && i < cmd_no; i++)
         restore_before(cmd[2 * i]);
+    for (int i = 0; pgx_i_translated() && i < cmd_no; i++)
+        if (of_matrix(cmd[2 * i] & 0xffffffu))
+            pgx_i_whole_matrix();
 
     uint32_t* p = pgx_i_room(words_of(cmd_no));
     if (!p)
@@ -692,7 +722,8 @@ int pgx_cl_add_multiple_cmds(int cmd_no, uint32_t* cmd) {
     pgx_i_copy(p, cmd, 8u * (size_t)cmd_no);
     pgx_i.cl->offset += 2 * cmd_no;
     for (int i = 0; i < cmd_no; i++)
-        observe(cmd[2 * i], cmd[2 * i + 1]);
+        if (!noted(cmd[2 * i] & 0xffffffu, cmd[2 * i + 1]))
+            observe(cmd[2 * i], cmd[2 * i + 1]);
 
     return 0;
 }
@@ -702,11 +733,13 @@ uint32_t* pgx_cl_get_space(int cmd_no) {
         return 0;
     if (pgx_i.lost)
         pgx_i_restore(~PGX_LOST_GRAD); /* afterwards it could undo what the caller writes */
+    if (pgx_i_translated())
+        pgx_i_whole_matrix();
 
     uint32_t* p = pgx_i_room(words_of(cmd_no));
     if (p) {
         pgx_i.cl->offset += 2 * cmd_no;
-        pgx_i.bent = pgx_i.no_plain = true; /* the caller may write anything */
+        pgx_i.bent = pgx_i.no_plain = pgx_i.matrix_off = true; /* the caller may write anything */
         pgx_i.prog_const0 |= PGX_RAW_CODE;
         pgx_i_forget();
     }
@@ -846,15 +879,17 @@ void pgx_i_close(pgx_cmdlist_t* cl) {
    directly into the ring. */
 static void settle_ring(void) {
     static const pgx_word plain = PGX_I_PLAIN;
+    /* The commands that are still waiting in the list may change it again. */
+    const bool waiting = pgx_i.root->offset > pgx_i.root->internal_submitted_id;
     if (pgx_i.bent) {
         keep_row();
-        pgx_i.bent = false;
+        pgx_i.bent = waiting;
         enqueue(PGX_REG_MATRIX(6), 0, PGX_REG_MATRIX(7), 0, 0);
         enqueue(PGX_REG_MATRIX(8), 0x3f800000u, PGX_CMD_NOP, 0, 0);
     }
 
     if (pgx_i.no_plain) {
-        pgx_i.no_plain = false;
+        pgx_i.no_plain = waiting;
         if (!(pgx_i.prog_const0 & PGX_RAW_CODE))
             pgx_i.lost |= PGX_LOST_BLEND; /* the program that used the word may still be the active one */
         enqueue(PGX_REG_IMEM_ADDR, PGX_I_PLAIN_AT, PGX_REG_IMEM_LOW, plain.lo, 0);
