@@ -395,6 +395,7 @@ static PGX_THREAD_LOCAL struct {
     float    fan[2];            /* centre of the triangles that make up a fill; if quick in the coordinates of the path */
     uint32_t fan_x, fan_y;      /* the same as fixed point numbers */
     float    centre[2];         /* without vector unit: what it was rounded from */
+    bool     matrix_on;         /* of the vertices, in the GPU */
     bool     fan_moved;         /* the GPU has another one at the moment */
     bool     quick;             /* the GPU transforms the points and takes all edges and curves as they are */
     bool     begun;             /* the next edge is the first after a move */
@@ -1495,7 +1496,9 @@ static PGX_RARE void convert(uint8_t rule, const pgx_img_obj_t *mask)
 {
     program p;
     p.n = 0;
-    pgx_i_tex s = stencil(mask && pgx_i_dev.vg ? PGX_A8 : PGX_L8);
+    const bool done = g.inverting || g.stroking;                /* the stencil is the coverage already */
+    const bool multiply = mask && done;                         /* by the blend unit */
+    pgx_i_tex s = stencil(mask && pgx_i_dev.vg ? PGX_A8 : PGX_L8);         /* only the vector unit's core can write A8 */
     pgx_i_tex_regs(0, &s);
     if (mask) {
         pgx_i_tex t = { (uint32_t)mask->bo.base_phys, mask->format, PGX_TEX_BORDER, mask->w, mask->h, mask->stride };
@@ -1505,17 +1508,20 @@ static PGX_RARE void convert(uint8_t rule, const pgx_img_obj_t *mask)
         pgx_i_set(PGX_REG_TEX_COLOR, 0);                        /* outside: nothing */
         pgx_i_matrix(m);
     }
-    pgx_i_set(PGX_REG_ROP, 1);
-    const bool done = g.inverting || g.stroking;                /* the stencil is the coverage already, which has to arrive in r, g, b */
-    if (done) pgx_i_tex_regs(3, &s);
+
+    pgx_i_set(PGX_REG_ROP, multiply ? PGX_BL_DST_IN : 1);
+    if (multiply) {
+        put(&p, LO_IDLE, HI_R0);
+        run_program(&p, CODE_PRELOAD(1, 0, 0), 0);
+        draw_box();
+        pgx_i_tex_regs(0, &pgx_i.tex[0]);
+        return;
+    }
+
+    if (done) pgx_i_tex_regs(3, &s);                            /* and has to arrive in r, g, b */
     if (pgx_i_dev.vg) {
-        if (mask && done) {                                     /* the blend unit multiplies */
-            pgx_i_set(PGX_REG_ROP, PGX_BL_DST_IN);
-            put(&p, LO_IDLE, HI_R0);
-        } else {
-            put(&p, LO_READ_XY(3, 1), 0);
-            put(&p, LO_IDLE, mask ? HI(0, 0, 0, 0, 0, 0, A_MAD, 1, 0, ZERO, 0) : HI(C_B, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0));
-        }
+        put(&p, LO_READ_XY(3, 1), 0);
+        put(&p, LO_IDLE, mask ? HI(0, 0, 0, 0, 0, 0, A_MAD, 1, 0, ZERO, 0) : HI(C_B, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0));
         run_program(&p, mask ? CODE_PRELOAD(1, 0, 0) : 0, 0);
     } else {
         if (done || (rule == PGX_VG_FILL_NON_ZERO && coverages())) {
@@ -1524,7 +1530,7 @@ static PGX_RARE void convert(uint8_t rule, const pgx_img_obj_t *mask)
                 put(&p, LO_READ_R(2, 0, 2), 0);
             }
             const uint32_t coverage = HI(C_B, 0, 2, 1, 0, 0, 0, 0, 0, 0, 0);          /* r0 = alpha of the table */
-            if (mask) put(&p, LO_READ_R(1, 1, 3), done ? 0 : coverage);
+            if (mask) put(&p, LO_READ_R(1, 1, 3), coverage);
             put(&p, LO_IDLE, mask ? HI(C_MAD, 0, 3, 1, ZERO, 0, 0, 0, 0, 0, 0) : done ? HI_R0 : coverage);
             run_program(&p, CODE_PRELOAD(3, 1, 0), 0);
         } else {
@@ -1730,14 +1736,27 @@ bool pgx_v_begin(const float *box, const float *m, float grow, const pgx_v_paint
     return true;
 }
 
+/* The matrix of the vertices is always off except while a shape is drawn, as pgx_init() leaves it. It stays on only after a list was full,
+   until the next shape. */
+static void matrix_off(void)
+{
+    if (!g.matrix_on) return;
+
+    uint32_t *w = pgx_i_room(2);
+    if (!w) return;
+    pgx_i_put(&w, PGX_REG_VERTEX_MODE, 1);
+    pgx_i_end(w);
+    g.matrix_on = false;
+}
+
 /* programs that add to the stencil: r1 = stencil, r3 = coverage */
 static void start_adding(void)
 {
+    matrix_off();
     if (g.stroking) {
         pgx_i_set(PGX_REG_DRAW_COLOR, 0xffffffffu);
         pgx_i_set(PGX_REG_ROP, 1);
         pgx_i_code(CODE(pgx_i_program(&stencil_colour, 1)));
-        if (pgx_i_dev.vg) pgx_i_set(PGX_REG_VERTEX_MODE, 1);
     } else if (g.inverting) {
         g.step[0] = g.step[1] = CODE(g.words + 1);
         pgx_i_set(PGX_REG_DRAW_COLOR, 0xffffffffu);
@@ -1747,14 +1766,13 @@ static void start_adding(void)
         uint32_t c = CODE_PRELOAD(3, 1, 1);
         g.step[0] = c | CODE(g.words + 1);
         g.step[1] = c | CODE(g.words + 2);
-        uint32_t *w = pgx_i_room(12);
+        uint32_t *w = pgx_i_room(10);
         if (!w) return;
         pgx_i_put(&w, PGX_REG_FAN_X, g.fan_x);
         pgx_i_put(&w, PGX_REG_FAN_Y, g.fan_y);
         pgx_i_keep(&w, PGX_REG_CODEPTR, g.step[0]);
         pgx_i_keep(&w, PGX_REG_CODEPTR2, g.step[1]);
         pgx_i_keep(&w, PGX_REG_ROP, 0x00010001u);
-        pgx_i_put(&w, PGX_REG_VERTEX_MODE, 1);
         pgx_i_end(w);
     } else {
         g.step[0] = CODE_PRELOAD(3, 1, 1) | CODE(g.words + 2);
@@ -1779,6 +1797,7 @@ static void vertex_matrix(const float *m)
     w[0] = PGX_REG_VERTEX_MODE;
     w[1] = 0;
     pgx_i_end(w + 2);
+    g.matrix_on = true;
 }
 
 void pgx_v_add_fill(const pgx_v_shape *s, const float *m)
@@ -1808,7 +1827,7 @@ void pgx_v_add_fill(const pgx_v_shape *s, const float *m)
 
     if (!walk(s, &k)) pgx_v_error(PGX_VG_ERR_INVALID_VERTEX_DATA);
     fill_close();
-    if (g.quick) pgx_i_set(PGX_REG_VERTEX_MODE, 1);
+    matrix_off();
 }
 
 void pgx_v_end(uint8_t rule, const pgx_v_paint *q, const float *m, float alpha)
@@ -2530,7 +2549,7 @@ static void stroke(const pgx_v_shape *s, const float *m, float width)
     pgx_v.npts = 0;
     if (!walk(s, &k)) pgx_v_error(PGX_VG_ERR_INVALID_VERTEX_DATA);
     stroke_part(false);
-    if (g.quick) pgx_i_set(PGX_REG_VERTEX_MODE, 1);
+    matrix_off();
     pen.placed = was_placed;
 }
 
@@ -2555,7 +2574,7 @@ static bool start_direct(const float *box, const float *m, float grow, const pgx
     constants(p.color);
     if (!p.texel) pgx_i_set(PGX_REG_DRAW_COLOR, p.fill);
     paint_program(&p, 0, 0);
-    if (pgx_i_dev.vg) pgx_i_set(PGX_REG_VERTEX_MODE, 1);
+    matrix_off();
     take_matrix(m);
     g.quick = false;
     return true;
@@ -2617,7 +2636,7 @@ static void add_thin(const pgx_v_shape *s, const float *m)
         take_matrix(m);
         if (!thin_quads()) vertex_matrix(m);
         if (!walk(s, &k)) pgx_v_error(PGX_VG_ERR_INVALID_VERTEX_DATA);
-        pgx_i_set(PGX_REG_VERTEX_MODE, 1);
+        matrix_off();
         return;
     }
 
@@ -2675,11 +2694,11 @@ static bool stroke_directly(const pgx_v_shape *s, const float *box, const float 
 
     if (mode & PGX_BLOP_SRC_PREMULT) colour = scale_rgb(colour);
     if (thin_line) colour = scale_all(colour, alpha);
-    constants(pgx_i.constant[1]);
+    pgx_i_set(PGX_REG_CONST(0), 0);                             /* the programs take their zero from here */
     pgx_i_set(PGX_REG_DRAW_COLOR, colour);
     pgx_i_set(PGX_REG_MATMULT, PGX_MATMULT_TRANSLATE);
     direct_program(mode, opaque && !thin_line && (mode & 0xf0f) == PGX_BL_SRC_OVER);
-    if (pgx_i_dev.vg) pgx_i_set(PGX_REG_VERTEX_MODE, 1);
+    matrix_off();
     if (thin_line) add_thin(s, m);
     else stroke(s, m, width);
     leave();

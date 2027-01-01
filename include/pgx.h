@@ -12,6 +12,10 @@
  *
  * Conventions: colours are r | g << 8 | b << 16 | a << 24. Coordinates are pixels, y points down. Angles are degrees unless
  * the name ends in _r. Functions that draw write commands into the bound command list; nothing happens before it is submitted.
+ *
+ * Memory: the GPU does not see the data cache of the CPU. Textures, fonts and targets that the CPU has written have to be written back
+ * before the list is submitted (pgx_buffer_flush(), or what the platform code offers), and what the GPU has drawn must not be read
+ * through old cache lines. Nothing that a submitted list uses may be changed or freed before the GPU has finished it.
  */
 #ifndef PGX_H
 #define PGX_H
@@ -61,7 +65,8 @@ extern "C" {
 #define PGX_ERR_INVALID_CL_ALIGMENT      0x00004000u    /* spelling as in the original */
 #define PGX_ERR_NO_INIT                  0x00008000u
 #define PGX_ERR_INVALID_SECTORED_CL_SIZE 0x00010000u
-/* All errors since the last call, or 0. The call clears them. */
+/* All errors since the last call, or 0. The call clears them. MUTEX_INIT is for the platform code;
+   the library never sets it. DRIVER_FAILURE: waiting for the GPU failed. */
 uint32_t pgx_get_error(void);
 
 /* =============================================================== platform: to be provided by the application or port/ */
@@ -85,7 +90,9 @@ typedef struct pgx_ringbuffer_t_ {
 
 int32_t      pgx_sys_init(void);                        /* clock, memory; must call pgx_rb_init(). 0 = good */
 int          pgx_wait_irq(void);                        /* wait for the next GPU interrupt */
-int          pgx_wait_irq_cl(int cl_id);                /* wait until job cl_id is done. 0 = good */
+/* Wait until job cl_id is done. 0 = good. Jobs of pgx_cl_submit_no_irq() raise no interrupt: code that sleeps here has to look at the
+   job number (register 0x148) as well, for example with a time limit, or it will sleep forever. */
+int          pgx_wait_irq_cl(int cl_id);
 int          pgx_wait_irq_brk(int brk_id);
 uint32_t     pgx_reg_read(uint32_t reg);
 void         pgx_reg_write(uint32_t reg, uint32_t value);
@@ -144,10 +151,11 @@ typedef struct pgx_cmdlist_t_ {
     int32_t      internal_executed_id;
 } pgx_cmdlist_t;
 
+/* The structure belongs to the caller and must stay where it is while the list is bound or has grown. An empty list is not submitted. */
 pgx_cmdlist_t  pgx_cl_create_prealloc(pgx_buffer_t *bo);
 pgx_cmdlist_t  pgx_cl_create_sized(int size_bytes);     /* fixed size */
 pgx_cmdlist_t  pgx_cl_create(void);                     /* grows when needed */
-void           pgx_cl_destroy(pgx_cmdlist_t *cl);
+void           pgx_cl_destroy(pgx_cmdlist_t *cl);       /* only when the GPU has finished it, as for every function that frees memory */
 void           pgx_cl_rewind(pgx_cmdlist_t *cl);        /* start again at the beginning; only when the GPU has finished it */
 void           pgx_cl_bind(pgx_cmdlist_t *cl);          /* following commands go into this list */
 /* Never full: filled parts are submitted automatically. The sectored version keeps the GPU busy while the CPU goes on. At most 16 sectors. */
@@ -160,7 +168,9 @@ void           pgx_cl_submit_no_irq(pgx_cmdlist_t *cl); /* no interrupt; complet
 int            pgx_cl_wait(pgx_cmdlist_t *cl);          /* 0 = done */
 void           pgx_cl_add_cmd(uint32_t reg, uint32_t data);
 int            pgx_cl_add_multiple_cmds(int cmd_no, uint32_t *cmd);     /* pairs of register and value. 0 = good */
-uint32_t      *pgx_cl_get_space(int cmd_no);            /* 2 * cmd_no words to be filled by the caller, or 0 */
+/* Room for cmd_no commands (pairs of words) to be filled by the caller, or 0. In lists that grow cmd_no can be 126 at most, here and in
+   pgx_cl_add_multiple_cmds(). */
+uint32_t      *pgx_cl_get_space(int cmd_no);
 void           pgx_cl_branch(pgx_cmdlist_t *cl);        /* call another list from the bound one */
 void           pgx_cl_jump(pgx_cmdlist_t *cl);          /* continue in another list, no way back */
 void           pgx_cl_return(void);
@@ -264,6 +274,8 @@ typedef struct pgx_img_obj_t_ {
 #define PGX_TEX_RANGE_0_1      (0x1U << 5)      /* no effect found */
 #define PGX_TEX_LEFT_HANDED    (0x1U << 6)      /* no effect found */
 
+/* Width and height up to 2048 for sources that are scaled or turned, since texture coordinates have 12 bits before the point. The stride is
+   a 16-bit number of bytes for the GPU: 65535 at most. Negative: calculated from the width. */
 void pgx_bind_tex(pgx_tex_t texid, uintptr_t addr_gpu, uint32_t width, uint32_t height, pgx_tex_format_t format, int32_t stride, pgx_tex_mode_t wrap_mode);
 void pgx_bind_dst_tex(uintptr_t addr_gpu, uint32_t width, uint32_t height, pgx_tex_format_t format, int32_t stride);                           /* TEX0 */
 void pgx_bind_src_tex(uintptr_t addr_gpu, uint32_t width, uint32_t height, pgx_tex_format_t format, int32_t stride, pgx_tex_mode_t mode);      /* TEX1 */
@@ -324,7 +336,8 @@ uint32_t pgx_premultiply_rgba(uint32_t rgba);
 #define PGX_BLOP_MASK         0xfff00000U
 
 static inline uint32_t pgx_blending_mode(uint32_t src_bf, uint32_t dst_bf, uint32_t blops) { return src_bf | dst_bf << 8 | (blops & PGX_BLOP_MASK); }
-/* fg_tex = PGX_NOTEX: fill with a colour. bg_tex: background instead of the target's own content. */
+/* fg_tex = PGX_NOTEX: fill with a colour. bg_tex: background instead of the target's own content. Without a texture this switches the
+   matrix of the texture coordinates off. A program that sets registers itself has to set the matrix after it. */
 void pgx_set_blend(uint32_t blending_mode, pgx_tex_t dst_tex, pgx_tex_t fg_tex, pgx_tex_t bg_tex);
 /* pgx_set_blend() treats some combinations of operations like the original library:
    - SRC_PREMULT has no effect together with RECOLOR or MODULATE_RGB. With MODULATE_A or FORCE_A it multiplies by the alpha before these.
@@ -342,7 +355,9 @@ void pgx_set_recolor_color(uint32_t rgba);
 void pgx_set_src_color_key(uint32_t rgba);
 void pgx_set_dst_color_key(uint32_t rgba);
 void pgx_debug_overdraws(uint32_t enable);              /* add up all fills instead of blending */
-void pgx_set_const_reg(int reg, uint32_t value);        /* C0..C3. The blend modes use C1 to C3 */
+/* Constant 0 to 3 of the program. The blend modes set 1 to 3, and those that calculate in the program expect 0 in constant 0: who
+   changes it has to set it to 0 before the next pgx_set_blend(). */
+void pgx_set_const_reg(int reg, uint32_t value);
 
 /* =============================================================== drawing state */
 #define PGX_AA_E0 (1U << 26)                            /* smooth edge from vertex 0 to 1 */
@@ -354,6 +369,7 @@ typedef enum {
     PGX_CULL_NONE = 0, PGX_CULL_CW = (1U << 28), PGX_CULL_CCW = (1U << 29), PGX_CULL_ALL = PGX_CULL_CW | PGX_CULL_CCW
 } pgx_tri_cull_t;
 
+/* Nothing is drawn outside of this rectangle. It must not be larger than the target: the GPU does not know the height of the memory. */
 void     pgx_set_clip(int32_t x, int32_t y, uint32_t w, uint32_t h);
 /* Fills use the colour gradient instead of a colour. As in the original library the core starts it anew at the first visible pixel of every
    piece it draws: a rectangle whose upper left corner is clipped shows the start colour at the edge of the clip rectangle, and in a circle
@@ -552,7 +568,7 @@ void pgx_mat3x3_shear(pgx_matrix3x3_t m, float shx, float shy);
 void pgx_mat3x3_mirror(pgx_matrix3x3_t m, int mx, int my);
 void pgx_mat3x3_rotate(pgx_matrix3x3_t m, float angle_degrees);             /* clockwise on the screen */
 void pgx_mat3x3_rotate2(pgx_matrix3x3_t m, float cosa, float sina);
-void pgx_mat3x3_rotate_pivot(pgx_matrix3x3_t m, float angle_degrees, float x, float y);
+void pgx_mat3x3_rotate_pivot(pgx_matrix3x3_t m, float angle_degrees, float x, float y);                                   /* around the point x, y */
 void pgx_mat3x3_scale_rotate_pivot(pgx_matrix3x3_t m, float sx, float sy, float angle_degrees, float x, float y);
 void pgx_mat3x3_mul(pgx_matrix3x3_t m, pgx_matrix3x3_t _m);                 /* m = m * _m */
 void pgx_mat3x3_mul_vec(pgx_matrix3x3_t m, float *x, float *y);

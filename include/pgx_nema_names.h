@@ -68,13 +68,14 @@
 #define nema_reinit                              pgx_reinit
 #define nema_checkGPUPresence                    pgx_checkGPUPresence
 #define nema_get_sw_device_name                  pgx_get_sw_device_name
-#define NEMA_CL_NOP                              PGX_CL_NOP
-#define NEMA_CL_PUSH                             PGX_CL_PUSH
-#define NEMA_CL_RETURN                           PGX_CL_RETURN
-#define NEMA_CL_ABORT                            PGX_CL_ABORT
-#define NEMA_CL_BATCH_SHIFT                      PGX_CL_BATCH_SHIFT
-#define NEMA_CL_BATCH_LOOP                       PGX_CL_BATCH_LOOP
-#define NEMA_SUBMISSION_ID_MASK                  PGX_SUBMISSION_ID_MASK
+#define CL_NOP                                   PGX_CL_NOP
+#define CL_PUSH                                  PGX_CL_PUSH
+#define CL_RETURN                                PGX_CL_RETURN
+#define CL_ABORT                                 PGX_CL_ABORT
+#define CL_BATCH_SHIFT                           PGX_CL_BATCH_SHIFT
+#define CL_BATCH_LOOP                            PGX_CL_BATCH_LOOP
+#define SUBMISSION_ID_MASK                       PGX_SUBMISSION_ID_MASK
+#define CL_ALIGNMENT_MASK                        PGX_CL_ALIGNMENT_MASK
 #define nema_cmdlist_t                           pgx_cmdlist_t
 #define nema_cl_create_prealloc                  pgx_cl_create_prealloc
 #define nema_cl_create_sized                     pgx_cl_create_sized
@@ -791,5 +792,18 @@
 #define nema_blit_3L8_to_RGB                     pgx_blit_3L8_to_RGB
 #define nema_blit_RGB_to_3L8                     pgx_blit_RGB_to_3L8
 #define NEMA_A1                                  PGX_BW1
+#define nema_buffer_t_                           pgx_buffer_t_
+#define nema_ringbuffer_t_                       pgx_ringbuffer_t_
+#define nema_cmdlist_t_                          pgx_cmdlist_t_
+#define _img_obj_                                pgx_img_obj_t_
+#define img_obj_t                                pgx_img_obj_t
+#define _color_var_t                             pgx_color_var_t_
+#ifndef TLS_VAR
+#ifdef PGX_THREAD_LOCAL
+#define TLS_VAR PGX_THREAD_LOCAL
+#else
+#define TLS_VAR
+#endif
+#endif
 #endif
 #endif

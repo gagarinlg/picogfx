@@ -2,8 +2,11 @@
 /* Copyright (c) 2026 Malte Langermann */
 /* picogfx: functions beyond the original interface.
  *
- * Everything here works on both known variants unless a comment says otherwise. The functions draw through the bound command list
- * and respect the clip rectangle. State that belongs to the caller (textures, blend mode, constants) is preserved.
+ * Everything here works on both known variants unless a comment says otherwise. All functions use the bound command list.
+ *
+ * What is drawn to the bound target respects the clip rectangle. The functions pgx_image_... write to an image of their own, always the
+ * whole of it. Both keep the state of the caller (target, textures, blend mode, constants, clip rectangle); the exception is
+ * pgx_set_shader(), which replaces the blend mode.
  */
 #ifndef PGX_EXT_H
 #define PGX_EXT_H
@@ -103,7 +106,9 @@ typedef struct {
     pgx_buffer_t bo;
     int16_t      size, border, margin;
 } pgx_shadow_t;
-int  pgx_shadow_create(pgx_shadow_t *s, int radius, int level);                         /* 0 = good */
+/* radius 0 to 256, level 1 to 5. 0 = good, -1 = no memory, no bound list or a wrong value. Needs 2 * n * n bytes with
+   n = 2 * (radius + 2 * m + 1) + 2, rounded up to a multiple of 4, and m = 1, 3, 7, 15, 31 for level 1 to 5. */
+int  pgx_shadow_create(pgx_shadow_t *s, int radius, int level);
 void pgx_shadow_draw(const pgx_shadow_t *s, int x, int y, int w, int h, uint32_t rgba); /* x, y, w, h: the rectangle that casts it */
 void pgx_shadow_destroy(pgx_shadow_t *s);                                               /* only when the GPU has finished */
 
@@ -123,8 +128,15 @@ typedef struct {
     uint32_t words;                     /* length including called and continued lists */
     uint32_t draws, texture_binds, program_words, matrix_writes, waits;
 } pgx_cl_stats_t;
-typedef enum {
-    PGX_CHECK_GOOD, PGX_CHECK_LENGTH, PGX_CHECK_ALIGNMENT, PGX_CHECK_REGISTER, PGX_CHECK_FORBIDDEN, PGX_CHECK_UNSUPPORTED, PGX_CHECK_NESTING, PGX_CHECK_PROGRAM
+typedef enum pgx_check_e {
+    PGX_CHECK_GOOD        = 0,
+    PGX_CHECK_LENGTH      = 1,          /* odd or no length, or a list that calls itself */
+    PGX_CHECK_ALIGNMENT   = 2,          /* a called list does not begin at a multiple of 8 bytes */
+    PGX_CHECK_REGISTER    = 3,          /* no address of a register, or one that hangs the command processor */
+    PGX_CHECK_FORBIDDEN   = 4,          /* registers that a list must not write */
+    PGX_CHECK_UNSUPPORTED = 5,          /* this variant of the GPU does not have it */
+    PGX_CHECK_NESTING     = 6,          /* too many lists that call each other */
+    PGX_CHECK_PROGRAM     = 7           /* drawing with a program that never ends */
 } pgx_check_t;
 /* Read a list as the GPU would and look for contents that hang or upset it. Called and continued lists are followed with
    pgx_phys2virt(), which must work for their addresses. stats and position (index of the problematic
