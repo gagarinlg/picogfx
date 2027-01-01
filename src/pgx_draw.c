@@ -515,6 +515,8 @@ PGX_INLINE uint32_t* put_quad(uint32_t* p, uint32_t aa) {
 
 /* The strips of a filled circle, one below and one above the centre in turn. The corners move on by one place with
    every strip, so that two of the four x are already there. x: distances from the centre. */
+#define STRIPS 4 /* so many at once, as the smallest sectors and pieces of lists are not much larger */
+
 static void slices(corner_t centre, const corner_t* d, int n, uint32_t sides) {
     if (pgx_i.gradient) { /* its origin is the first corner of every piece */
         for (int i = 0; i < n; i++) {
@@ -539,12 +541,19 @@ static void slices(corner_t centre, const corner_t* d, int n, uint32_t sides) {
 
     if (pgx_i.lost)
         pgx_i_restore(~PGX_LOST_GRAD);
-    uint32_t* p = pgx_i_room(4 + 28 * n);
+    uint32_t* p = pgx_i_room(4 + 28 * STRIPS);
     if (!p)
         return;
 
     p = put_x(put_x(p, 0, centre.x - d[0].x), 3, centre.x + d[0].x);
     for (int i = 0; i < n; i++) {
+        if (i && i % STRIPS == 0) {
+            pgx_i_end(p);
+            p = pgx_i_room(28 * STRIPS);
+            if (!p)
+                return;
+        }
+
         const int32_t y0 = d[i].y, y1 = d[i + 1].y;
         p = put_x(put_x(p, i + 1, centre.x - d[i + 1].x), i + 2, centre.x + d[i + 1].x);
         p = put_y(put_y(p, i, centre.y + y0), i + 1, centre.y + y1);
@@ -1014,7 +1023,7 @@ void pgx_clear(uint32_t rgba8888) {
     pgx_i_code(CODE(pgx_i_program(&fill, 1)));
     pgx_set_raster_color(rgba8888);
     const pgx_i_tex* t = &pgx_i.tex[0];
-    if (t->format == PGX_RGB565 && t->w > 0 && t->h > 0
+    if (t->format == PGX_RGB565 && t->w > 0 && t->h > 0 && !(pgx_i.flags & PGX_DRAW_GRADIENT)
         && !((t->base | (uint32_t)t->stride | 2u * (uint32_t)pgx_i.clip[0]) & 3)
         && (t->w <= pgx_i.clip[2] ? !(t->w & 1) : !(pgx_i.clip[2] & 1))) {
         /* The GPU fills one pixel per cycle whatever its size, so two pixels are written as one of 32 bits */

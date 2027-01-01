@@ -244,7 +244,7 @@ void pgx_set_const_reg(int reg, uint32_t value) {
         return;
 
     constant(reg, value);
-    if (reg == 0)
+    if (reg == 0 && !(pgx_i.prog_const0 & PGX_RAW_CODE))
         pgx_i.lost |= PGX_LOST_BLEND; /* some blend modes need zero there and write it again */
 }
 
@@ -264,6 +264,7 @@ void pgx_set_src_color_key(uint32_t rgba) {
 }
 
 void pgx_set_dst_color_key(uint32_t rgba) {
+    pgx_i.dst_key = rgba;
     pgx_i_set(PGX_REG_DST_KEY, rgba);
 }
 
@@ -376,17 +377,18 @@ static void plain_blend(uint32_t rop, uint32_t out, pgx_tex_t fg) {
     if (fg == PGX_NOTEX)
         pgx_i_keep(&p, PGX_REG_MATMULT, PGX_MATMULT_TRANSLATE); /* saves 24 cycles per primitive */
     pgx_i_keep(&p, PGX_REG_ROP, rop);
-    uint32_t at = 0;
-    const pgx_word* w = pgx_i.imem;
-    if (out == LO_OUT && !pgx_i.no_plain) {
-        at = PGX_I_PLAIN_AT;
-        goto loaded;
+    uint32_t at = PGX_I_PLAIN_AT;
+    bool loaded = out == LO_OUT && !pgx_i.no_plain;
+    if (!loaded) {
+        const pgx_word* w = pgx_i.imem;
+        for (at = 0; known & 1u && !(w->lo == out && w->hi == hi); known >>= 1, w++)
+            at++;
+        loaded = known & 1u;
     }
 
-    for (; known & 1u; known >>= 1, w++, at++)
-        if (w->lo == out && w->hi == hi)
-            goto loaded;
-    if (at < PGX_I_PLAIN_AT && at == (uint32_t)pgx_i.imem_next) {
+    if (loaded) {
+        /* nothing to do */
+    } else if (at < PGX_I_PLAIN_AT && at == (uint32_t)pgx_i.imem_next) {
         pgx_i_put(&p, PGX_REG_IMEM_ADDR, at);
         pgx_i_put(&p, PGX_REG_IMEM_LOW, out);
         pgx_i_put(&p, PGX_REG_IMEM_HIGH, hi);
@@ -400,7 +402,7 @@ static void plain_blend(uint32_t rop, uint32_t out, pgx_tex_t fg) {
         if (!p)
             return;
     }
-loaded:
+
     pgx_i_keep(&p, PGX_REG_CODEPTR, ptr | at);
     if (pgx_i_dev.vg)
         pgx_i_keep(&p, PGX_REG_CODEPTR2, ptr | at);
@@ -615,6 +617,24 @@ void pgx_i_clip(int x0, int y0, int x1, int y1) {
     pgx_i_end(p);
 }
 
+/* A matrix with perspective that the user has set stays, although every list leaves 0, 0, 1 behind. */
+static PGX_RARE void restore_row(void) {
+    if (pgx_i.known[PGX_REG_MATRIX(0) / 128] >> (PGX_REG_MATRIX(0) / 4 & 31) & 0x3fu)
+        return; /* another one has been set */
+
+    uint32_t* p = pgx_i_room(6);
+    if (!p)
+        return;
+
+    for (int i = 0; i < 3; i++) {
+        pgx_i_note(PGX_REG_MATRIX(6 + i), pgx_i.row[i]);
+        pgx_i_put(&p, PGX_REG_MATRIX(6 + i), pgx_i.row[i]);
+    }
+
+    pgx_i_end(p);
+    pgx_i.bent = true;
+}
+
 /* The library's own drawing (vector graphics, filters, transitions) changes state that belongs to the user. It marks
    what it changed in "lost", and the next drawing function writes it again. */
 void pgx_i_restore(uint32_t what) {
@@ -637,13 +657,18 @@ void pgx_i_restore(uint32_t what) {
         for (int i = 1; i < 4; i++)
             pgx_i_set(PGX_REG_CONST(i), pgx_i.constant[i]);
         pgx_i_set(PGX_REG_ROP_COLOR, pgx_i.rop_color);
+        pgx_i_set(PGX_REG_DST_KEY, pgx_i.dst_key);
     }
 
     if (what & PGX_LOST_CLIP) {
         pgx_i_clip(pgx_i.clip[0], pgx_i.clip[1], pgx_i.clip[2], pgx_i.clip[3]);
     }
 
+    if (what & PGX_LOST_ROW)
+        restore_row();
+
     if (what & PGX_LOST_BLEND) {
+        pgx_i.prog_const0 &= ~PGX_RAW_CODE;
         uint32_t* p = pgx_i_room(4);
         if (!p)
             return;
@@ -745,12 +770,12 @@ void pgx_set_gradient(float r_init, float g_init, float b_init, float a_init, fl
     VALUE(2, 1, PGX_REG_GRAD_DY, g_dy)
     START(2, b_init)
     VALUE(1, 2, PGX_REG_GRAD_DX, b_dx)
-    VALUE(2, 2, PGX_REG_GRAD_DY, b_dy) START(3, a_init) VALUE(1, 3, PGX_REG_GRAD_DX, a_dx)
-        VALUE(2, 3, PGX_REG_GRAD_DY, a_dy)
+    VALUE(2, 2, PGX_REG_GRAD_DY, b_dy)
+    START(3, a_init) VALUE(1, 3, PGX_REG_GRAD_DX, a_dx) VALUE(2, 3, PGX_REG_GRAD_DY, a_dy)
 #undef START
 #undef VALUE
 
-            if (p) pgx_i_end(p);
+        if (p) pgx_i_end(p);
 }
 
 /* what pgx_set_gradient() has set, if a new command list or the anchored gradient has changed it */

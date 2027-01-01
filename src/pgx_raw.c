@@ -192,7 +192,8 @@ void pgx_load_frag_shader(const uint32_t* words, int count, uint32_t address) {
     pgx_i_end(p);
     pgx_i.imem_known = 0;
     pgx_i.imem_next = 0;
-    pgx_i.no_plain = true;
+    if (address > PGX_I_PLAIN_AT || address + (uint32_t)count > PGX_I_PLAIN_AT)
+        pgx_i.no_plain = true;
 }
 
 void pgx_load_frag_shader_ptr(const uint32_t* words, int count, uint32_t address, uint32_t codeptr) {

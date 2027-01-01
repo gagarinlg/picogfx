@@ -164,6 +164,7 @@ static void init_context(void) {
 
 int pgx_init(void) {
     pgx_i_dev.ready = false;
+    pgx_i_dev.starts++;
     init_context();
     if (pgx_sys_init() != 0) {
         pgx_i_error(PGX_ERR_SYS_INIT_FAILURE);
@@ -301,6 +302,7 @@ void pgx_rb_reset(void) {
 
 void pgx_rb_inline_cmd(uint32_t reg, uint32_t value) {
     enqueue(reg, value, PGX_CMD_NOP, 0, 0);
+    pgx_i_forget();
 }
 
 void pgx_rb_force_flush(void) {
@@ -312,7 +314,13 @@ void pgx_rb_submit_cl_id(int id) {
 }
 
 int pgx_rb_submit_cmdlist2(uintptr_t address, int words) {
-    return words > 0 ? submit((uint32_t)address, words, 0) : -1;
+    if (words <= 0)
+        return -1;
+
+    const int id = submit((uint32_t)address, words, 0);
+    pgx_i_forget();
+
+    return id;
 }
 
 int pgx_rb_submit_cmdlist(const pgx_cmdlist_t* cl, int words) {
@@ -351,6 +359,8 @@ pgx_cmdlist_t pgx_cl_create_sized(int size_bytes) {
     if (!bo.base_virt)
         pgx_i_error(PGX_ERR_OUT_OF_GFX_MEMORY);
     pgx_cmdlist_t cl = pgx_cl_create_prealloc(&bo);
+    if (bo.base_virt && !cl.bo.base_virt)
+        pgx_buffer_destroy(&bo);
     cl.flags &= ~PGX_CL_PREALLOC;
     return cl;
 }
@@ -400,8 +410,11 @@ static void circular_submit(pgx_cmdlist_t* cl, int irq) {
 
     flush(&cl->bo, from, n);
     int32_t id = submit((uint32_t)cl->bo.base_phys + 4u * (uint32_t)from, n, irq);
-    cl->submission_id = id;
-    *sector_job(cl, (int)cl->sector_id) = (uint32_t)id;
+    if (id >= 0) {
+        cl->submission_id = id;
+        *sector_job(cl, (int)cl->sector_id) = (uint32_t)id;
+    } else
+        pgx_i_forget();
     cl->offset = (cl->offset + 3) & ~3;
     if (cl->offset > cl->size)
         cl->offset = cl->size;
@@ -425,7 +438,11 @@ static bool circular_next(pgx_cmdlist_t* cl) {
 }
 
 /* ------------------------------------------------------------------ writing */
+#define ROW_0_TO_1 (0x3fu << (PGX_REG_MATRIX(0) / 4 & 31)) /* MM00 to MM12 in "known" */
+
 void pgx_i_forget(void) {
+    if (pgx_i.lost & PGX_LOST_ROW && pgx_i.known[PGX_REG_MATRIX(0) / 128] & ROW_0_TO_1)
+        pgx_i.lost &= ~PGX_LOST_ROW;
     pgx_i_clear(pgx_i.known, sizeof pgx_i.known);
     pgx_i.imem_known = 0;
     pgx_i.imem_next = 0;
@@ -445,6 +462,16 @@ static PGX_RARE void settle_matrix(void) {
     if (!p)
         return;
 
+    /* The matrix may be one of the user, who expects it to stay. Nothing is known of the other rows from here on, which
+       later shows whether another matrix has been set. */
+    const uint32_t* row = &pgx_i.shadow[PGX_REG_MATRIX(6) / 4];
+    if (pgx_i.known[PGX_REG_MATRIX(6) / 128] >> (PGX_REG_MATRIX(6) / 4 & 31) & 1u) {
+        for (int i = 0; i < 3; i++)
+            pgx_i.row[i] = row[i];
+        pgx_i.lost |= PGX_LOST_ROW;
+        pgx_i.known[PGX_REG_MATRIX(0) / 128] &= ~ROW_0_TO_1;
+    }
+
     pgx_i_put(&p, PGX_REG_MATRIX(6), 0);
     pgx_i_put(&p, PGX_REG_MATRIX(7), 0);
     pgx_i_put(&p, PGX_REG_MATRIX(8), 0x3f800000u);
@@ -455,13 +482,8 @@ static PGX_RARE void settle_matrix(void) {
     pgx_i.shadow[PGX_REG_MATRIX(8) / 4] = 0x3f800000u;
 }
 
-void pgx_i_settle(void) {
+static PGX_RARE void settle_plain(void) {
     static const pgx_word plain = PGX_I_PLAIN;
-    if (pgx_i.bent)
-        settle_matrix();
-    if (!pgx_i.no_plain)
-        return;
-
     uint32_t* p = pgx_i_room(6);
     if (!p)
         return;
@@ -473,12 +495,23 @@ void pgx_i_settle(void) {
 
     pgx_i.no_plain = false;
     pgx_i.imem_known &= ~(1u << PGX_I_PLAIN_AT);
-    pgx_i.lost |= PGX_LOST_BLEND; /* the program that used the word may still be the active one */
+    if (!(pgx_i.prog_const0 & PGX_RAW_CODE))
+        pgx_i.lost |= PGX_LOST_BLEND; /* the program that used the word may still be the active one */
+}
+
+void pgx_i_settle(void) {
+    if (pgx_i.bent)
+        settle_matrix();
+    if (pgx_i.no_plain)
+        settle_plain();
 }
 
 /* A grown list consists of pieces that end with a jump to the next one. The jump needs the length of its target, which
    is known later. */
 #define TAIL PGX_CL_TAIL
+
+/* Words that always fit, with the jump, into another piece: the smallest has twice as many. */
+#define LARGEST 256
 
 static bool expand(void) {
     pgx_cmdlist_t *cl = pgx_i.cl, *n = cl->next;
@@ -505,7 +538,11 @@ static bool expand(void) {
     p[2] = PGX_REG_CMDSIZE;
     p[3] = 0; /* set by pgx_i_close() */
     cl->offset += TAIL;
-    n->offset = 0;
+    /* The piece must not stay empty: some callers find that they have nothing to write. */
+    p = n->bo.base_virt;
+    p[0] = PGX_CMD_NOP;
+    p[1] = 0;
+    n->offset = 2;
     pgx_i.cl = n;
 
     return true;
@@ -526,12 +563,14 @@ PGX_FAST uint32_t* pgx_i_more(int words) {
         if (cl->flags & PGX_CL_CIRCULAR) {
             if (words > cl->sector_size - 4) {
                 pgx_i_error(PGX_ERR_NON_EXPANDABLE_CL_FULL);
+                cl->flags |= PGX_CL_FULL;
+                cl->size = cl->offset;
                 return 0;
             }
 
             if (!circular_next(cl))
                 return 0;
-        } else if (tail && words + tail <= 256 && expand()) {
+        } else if (tail && words + tail <= LARGEST && expand()) {
             cl = pgx_i.cl;
         } else {
             pgx_i_error(tail ? PGX_ERR_CL_EXPANSION : PGX_ERR_NON_EXPANDABLE_CL_FULL);
@@ -591,6 +630,15 @@ static void observe(uint32_t reg, uint32_t value) {
 
     if (r >= PGX_REG_MATRIX(6) && r <= PGX_REG_MATRIX(8))
         pgx_i.bent = true;
+    if (r == PGX_REG_ROP)
+        pgx_i.rop = value;
+    if (r == PGX_REG_CODEPTR) { /* a program of the user is active; the library must not put its own there again */
+        if (pgx_i.lost & PGX_LOST_BLEND)
+            pgx_i_set(PGX_REG_ROP, pgx_i.rop);
+        pgx_i.lost &= ~PGX_LOST_BLEND;
+        pgx_i.prog_const0 |= PGX_RAW_CODE;
+    }
+
     if (r < PGX_SHADOW && pgx_i_filtered(r))
         pgx_i_note(r, value);
 }
@@ -600,26 +648,38 @@ void pgx_cl_add_cmd(uint32_t reg, uint32_t data) {
     pgx_i_cmd(reg, data);
 }
 
+/* More commands than any list can hold must not overflow. */
+static int words_of(int cmd_no) {
+    return 2 * pgx_i_min(cmd_no, 1 << 28);
+}
+
 int pgx_cl_add_multiple_cmds(int cmd_no, uint32_t* cmd) {
     if (cmd_no <= 0)
         return 0;
 
-    uint32_t* p = pgx_i_room(2 * cmd_no);
+    uint32_t* p = pgx_i_room(words_of(cmd_no));
     if (!p)
         return -1;
 
     pgx_i_copy(p, cmd, 8u * (size_t)cmd_no);
+    pgx_i.cl->offset += 2 * cmd_no;
     for (int i = 0; i < cmd_no; i++)
         observe(cmd[2 * i], cmd[2 * i + 1]);
-    pgx_i.cl->offset += 2 * cmd_no;
 
     return 0;
 }
 
 uint32_t* pgx_cl_get_space(int cmd_no) {
-    uint32_t* p = cmd_no > 0 ? pgx_i_room(2 * cmd_no) : 0;
+    if (cmd_no <= 0)
+        return 0;
+    if (pgx_i.lost)
+        pgx_i_restore(~PGX_LOST_GRAD); /* afterwards it could undo what the caller writes */
+
+    uint32_t* p = pgx_i_room(words_of(cmd_no));
     if (p) {
         pgx_i.cl->offset += 2 * cmd_no;
+        pgx_i.bent = pgx_i.no_plain = true; /* the caller may write anything */
+        pgx_i.prog_const0 |= PGX_RAW_CODE;
         pgx_i_forget();
     }
 
@@ -628,14 +688,16 @@ uint32_t* pgx_cl_get_space(int cmd_no) {
 
 int pgx_cl_enough_space(int cmd_no) {
     const pgx_cmdlist_t* cl = pgx_i.cl;
-    if (!cl)
+    if (!cl || cl->flags & PGX_CL_FULL)
         return -1;
+
+    const int words = words_of(cmd_no);
     if (cl->flags & PGX_CL_CIRCULAR)
-        return 2 * cmd_no <= cl->sector_size - 4 ? 0 : -1;
-    if (cl->flags & PGX_CL_EXPANDABLE && 2 * cmd_no + TAIL <= 256)
+        return words <= cl->sector_size - 4 ? 0 : -1;
+    if (cl->flags & PGX_CL_EXPANDABLE && words + TAIL <= LARGEST)
         return 0;
 
-    return cl->offset + 2 * cmd_no + (cl->flags & PGX_CL_EXPANDABLE ? TAIL : 0) <= cl->size ? 0 : -1;
+    return cl->offset + words + (cl->flags & PGX_CL_EXPANDABLE ? TAIL : 0) <= cl->size ? 0 : -1;
 }
 
 int pgx_cl_almost_full(pgx_cmdlist_t* cl) {
@@ -695,6 +757,8 @@ void pgx_cl_bind_sectored_circular(pgx_cmdlist_t* cl, int sectors) {
             return;
         }
 
+        if (pgx_i.root == cl)
+            bind(0); /* it may be writing into one of the pieces */
         free_pieces(cl);
         cl->flags = (cl->flags & ~(PGX_CL_EXPANDABLE | PGX_CL_FULL)) | PGX_CL_CIRCULAR;
         cl->sectors = sectors;
@@ -719,9 +783,11 @@ void pgx_cl_rewind(pgx_cmdlist_t* cl) {
         return;
     }
 
-    if (cl->flags & PGX_CL_CIRCULAR)
+    if (cl->flags & PGX_CL_CIRCULAR) {
         cl->offset = cl->internal_submitted_id; /* only what the GPU has not got yet */
-    else {
+        cl->size = ((int)cl->sector_id + 1) * cl->sector_size - 4;
+        cl->flags &= ~PGX_CL_FULL;
+    } else {
         for (pgx_cmdlist_t* p = cl; p; p = p->next) {
             p->offset = 0;
             p->size = p->bo.size / 8 * 2;
@@ -730,7 +796,8 @@ void pgx_cl_rewind(pgx_cmdlist_t* cl) {
     }
 
     if (pgx_i.root == cl) {
-        pgx_i.no_plain = pgx_i.bent = false; /* the commands that would have caused it are gone */
+        if (!(cl->flags & PGX_CL_CIRCULAR))
+            pgx_i.no_plain = pgx_i.bent = false; /* the commands that would have caused it are gone */
         bind(cl);
     }
 }
@@ -747,19 +814,43 @@ void pgx_i_close(pgx_cmdlist_t* cl) {
     }
 }
 
+/* A circular list has submitted sectors by itself and another list comes next: what pgx_i_settle() would write goes
+   directly into the ring. */
+static void settle_ring(void) {
+    static const pgx_word plain = PGX_I_PLAIN;
+    if (pgx_i.bent) {
+        enqueue(PGX_REG_MATRIX(6), 0, PGX_REG_MATRIX(7), 0, 0);
+        enqueue(PGX_REG_MATRIX(8), 0x3f800000u, PGX_CMD_NOP, 0, 0);
+    }
+
+    if (pgx_i.no_plain) {
+        enqueue(PGX_REG_IMEM_ADDR, PGX_I_PLAIN_AT, PGX_REG_IMEM_LOW, plain.lo, 0);
+        enqueue(PGX_REG_IMEM_HIGH, plain.hi, PGX_CMD_NOP, 0, 0);
+    }
+}
+
 static void submit_list(pgx_cmdlist_t* cl, int irq) {
     if (!cl || !cl->bo.base_virt) {
         pgx_i_error(PGX_ERR_INVALID_CL);
         return;
     }
 
-    if ((pgx_i.no_plain || pgx_i.bent) && pgx_i.root == cl)
-        pgx_i_settle();
+    if (pgx_i.no_plain || pgx_i.bent) {
+        if (pgx_i.root == cl)
+            pgx_i_settle();
+        else if (pgx_i.root && pgx_i.root->flags & PGX_CL_CIRCULAR)
+            settle_ring();
+    }
+
     if (cl->flags & PGX_CL_CIRCULAR)
         circular_submit(cl, irq);
     else if (cl->offset > 0) {
         pgx_i_close(cl);
-        cl->submission_id = submit((uint32_t)cl->bo.base_phys, cl->offset, irq);
+        const int32_t id = submit((uint32_t)cl->bo.base_phys, cl->offset, irq);
+        if (id >= 0)
+            cl->submission_id = id;
+        else
+            pgx_i_forget();
     }
 
     if (pgx_i.root != cl)
@@ -792,6 +883,7 @@ void pgx_cl_branch(pgx_cmdlist_t* cl) {
     if (cl->offset <= 0)
         return;
 
+    pgx_i_settle(); /* what follows belongs to somebody else */
     pgx_i_close(cl);
     uint32_t* p = pgx_i_room(4);
     if (!p)
@@ -816,6 +908,7 @@ void pgx_cl_jump(pgx_cmdlist_t* cl) {
         return;
     }
 
+    pgx_i_settle(); /* what follows belongs to somebody else */
     pgx_i_close(cl);
     uint32_t* p = pgx_i_room(4);
     if (!p)
@@ -830,6 +923,7 @@ void pgx_cl_jump(pgx_cmdlist_t* cl) {
 }
 
 void pgx_cl_return(void) {
+    pgx_i_settle();
     pgx_i_cmd(PGX_CMD_RETURN, 0);
     pgx_i_forget();
 }
@@ -843,7 +937,7 @@ int pgx_i_program(const pgx_word* w, int n) {
 
     if (n == 1 && w->lo == plain.lo && w->hi == plain.hi) {
         if (pgx_i.no_plain)
-            pgx_i_settle();
+            settle_plain();
         return (int)PGX_I_PLAIN_AT;
     }
 
@@ -975,7 +1069,8 @@ typedef struct pool_s {
 
 #define POOLS 4
 static pool_t pools[POOLS];
-#define HEAD(p) (((uint32_t)sizeof(block) + (p)->align - 1u) & ~((p)->align - 1u))
+#define HEAD_OF(align) (((uint32_t)sizeof(block) + (align) - 1u) & ~((align) - 1u))
+#define HEAD(p)        HEAD_OF((p)->align)
 
 int pgx_malloc_init_pool_aligned(int pool, void* base_virt, uintptr_t base_phys, int size, int reset, int alignment) {
     if (pool < 0 || pool >= POOLS || !base_virt || alignment <= 0 || alignment & (alignment - 1)) {
@@ -984,17 +1079,16 @@ int pgx_malloc_init_pool_aligned(int pool, void* base_virt, uintptr_t base_phys,
     }
 
     pool_t* p = &pools[pool];
-    if (!reset && p->first && p->virt == base_virt)
-        return 0;
-
     uint32_t align = pgx_max2((uint32_t)alignment, 16u),
              skip = (align - (uint32_t)((uintptr_t)base_virt & (align - 1u))) & (align - 1u);
-    p->align = align;
-    if (size < 0 || (uint32_t)size < skip + 2u * HEAD(p)) {
+    if (!reset && p->first && p->virt == (uint8_t*)base_virt + skip)
+        return 0;
+    if (size < 0 || (uint32_t)size < skip + 2u * HEAD_OF(align)) {
         pgx_i_error(PGX_ERR_GFX_MEMORY_INIT);
         return -1;
     }
 
+    p->align = align;
     p->virt = (uint8_t*)base_virt + skip;
     p->phys = base_phys + skip;
     p->size = ((uint32_t)size - skip) & ~(align - 1u);

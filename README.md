@@ -125,7 +125,7 @@ Every source file asks GCC for `-O3` by pragma, so the optimisation level of the
 
 ## Limits
 - No depth buffer: neither variant has one. The functions exist and do nothing.
-- State is global. `PGX_THREAD_LOCAL` makes the drawing state one per thread; submitting is protected by the mutex functions of the platform. The error word is part of this state.
+- State is global. `PGX_THREAD_LOCAL` makes the drawing state one per thread; submitting is protected by the mutex functions of the platform. The error word is shared by all threads.
 - Lists must not be submitted from an interrupt while another one is being built.
 - Coordinates: fixed point 16.16 in the GPU, so +-32767. Vector graphics cuts larger coordinates itself; the raster functions limit them.
 - Filled paths count up to 7 windings at one place on the STM32H7S7 with the non-zero rule.
@@ -137,6 +137,7 @@ They need `arm-none-eabi-gcc`, a GCC for the PC and Python 3 with `unicorn` and 
 export ARM_GCC=... HOST_GCC=... VENDOR=... TEST_FLAGS=-DTEST_VG       # directories, see test/build.sh
 sh test/build.sh
 python test/compare.py build/own_h7s7.elf build/vendor_h7s7.elf h7s7 sheet.png
+python test/lists.py build/own_h7s7.elf h7s7                                           # the same pictures with growing and circular lists
 python test/fuzz.py build/own_h7s7.elf build/vendor_h7s7.elf h7s7 100                  # random arguments
 python test/blend.py build/own_h7s7.elf build/vendor_h7s7.elf h7s7 blit 2              # combinations of blend operations
 python test/board/board.py u5g9 --show sheet.png                                       # on a board; --show: on its display as well

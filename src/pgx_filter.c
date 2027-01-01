@@ -361,7 +361,12 @@ static void bind_table(uintptr_t address) {
 
 void pgx_blit_hist_equalization(int w, int h, const int histogram[256]) {
     static pgx_buffer_t tables; /* for some calls in a row, as the GPU reads them later */
-    static uint32_t next;
+    static uint32_t next, start;
+    if (start != pgx_i_dev.starts) { /* pgx_init() has emptied the memory */
+        start = pgx_i_dev.starts;
+        tables.base_virt = 0;
+    }
+
     if (w <= 0 || h <= 0 || !begin())
         return;
     if (!tables.base_virt)

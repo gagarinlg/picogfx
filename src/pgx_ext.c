@@ -338,6 +338,9 @@ void pgx_blit_mesh(const pgx_vertex_t* v, const uint16_t* index, int triangles) 
         const pgx_vertex_t* p[3];
         for (int k = 0; k < 3; k++)
             p[k] = &v[index ? index[3 * i + k] : 3 * i + k];
+        if (!(p[0]->w > 0 && p[1]->w > 0 && p[2]->w > 0))
+            continue;
+
         pgx_blit_tri_uv(p[0]->x, p[0]->y, p[0]->w, p[1]->x, p[1]->y, p[1]->w, p[2]->x, p[2]->y, p[2]->w, p[0]->u,
                         p[0]->v, p[1]->u, p[1]->v, p[2]->u, p[2]->v);
     }

@@ -107,9 +107,27 @@ int t_init(void) {
     return r;
 }
 
+#define NO_OPERATION 0x010000U
+static int padding;
+
+/* 0: one large list, 1: one that grows, 2: circular with small sectors. pad: commands without effect at the beginning,
+   which move the places where the list is continued. */
+void t_list(int kind, int pad) {
+    nema_cl_unbind();
+    padding = pad;
+    if (kind == 1)
+        CL = nema_cl_create();
+    else
+        CL = nema_cl_create_sized(kind == 2 ? 4096 : 1 << 20);
+    if (kind == 2)
+        nema_cl_bind_sectored_circular(&CL, 4);
+}
+
 void t_run(int i) {
     nema_cl_rewind(&CL);
     nema_cl_bind(&CL);
+    for (int k = 0; k < padding; k++)
+        nema_cl_add_cmd(NO_OPERATION, 0);
     test_reset();
     test_cases[i].run();
     nema_cl_submit(&CL);

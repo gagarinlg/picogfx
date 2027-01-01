@@ -40,6 +40,8 @@ typedef struct pgx_i_tex_s {
 #define PGX_LOST_GRAD_START 256u
 #define PGX_LOST_GRAD       768u /* and the steps */
 #define PGX_LOST_ALL        1023u
+#define PGX_LOST_ROW        1024u /* last row of the matrix; only if no other matrix has been set since */
+#define PGX_RAW_CODE        4u    /* in prog_const0: the program was chosen with a raw command, it is not prog[] */
 
 typedef struct pgx_i_context_s {
     pgx_cmdlist_t *root, *cl; /* bound list; the piece of it that is being written */
@@ -59,7 +61,8 @@ typedef struct pgx_i_context_s {
     int prog_n;
     uint32_t prog_ptr, rop, prog_const0; /* prog_const0: 1 = C0 must be 0, 2 = C0 is constant[0] */
     uint32_t constant[4];
-    uint32_t rop_color, color;
+    uint32_t rop_color, color, dst_key;
+    uint32_t row[3];            /* last row of the matrix, for PGX_LOST_ROW */
     int clip[4];                /* x0, y0, x1, y1 */
     uint32_t aa, flags, hidden; /* flags: or-ed into every draw command, for culling and gradients; hidden: direction
                                    that is not drawn */
@@ -81,6 +84,7 @@ typedef struct pgx_i_device_s {
     uint32_t config, configh;
     int words; /* program words */
     bool vg, radial, ready;
+    uint32_t starts; /* calls of pgx_init(): memory from before the last one is gone */
 } pgx_i_device;
 
 extern PGX_THREAD_LOCAL pgx_i_context pgx_i;
@@ -283,7 +287,7 @@ PGX_INLINE void pgx_i_set_known(uint32_t reg, uint32_t value) {
    It has none if the command before it is not a write to MM12. p: next command; at the start of a piece of the list the
    one before is not known. */
 PGX_INLINE bool pgx_i_after_mm12(const uint32_t* p) {
-    return pgx_i.cl->offset < 2 || p[-2] == PGX_REG_MATRIX(5);
+    return pgx_i.cl->offset < 4 || p[-2] == PGX_REG_MATRIX(5);
 }
 
 PGX_INLINE uint32_t* pgx_i_translate_words(uint32_t* p, float x, float y) /* at most 8 */
