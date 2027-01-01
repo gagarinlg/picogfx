@@ -364,6 +364,76 @@ static void e_exact_conical(void) {
     draw();
 }
 
+/* left: like the original, right: the second function with its own name */
+static void e_second(void) {
+    for (int i = 0; i < 2; i++) {
+        const float x = (float)(64 * i);
+        if (i)
+            pgx_hide_triangles(PGX_CULL_CCW);
+        pgx_fill_triangle_f(x + 2, 2, x + 20, 2, x + 2, 20, RED);
+        pgx_fill_triangle_f(x + 40, 2, x + 22, 2, x + 40, 20, GREEN); /* the other direction */
+        pgx_hide_triangles(PGX_CULL_NONE);
+
+        if (i)
+            pgx_stroke_rounded_rect_aa(x + 4, 24, 50, 18, 6, 3, 0xffffffffu);
+        else
+            pgx_draw_rounded_rect_aa(x + 4, 24, 50, 18, 6, 3, 0xffffffffu);
+
+        pgx_set_gradient(255, 0, 0, 255, -5, 0, 5, 0, 0, 0, 0, 0);
+        pgx_set_clip(64 * i + 20, 46, 40, 16);
+        if (i)
+            pgx_enable_anchored_gradient(1);
+        else
+            pgx_enable_gradient(1);
+        pgx_fill_rect(64 * i + 4, 46, 50, 16, 0);
+        pgx_enable_gradient(0);
+        pgx_set_clip(0, 0, FBW, FBH);
+
+        srcb(0);
+        pgx_set_const_color(0x80ff80ffu);
+        const uint32_t mode = PGX_BL_SIMPLE | PGX_BLOP_MODULATE_RGB | PGX_BLOP_MODULATE_A | PGX_BLOP_SRC_PREMULT;
+        if (i)
+            pgx_set_blend_complete(mode, PGX_TEX0, PGX_TEX1, PGX_NOTEX);
+        else
+            pgx_set_blend(mode, PGX_TEX0, PGX_TEX1, PGX_NOTEX);
+        pgx_blit_rect_fit(64 * i + 4, 66, 50, 20);
+
+        pgx_set_blend(PGX_BL_SRC, PGX_TEX0, PGX_TEX1, PGX_NOTEX);
+        if (i)
+            pgx_interpolate_texture(x, 90, 1, 0, 0, x + 60, 90, 1, 1, 0, x, 126, 1, 0, 1, 64, 64);
+        else
+            pgx_interpolate_tx_ty(x, 90, 1, 0, 0, x + 60, 90, 1, 64, 0, x, 126, 1, 0, 64, 64, 64);
+        pgx_raster_triangle_f(x, 90, x + 60, 90, x, 126);
+        pgx_set_blend_fill(PGX_BL_SRC);
+    }
+
+    static const int ids[] = {1, 2, 3, 40, 41, 94};
+    int w = 0, h = 0;
+    pgx_bind_font(make_font(8));
+    pgx_string_indexed_size(ids, 6, &w, &h);
+    pgx_fill_rect(70, 110, w, h, BLUE);
+}
+
+/* The mask acts on shapes without stencil as well; a ring with a matrix. */
+static void e_second_vg(void) {
+    vstart();
+    mask_on(0);
+    pgx_vg_masking_all(1);
+    pgx_vg_draw_rect(10, 10, 40, 30, vm, vq);
+    pgx_vg_draw_circle(80, 30, 20, vm, vq);
+    DONE;
+    pgx_vg_masking_all(0);
+
+    pgx_matrix3x3_t m;
+    pgx_mat3x3_load_identity(m);
+    pgx_mat3x3_scale(m, 1.5f, 0.6f);
+    pgx_mat3x3_rotate(m, 20);
+    pgx_mat3x3_translate(m, 10, 40);
+    pgx_vg_stroke_set_width(9);
+    pgx_vg_draw_ring_transformed(50, 60, 20, 0, 200, m, vq);
+    DONE;
+}
+
 static void e_exact_lines(void) {
     static const uint8_t s[] = {1, 2, 2, 2};
     static const float d[] = {10, 10, 60, 100, 110, 10, 20, 70};
@@ -389,6 +459,8 @@ static void e_isolated(void) {
 #define e_exact_stops   e_none
 #define e_exact_conical e_none
 #define e_exact_lines   e_none
+#define e_second        e_none
+#define e_second_vg     e_none
 #define e_isolated      e_none
 #define e_warp          e_none
 #define e_filters       e_none

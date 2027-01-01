@@ -7,7 +7,7 @@
 COUNT: calls per function. The programs are those of test/build.sh. Set SHOW=1 to see every call with a different picture,
 CULL=1, AA=1 or GRAD=1 to change the state for culling, for smooth edges or for the colour gradient as well."""
 import os, random, sys
-from compare import CONFIG, HERE, W, Machine
+from compare import HERE, W, Machine, arguments, errors
 
 R = random.Random()
 C = lambda: R.choice([0xff2020e0, 0x8020c0f0, 0x60ffffff])
@@ -24,12 +24,12 @@ CALLS = {
     'fill_circle_aa': (p, p, s, C), 'draw_circle_aa': (p, p, s, f(0.5, 14), C),
     'fill_rounded_rect': (P, P, S, S, i(0, 40), C), 'draw_rounded_rect': (P, P, S, S, i(0, 40), C),
     'fill_rounded_rect_aa': (p, p, s, s, f(0, 30), C), 'draw_rounded_rect_aa': (p, p, s, s, f(0, 30), f(0.5, 10), C),
-    'fill_rect': (P, P, S, S, C), 'draw_rect': (P, P, S, S, C), 'fill_rect_aa': (p, p, s, s, C), 'draw_rect_aa': (p, p, s, s, f(0.5, 10), C),
+    'fill_rect': (P, P, S, S, C), 'draw_rect': (P, P, S, S, C),
     'fill_rect_f': (p, p, s, s, C), 'draw_line': (P, P, P, P, C), 'draw_line_aa': (p, p, p, p, f(0.5, 10), C),
-    'fill_triangle': (P, P, P, P, P, P, C), 'fill_triangle_f': (p, p, p, p, p, p, C), 'fill_triangle_aa': (p, p, p, p, p, p, C),
-    'fill_quad': (P, P, P, P, P, P, P, P, C), 'fill_quad_f': (p, p, p, p, p, p, p, p, C), 'fill_quad_aa': (p, p, p, p, p, p, p, p, C),
-    'draw_triangle': (P, P, P, P, P, P, C), 'draw_triangle_aa': (p, p, p, p, p, p, f(0.5, 10), C),
-    'draw_quad': (P, P, P, P, P, P, P, P, C), 'draw_quad_aa': (p, p, p, p, p, p, p, p, f(0.5, 10), C),
+    'fill_triangle': (P, P, P, P, P, P, C), 'fill_triangle_f': (p, p, p, p, p, p, C),
+    'fill_quad': (P, P, P, P, P, P, P, P, C), 'fill_quad_f': (p, p, p, p, p, p, p, p, C),
+    'draw_triangle_aa': (p, p, p, p, p, p, f(0.5, 10), C),
+    'draw_quad_aa': (p, p, p, p, p, p, p, p, f(0.5, 10), C),
     'raster_stroked_arc': (p, p, s, f(0.5, 14), fdeg, fdeg), 'raster_stroked_arc_aa': (p, p, s, f(0.5, 14), fdeg, fdeg),
     'raster_stroked_circle': (p, p, s, f(0.5, 14)), 'raster_stroked_circle_aa': (p, p, s, f(0.5, 14)),
     'raster_circle': (p, p, s), 'raster_circle_aa': (p, p, s), 'raster_rounded_rect': (P, P, S, S, i(0, 40)), 'raster_line': (P, P, P, P),
@@ -53,10 +53,14 @@ CULL, AA, GRAD = os.environ.get('CULL'), os.environ.get('AA'), os.environ.get('G
 class Program:
     def __init__(self, elf, chip, own):
         self.m, self.own = Machine(elf, chip, os.path.join(HERE, '..', 'build', 'pgx_sim.dll')), own
-        self.m.call('t_init')
+        if self.m.call('t_init'): sys.exit('t_init failed: ' + elf)
     def call(self, name, args=()):
         ints = [int(x) for x in args if not isinstance(x, float)]
         return self.m.call(('pgx_' if self.own else 'nema_') + name, *ints, fl=[x for x in args if isinstance(x, float)][:16])
+    def state(self):
+        """error codes, and whether the simulator has found something wrong with the list"""
+        s = self.m.stats(); wrong = s.errors != getattr(self, 'seen', 0); self.seen = s.errors
+        return errors(self.m, 'pgx_' if self.own else 'nema_'), wrong
     def draw(self, name, args, blend, cull=0, aa=0):
         m = self.m
         cl = m.sym['CL']
@@ -84,12 +88,13 @@ class Program:
         return bytes(m.u.mem_read(m.sym['test_mem'], W * W * 4))
 
 def main():
-    own, vendor, chip, count = sys.argv[1:5]
-    assert chip in CONFIG
+    own, vendor, chip, count = arguments(__doc__, 4)[:4]
+    if not count.isdigit() or int(count) < 1: sys.exit('COUNT must be at least 1')
+    if set(sys.argv[5:]) - set(CALLS): sys.exit('unknown function: ' + ' '.join(sorted(set(sys.argv[5:]) - set(CALLS))))
     a, b = Program(own, chip, True), Program(vendor, chip, False)
     bad = 0
     for name in sys.argv[5:] or CALLS:
-        if ('nema_' + name) not in b.m.sym or ('pgx_' + name) not in a.m.sym: print('%-26s missing' % name); continue
+        if ('nema_' + name) not in b.m.sym or ('pgx_' + name) not in a.m.sym: print('%-26s missing' % name); bad += 1; continue
         R.seed(name)
         different, first, most = 0, '', 0
         for _ in range(int(count)):
@@ -98,6 +103,9 @@ def main():
             cull = R.choice([0, 1, 2, 3]) << 28 if CULL else 0
             aa = R.choice([15, 15, 5, 10]) if AA else 0
             x, y = a.draw(name, args, blend, cull, aa), b.draw(name, args, blend, cull, aa)
+            m, n = a.state(), b.state()
+            if m[1] or m[0] != n[0]:
+                print('   %s%s blend %x: errors %s, the vendor library %s' % (name, args, blend, m, n)); different += x == y; continue
             if x == y: continue
             n = sum(x[k:k + 4] != y[k:k + 4] for k in range(0, len(x), 4))
             text = '%s blend %x: %d pixels' % (args, blend, n)

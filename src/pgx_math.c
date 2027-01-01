@@ -438,6 +438,21 @@ static bool normalise(float v[3]) {
     return true;
 }
 
+void pgx_mat4x4_load_ortho(pgx_matrix4x4_t m, float l, float r, float b, float t, float n, float f) {
+    pgx_i_clear(m, sizeof(pgx_matrix4x4_t));
+    m[0][0] = 2.0f / (r - l);
+    m[0][3] = -(r + l) / (r - l);
+    m[1][1] = 2.0f / (t - b);
+    m[1][3] = -(t + b) / (t - b);
+    m[2][2] = -2.0f / (f - n);
+    m[2][3] = -(f + n) / (f - n);
+    m[3][3] = 1;
+}
+
+void pgx_mat4x4_load_ortho_2d(pgx_matrix4x4_t m, float l, float r, float b, float t) {
+    pgx_mat4x4_load_ortho(m, l, r, b, t, -1, 1);
+}
+
 void pgx_mat4x4_look_at_rh(pgx_matrix4x4_t m, float ex, float ey, float ez, float cx, float cy, float cz, float ux,
                            float uy, float uz) {
     float z[3] = {ex - cx, ey - cy, ez - cz}; /* backwards */

@@ -1,11 +1,12 @@
 /* SPDX-License-Identifier: MIT */
 /* Copyright (c) 2026 Malte Langermann */
+/* clang-format off */
 /* Platform code for STM32 with NeoChrom GPU ("GPU2D"). One of these is required:
  *
  *   -DPGX_PORT_STM32H7S7      registers only, no HAL and no CMSIS needed
  *   -DPGX_PORT_STM32U5G9      the same for this chip
- *   -DPGX_PORT_STM32_HAL='"stm32u5xx_hal.h"'      any chip for which ST's HAL has a GPU2D driver; the value is the HAL
- * header
+ *   -DPGX_PORT_STM32_HAL='"stm32u5xx_hal.h"'      any chip for which ST's HAL has a GPU2D driver; the value is the
+ *                             name of its header
  *
  * and these are optional:
  *
@@ -13,7 +14,8 @@
  *   -DPGX_HEAP_SIZE=...       bytes for command lists, buffers and the ring (default 256 KB, a static array)
  *   -DPGX_HEAP_ADDRESS=...    use this memory instead of an array
  *   -DPGX_WAIT()=...          what to do while waiting for the GPU, for example a call that yields to other tasks
- * (default: nothing) -DPGX_TIMEOUT=...         rounds of PGX_WAIT() until a wait gives up with -1 (default: never)
+ *                             (default: nothing)
+ *   -DPGX_TIMEOUT=...         rounds of PGX_WAIT() until a wait gives up with -1 (default: never)
  *
  * The code polls and needs no interrupt. With an operating system, replace the functions marked "weak": the mutexes if
  * several tasks use the library, pgx_wait_irq_cl() if tasks should sleep while they wait.
@@ -28,6 +30,7 @@
  * enabled, its handler has to call HAL_GPU2D_IRQHandler(). The cache of the CPU core is taken care of as described
  * above. Cache peripherals outside the core (DCACHE1, DCACHE2 of the STM32U5) are not: they are up to the application.
  */
+/* clang-format on */
 #if defined(__GNUC__) && !defined(__clang__)
 /* whatever the project is built with; and no calls of memcpy() and memset(), which may be slow, in place of loops */
 #pragma GCC optimize("O3", "no-tree-loop-distribute-patterns", "align-functions=16")

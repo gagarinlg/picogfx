@@ -6,7 +6,7 @@
 
 The programs are those of test/build.sh. Prints the smallest combinations with a difference."""
 import itertools, os, random, struct, sys
-from compare import W
+from compare import W, arguments
 from fuzz import Program
 
 OPS = {'RECOLOR': 20, 'LUT': 21, 'STENCIL_XY': 22, 'STENCIL_TXTY': 23, 'NO_USE_ROPBL': 24, 'DST_CKEY_NEG': 25, 'SRC_PREMULT': 26,
@@ -41,8 +41,10 @@ def picture(p, kind, mode):
     return bytes(m.u.mem_read(p.dst, 4096))
 
 def main():
-    own, vendor, chip, kind, depth = sys.argv[1:6]
+    own, vendor, chip, kind, depth = arguments(__doc__, 5)[:5]
     part, parts = (int(x) for x in sys.argv[6:8]) if len(sys.argv) > 7 else (0, 1)
+    if kind not in ('fill', 'blit', 'compose', 'fill_compose'): sys.exit('unknown kind: ' + kind)
+    if not depth.isdigit() or not 0 <= part < parts: sys.exit(__doc__)
     a, b = Program(own, chip, True), Program(vendor, chip, False)
     setup(a); setup(b)
     found, count, different = [], 0, 0
@@ -53,6 +55,8 @@ def main():
                 if count % parts != part or any(set(o) <= set(ops) and g == f for o, g in found): continue
                 mode = bits | sum(1 << OPS[o] for o in ops)
                 x, y = picture(a, kind, mode), picture(b, kind, mode)
+                m, v = a.state(), b.state()
+                if m[1] or m[0] != v[0]: print('%s %s: errors %s, the vendor library %s' % (f, ' '.join(ops), m, v)); different += 1
                 off = [max(abs(x[i + k] - y[i + k]) for k in range(4)) for i in range(0, 4096, 4)]
                 if not any(off): continue
                 different += 1

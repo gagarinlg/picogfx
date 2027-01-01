@@ -6,7 +6,7 @@
 
 The beginning of the list is moved step by step, so that different commands fall on the places where a list is continued."""
 import os, sys
-from compare import Machine, errors, HERE
+from compare import HERE, Machine, arguments, errors
 
 GROWING, CIRCULAR, STEPS = 1, 2, 4
 
@@ -39,5 +39,5 @@ def main(elf, chip, names):
     return bad != 0
 
 if __name__ == '__main__':
-    if len(sys.argv) < 3: sys.exit(__doc__)
-    sys.exit(main(sys.argv[1], sys.argv[2], sys.argv[3:]))
+    a = arguments(__doc__, 2, 2)
+    sys.exit(main(a[0], a[1], a[2:]))

@@ -7,9 +7,11 @@
 Both programs run in a CPU emulator (packages unicorn and pyelftools); the command lists are drawn by the simulator in sim/.
 test/build.sh makes the programs. With "-" instead of the vendor's program only picogfx is run and checked for errors.
 
-Pictures that differ from the vendor's on purpose, or that have no counterpart, are compared with test/reference/CHIP_NAME.png. With
-UPDATE=1 in the environment these files are written instead; look at them before they are committed."""
-import ctypes, os, struct, sys, zlib
+Pictures that differ from the vendor's on purpose, or that have no counterpart, must be as they were when somebody looked at them
+last: test/reference/CHIP_NAME.png and, with alpha and error codes, the checksums in test/reference/CHIP.txt. Without the vendor's
+program all pictures are compared with the checksums. UPDATE=1 in the environment writes these files; look at the pictures before
+they are committed. Another version of the compiler may round differently and need new checksums."""
+import ctypes, glob, os, struct, sys, tempfile, time, zlib
 from unicorn import *
 from unicorn.arm_const import *
 from elftools.elf.elffile import ELFFile
@@ -22,13 +24,31 @@ class Stats(ctypes.Structure):
     _fields_ = [(n, ctypes.c_uint32) for n in ('errors', 'hang', 'jobs', 'irqs', 'draws', 'commands', 'writes')] + \
                [(n, ctypes.c_uint64) for n in ('list_words', 'pixels', 'words', 'texels', 'written')] + [('text', ctypes.c_char * 1200)]
 
+def simulator_copy():
+    """Every machine needs its own copy of the simulator, whose state is global. Windows cannot delete a loaded library, so old copies
+    are removed by a later run."""
+    folder = os.path.join(tempfile.gettempdir(), 'pgx_sim'); os.makedirs(folder, exist_ok=True)
+    for old in glob.glob(os.path.join(folder, '*.dll')):
+        try:
+            if time.time() - os.path.getmtime(old) > 3600: os.remove(old)
+        except OSError: pass
+    Machine.count += 1
+    return os.path.join(folder, '%d_%d.dll' % (os.getpid(), Machine.count))
+
+def arguments(doc, least, chip_at=3):
+    """the arguments of a test script, after a check of the files and the chip"""
+    a = sys.argv
+    if len(a) <= least: sys.exit(doc)
+    if a[chip_at] not in CONFIG: sys.exit('unknown chip: ' + a[chip_at])
+    for path in a[1:chip_at]:
+        if path != '-' and not os.path.isfile(path): sys.exit('no such file, run test/build.sh: ' + path)
+    return a[1:]
+
 class Machine:
     """One program with its own memory and its own simulated GPU."""
     count = 0
     def __init__(self, elf, chip, sim):
-        # every machine needs its own copy of the simulator, whose state is global
-        Machine.count += 1
-        copy = os.path.join(os.environ.get('TEMP', '.'), 'pgx_sim_%d_%d.dll' % (os.getpid(), Machine.count))
+        copy = simulator_copy()
         open(copy, 'wb').write(open(sim, 'rb').read())
         s = self.sim = ctypes.CDLL(copy)
         s.pgx_sim_read.restype = ctypes.c_uint32
@@ -125,7 +145,10 @@ def errors(m, prefix):                                          # of the library
     return tuple(found)
 
 if __name__ == '__main__':
-    mine, vendor, chip, sheet = sys.argv[1:5]
+    mine, vendor, chip, sheet = arguments(__doc__, 4)[:4]
+    update = os.environ.get('UPDATE') == '1'
+    sums_path = os.path.join(HERE, 'reference', chip + '.txt')
+    sums = dict(line.split(maxsplit=1) for line in open(sums_path)) if os.path.exists(sums_path) else {}
     sim = os.path.join(HERE, '..', 'build', 'pgx_sim.dll')
     a = Machine(mine, chip, sim); b = Machine(vendor, chip, sim) if vendor != '-' else None
     for m in (a, b):
@@ -145,9 +168,12 @@ if __name__ == '__main__':
         ok = s[0] == 0 and (tol < 0 or over <= (0 if tol == 0 else len(d) // 100))
         if tol < 0:
             path = os.path.join(HERE, 'reference', '%s_%s.png' % (chip, name))
-            if os.environ.get('UPDATE') == '1': png(path, W, W, P)
+            if update: png(path, W, W, P)
             elif not os.path.exists(path): ok = False
-            else: ok = ok and sum(x > 8 for x in distance(P, load(path))) <= len(d) // 1000
+            else: ok = ok and not any(distance(P, load(path)))
+        now = '%08x %x %x\n' % (zlib.crc32(p), *found)
+        if update: sums[name] = now
+        elif (tol < 0 or not b) and sums.get(name) != now: ok = False
         bad += not ok
         for k in range(3): total[0][k] += s[k + 1]; total[1][k] += r[k + 1]
         note = '' if ok and tol >= 0 else '  own reference' if ok else '  FAILED'
@@ -160,6 +186,7 @@ if __name__ == '__main__':
         rows.append((P, Q, b''.join(bytes([min(255, 4 * x)]) * 3 for x in d)))
     print('list words %d / %d, pixels %d / %d, program words %d / %d' % tuple(x for k in range(3) for x in (total[0][k], total[1][k])))
     print('%d pictures, %d failed' % (len(rows), bad))
+    if update: open(sums_path, 'w', newline='\n').writelines('%s %s' % x for x in sorted(sums.items()))
     cols = 5; cw, chh = 3 * W + 8, W + 6; n = (len(rows) + cols - 1) // cols
     img = bytearray(b'\x60' * (cols * cw * n * chh * 3))
     for i, r in enumerate(rows):

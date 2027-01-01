@@ -704,5 +704,7 @@ const test_case test_cases[] = {T(c_clear, 0),
                                 T(e_exact_conical, -3),
                                 T(e_exact_lines, -3),
                                 T(e_isolated, -3),
+                                T(e_second, -3),
+                                T(e_second_vg, -3),
 #endif
                                 {0, 0, 0}};

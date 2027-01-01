@@ -4,9 +4,13 @@
 
     python test/maths.py ELF_PICOGFX ELF_VENDOR h7s7|u5g9 COUNT
 
-The programs are those of test/build.sh."""
-import math, random, struct, sys
+The programs are those of test/build.sh. The easing functions may be off by LAST_BITS: the original's compiler has joined operations
+in them."""
+import random, struct, sys
+from compare import arguments
 from fuzz import Program
+
+LAST_BITS = 3e-6
 
 R = random.Random(5)
 f32 = lambda x: struct.unpack('f', struct.pack('f', x))[0]
@@ -30,7 +34,8 @@ MATRIX = {
 }
 
 def main():
-    own, vendor, chip, count = sys.argv[1:5]
+    own, vendor, chip, count = arguments(__doc__, 4)[:4]
+    if not count.isdigit() or int(count) < 1: sys.exit('COUNT must be at least 1')
     libraries = [Program(own, chip, True), Program(vendor, chip, False)]
     place = [p.m.sym['test_mem'] for p in libraries]
     bits = lambda v: struct.pack('<%df' % len(v), *v)
@@ -40,7 +45,7 @@ def main():
         nonlocal bad
         names = [('pgx_' if p.own else 'nema_') + name for p in libraries]
         if any(n not in p.m.sym for n, p in zip(names, libraries)):
-            print('%-28s missing' % name)
+            print('%-28s missing' % name); bad += 1
             return
         different, worst, first = 0, 0.0, ''
         for _ in range(int(count)):
@@ -55,6 +60,7 @@ def main():
             different += 1
             worst = max([worst] + [abs(a - b) for a, b in zip(results[0][1], results[1][1]) if a == a and b == b])
             first = first or str((args, results[0][1][:4], results[1][1][:4]))
+        if name.startswith('ez_') and worst <= LAST_BITS: different = 0
         bad += different > 0
         if different: print('%-28s %d of %s different, at most %.3g, first: %s' % (name, different, count, worst, first))
 
