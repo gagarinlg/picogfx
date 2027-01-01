@@ -180,7 +180,7 @@ class Optimizer:
                 if not any(all(x is None or x == y for x, y in zip(u, z)) for z in tri): tri.append(u)
         for t in self.shapeA:
             if self.const(t) and t not in (self.k0, self.k1) and t not in al: al.append(t)
-        offs = {k for (u, k) in self.texs if k[0] == 'uv' and (k[1] or k[2])}
+        offs = sorted({k for (u, k) in self.texs if k[0] == 'uv' and (k[1] or k[2])})
         K = [[None] * 4 for _ in range(4)]
         if len(tri) > 4: raise ShaderError(f'{len(tri)} constant colours needed, the GPU has 4 constant registers')
         for i, s in enumerate(tri): K[i][:3] = s
@@ -484,7 +484,7 @@ class Optimizer:
             d = go(t); need = max(need, d + 1)
         need = max(need, len(miss) + 1)
         stuck = 0
-        off = {(k[0], k[1], k[2]) for _, k in miss if k[0] != 'raw' and (k[1] or k[2])}
+        off = sorted({(k[0], k[1], k[2]) for _, k in miss if k[0] != 'raw' and (k[1] or k[2])})
         if off and not self.linear:
             if not any(k in here for k in off) and not any(k[1:] == (0, 0) for _, k in miss if k[0] != 'raw'):
                 stuck = 1 if any(abs(k[1]) + abs(k[2]) == 1 for k in off) else 2
@@ -605,7 +605,7 @@ class Optimizer:
         reads = [(None,)]
         todo = {k: ch for k, ch in self.texs.items()
                 if not any(all(T.ids.get(('tex', *k, c), -9) == S[4 * i + c] for c in ch) for i in range(4))}
-        keys = {k for _, k in todo}
+        keys = sorted({k for _, k in todo}, key=repr)
         for (name, key), ch in todo.items():
             if key == ('pos', 0, 0): reg = None
             elif key[0] == 'raw':

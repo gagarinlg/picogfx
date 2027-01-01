@@ -8,6 +8,12 @@ Sums and products are kept as flat, sorted lists, so the optimizer may reorder t
 import re
 
 
+# not allowed as names: they mean something in the language, or in the C header that is made from the program
+RESERVED = set('''attribute auto break case char const continue default discard do double else enum extern false float for goto highp if in inline inout
+    int invariant long lowp main mediump out precision register restrict return sampler2D short signed sizeof static struct switch true typedef
+    uniform union unsigned varying vec2 vec3 vec4 void volatile while'''.split())
+
+
 class ShaderError(Exception):
     pass
 
@@ -187,6 +193,10 @@ class Parser:
         if t[1] != 'i': self.p -= 1; self.err(f'expected a name, found "{t[0]}"')
         return t[0]
 
+    def declare(self, name):
+        if name in RESERVED: self.err(f'"{name}" cannot be used as a name')
+        if name in self.env or name in self.samplers or name in self.funcs: self.err(f'"{name}" is declared twice')
+
     # --- program
     def parse(self):
         while self.t != '<end>':
@@ -196,6 +206,8 @@ class Parser:
                 kind = self.next()[0]
                 self.accept('lowp', 'mediump', 'highp')
                 ty, name = self.ident(), self.ident()
+                self.declare(name)
+                if name == 'c' and kind == 'uniform': self.err('"c" cannot be used as the name of a uniform: the C function has a parameter with this name')
                 self.expect(';')
                 if kind == 'varying' and (ty, name) == ('float', 'v_coverage'):
                     if not self.coverage: self.err('v_coverage needs a core with vector unit: --chip u5g9')
@@ -215,6 +227,7 @@ class Parser:
                 self.accept('const')
                 self.accept('lowp', 'mediump', 'highp')
                 ty, name = self.ident(), self.ident()
+                if name != 'main' or self.t != '(': self.declare(name)
                 if self.t == '(':
                     self.function(ty, name)
                 else:

@@ -11,12 +11,15 @@ It is written from a hardware manual (`HARDWARE.md`, not part of this repository
 | `include/pgx_font.h` | Raster fonts |
 | `include/pgx_vg.h` | Vector graphics, vector fonts, TSVG |
 | `include/pgx_ext.h` | Functions the original interface does not have |
+| `include/pgx_filter.h` | Image filters and colour conversions of the original library |
+| `include/pgx_raw.h` | Registers, program memory and job ring, for programs below the usual interface |
 | `compat/` | Headers with the original file names, for existing programs |
 | `src/` | The library. Compile all files |
 | `port/` | Platform code for STM32 |
 | `examples/hello.c` | A small complete example |
 | `nemac/` | Shader compiler, see [its description](nemac/README.md) |
 | `shaders/` | Sources of compiled programs used by the library |
+| `tools/` | Scripts that write the generated files |
 | `sim/` | Simulator of the GPU for the PC |
 | `test/` | Test pictures, comparison with the original library, test on a board |
 
@@ -48,7 +51,11 @@ Programs written for the original interface need no changes to their source:
 - add `compat/` to the include path; its headers define the original names as macros, or
 - define `PGX_NEMA_NAMES` and include `pgx.h`, `pgx_vg.h` and so on.
 
-All 311 functions, 308 constants and all structures of version 1.4.17 (vector graphics 1.1.14) exist with the same layout. Without `PGX_NEMA_NAMES` only names with `pgx_` and `PGX_` are defined, so both libraries can be linked into one program. Object files compiled against the original headers cannot be linked with this library, since the names are macros.
+The interface is that of version 1.4.17 (vector graphics 1.1.14): all functions, 308 constants and all structures with the same layout. The 81 functions that the original library exports without declaring them in a header are in `pgx_raw.h`, `pgx_filter.h` and `pgx_vg.h`.
+
+**The pictures are the same.** With the original names and with the `pgx_` names every function draws the same pixels as the original, also where the original does something odd. Where that looked like a mistake, a second function with a name of its own does it properly, see below. What still differs is listed under [Differences](#differences-from-the-original).
+
+Without `PGX_NEMA_NAMES` only names with `pgx_` and `PGX_` are defined, so both libraries can be linked into one program. Only one of them may drive the GPU, as each keeps its own ring of jobs and its own idea of the state of the registers. Object files compiled against the original headers cannot be linked with this library, since the names are macros; `compat/nema_symbols.txt` has the list for `objcopy --redefine-syms`.
 
 Platform code (`nema_hal`) can stay as it is if it is compiled with the compat headers.
 
@@ -66,32 +73,84 @@ Platform code (`nema_hal`) can stay as it is if it is compiled with the compat h
 | `pgx_set_shader` | Programs of the compiler [nemac](nemac/README.md) |
 | `pgx_cl_check` | Finds contents of a list that would hang the GPU, and counts what is in it |
 
-## Differences from the original
-The pictures differ on purpose where the original draws something wrong or coarse:
+### Second functions
+Each of them does what the function of the original interface was probably meant to do. They have no `nema_` names.
 
-- Paths with a matrix with perspective are drawn with perspective; the original ignores the last row.
-- Arcs may pass 0 degrees. A gradient keeps its position when a clip rectangle cuts it.
-- Dashes end smoothly and stay at the positions the pattern gives, also around corners.
-- Ellipses and rounded rectangles with different radii have no holes on the STM32H7S7.
-- Radial gradients work on the STM32H7S7 too, where the hardware has no unit for them.
-- Wrapped lines of text do not count the blank at their end when they are aligned.
-- `PGX_BLOP_SRC_PREMULT` together with `PGX_BLOP_MODULATE_A` multiplies with the final alpha.
-- Smoothed edges differ by a few levels, since curves are divided differently.
+| Instead of | Use | What is different |
+|---|---|---|
+| `pgx_tri_cull` | `pgx_hide_triangles` | leaves out the triangles and quads of one direction; the original hides whole kinds of shapes |
+| `pgx_enable_gradient` | `pgx_enable_anchored_gradient` | the gradient keeps its place when a clip rectangle cuts the shape |
+| `pgx_interpolate_tx_ty` | `pgx_interpolate_texture` | 0 to 1 is the whole texture, not one texel |
+| `pgx_set_blend` | `pgx_set_blend_complete` | applies every operation of the mode; the original leaves some out of some combinations |
+| `pgx_mat4x4_load_perspective_rh` | `pgx_mat4x4_perspective_rh` | last element 0 |
+| `pgx_draw_rounded_rect_aa` | `pgx_stroke_rounded_rect_aa` | leaves the flags of `pgx_enable_aa()` as they were |
+| `pgx_string_indexed_get_bbox` | `pgx_string_indexed_size` | the real width instead of 0 |
+| `pgx_blit_sharpen_...`, `pgx_blit_debayer`, `pgx_blit_warp` and others | `pgx_image_...`, `pgx_table_...` | filters that do what their names say |
+| `pgx_vg_draw_path` | `pgx_vg_draw_path_perspective` | uses the last row of the matrix |
+| `pgx_vg_draw_ring` | `pgx_vg_draw_ring_transformed` | follows the global matrix and one of its own |
+| `pgx_vg_draw_tsvg` | `pgx_vg_draw_tsvg_isolated` | the style of one shape does not go on into the next |
+| `pgx_vg_grad_set_accurate` | `pgx_vg_grad_set_exact` | no holes at the stops |
+| `pgx_vg_paint_set_grad_conical` | `pgx_vg_paint_set_grad_conical_exact` | the true angle instead of an approximation, and follows the matrices |
+| `pgx_vg_masking` | `pgx_vg_masking_all` | the mask acts on rectangles, circles and lines too |
+| default | `pgx_vg_set_exact_thin_lines(1)` | translucent lines thinner than a pixel are not mixed twice where they cross, at about ten times the cost |
+
+## Differences from the original
+Known differences in the pictures, all others are mistakes of this library:
+
+- STM32H7S7: radial gradients are drawn, also in TSVG files. The original reports an error, since this GPU has no unit for them. They need a table of 16 KB.
+- STM32H7S7: filled ellipses, circles and rounded rectangles are complete with the non-zero fill rule; the original leaves parts out.
+- `pgx_vg_grad_set_accurate()`: the holes at the stops are transparent black. In the original they contain what was in the memory before.
+- A large shape is drawn if the clip buffer (`pgx_vg_bind_clip_coords_buffer()`) is too small; the original draws nothing.
+- Masked strokes do not depend on constants that an earlier drawing has left.
+- Nothing is written outside the target. `pgx_blit_median()`, `pgx_blit_sharpen_laplace()` and `pgx_blit_debayer()` of the original write to rows above it. On the STM32U5G9 the original's `debayer` leaves most pixels untouched, and here it does too, with other pixels in a few places.
+- Single pixels at the edges of rings, ellipses, arcs, dashes and very large shapes: corners may differ by 1/65536 of a pixel.
+
+Other differences:
+
+- `pgx_texture_size()` rounds the height up as well for formats in Morton order.
+- Locked paints act on each letter of a text.
+- Mask formats with the other bit order (`PGX_A1LE` and so on) are accepted.
+
+## Speed
+CPU and GPU time of the 180 comparable test pictures, sums in cycles. The library is measured against the original with the same test program, on the STM32U5G9J-DK2 and the STM32H7S78-DK:
+
+| | CPU | GPU |
+|---|---|---|
+| STM32U5G9 | 79 % of the original | 92 % |
+| STM32H7S7 | 39 % | 68 % |
+
+No single picture takes longer, up to 1 % that depends on where the linker puts things. The exception is the clip-buffer case above, in which the original draws nothing.
+
+Every source file asks GCC for `-O3` by pragma, so the optimisation level of the project does not matter. To save flash, remove the pragma.
 
 ## Limits
 - No depth buffer: neither variant has one. The functions exist and do nothing.
-- State is global. `PGX_THREAD_LOCAL` makes the drawing state one per thread; submitting is protected by the mutex functions of the platform.
+- State is global. `PGX_THREAD_LOCAL` makes the drawing state one per thread; submitting is protected by the mutex functions of the platform. The error word is part of this state.
 - Lists must not be submitted from an interrupt while another one is being built.
-- Coordinates: fixed point 16.16 in the GPU, so +-32767. Vector graphics clips larger coordinates itself; the raster functions limit them.
+- Coordinates: fixed point 16.16 in the GPU, so +-32767. Vector graphics cuts larger coordinates itself; the raster functions limit them.
+- Filled paths count up to 7 windings at one place on the STM32H7S7 with the non-zero rule.
+- Without `PGX_TIMEOUT` the platform code waits for the GPU for ever.
 
 ## Tests
+They need `arm-none-eabi-gcc`, a GCC for the PC and Python 3 with `unicorn` and `pyelftools`. The programs run on an emulated CPU and a simulated GPU (`sim/`).
 ```
-export ARM_GCC=... HOST_GCC=... VENDOR=...        # directories, see test/build.sh
+export ARM_GCC=... HOST_GCC=... VENDOR=... TEST_FLAGS=-DTEST_VG       # directories, see test/build.sh
 sh test/build.sh
 python test/compare.py build/own_h7s7.elf build/vendor_h7s7.elf h7s7 sheet.png
-python test/board/board.py u5g9 sheet.png         # on an STM32U5G9J-DK2
+python test/fuzz.py build/own_h7s7.elf build/vendor_h7s7.elf h7s7 100                  # random arguments
+python test/blend.py build/own_h7s7.elf build/vendor_h7s7.elf h7s7 blit 2              # combinations of blend operations
+python test/board/board.py u5g9 --show sheet.png                                       # on a board; --show: on its display as well
 ```
-There are 144 test pictures. Those that also exist in the original are compared with it, except where the difference is intended.
+There are 200 test pictures. Those that exist in the original have to be the same in every pixel, including alpha, and leave the same error codes. The others are compared with `test/reference/`. Without `VENDOR`, use `-` in place of the vendor's program.
+
+The simulator rounds the smoothed edges of triangles in its own way. So its pictures are not those of a chip, but the comparison of both libraries is valid, and has been repeated on both boards.
+
+## Generated files
+| File | Command |
+|---|---|
+| `include/pgx_nema_names.h`, `compat/` | `python tools/make_names.py` |
+| filter programs | `python tools/make_filters.py` |
+| `src/pgx_shader_blur.h` | `python -m nemac shaders/blur3d.frag -o src/pgx_shader_blur.h`, then put the two licence lines on top again |
 
 ## Legal
 The functions, names and structures of the original interface are reproduced for compatibility. NemaGFX and NemaVG are products of Think Silicon; this library is not connected with them or with STMicroelectronics. The original library is needed for the comparison tests only and is not included. Have the legal situation checked before publishing or selling products based on this library.

@@ -22,18 +22,35 @@ def main():
     a.add_argument('--max-error', type=float, default=6, help='fail if a channel is off by more than this many 1/255 steps')
     o = a.parse_args()
     if o.dis:
-        for w in o.dis: print(w, ' ', isa.dis(int(w.replace('_', ''), 16)))
+        for w in o.dis:
+            try: value = int(w.replace('_', ''), 16)
+            except ValueError: a.error(f'not a hexadecimal number: {w}')
+            if value >> 64: a.error(f'more than 64 bits: {w}')
+            print(w, ' ', isa.dis(value))
         return 0
     if not o.files: a.error('no input')
-    out, bad = [], 0
+    out, bad, names = [], 0, {}
     for f in o.files:
         name = re.sub(r'\W', '_', os.path.splitext(os.path.basename(f))[0])
+        if name[0].isdigit(): name = '_' + name
+        if name.lower() in names:                               # the macros have capital letters only
+            print(f'{f}: error: gives the same names as {names[name.lower()]}', file=sys.stderr)
+            bad = 1
+            continue
+        names[name.lower()] = f
+
         t = time.time()
         try:
             p = compile_source(open(f, encoding='utf8').read(), name, o.width, o.seconds, chip=o.chip)
             worst, mean, drop, n = p.verify()
         except ShaderError as e:
-            print(f'{f}: error: {e}', file=sys.stderr); bad = 1; continue
+            print(f'{f}: error: {e}', file=sys.stderr)
+            bad = 1
+            continue
+        except (OSError, UnicodeDecodeError) as e:
+            print(f'{f}: error: cannot read the file: {e}', file=sys.stderr)
+            bad = 1
+            continue
         print(p.listing())
         print(f'; checked on the model: {n} random pixels, largest error {worst:.1f}/255, mean {mean:.2f}/255, {time.time() - t:.1f} s\n')
         if worst > o.max_error: print(f'{f}: error: largest error {worst:.1f} is above --max-error {o.max_error}', file=sys.stderr); bad = 1

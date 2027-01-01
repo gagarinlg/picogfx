@@ -64,7 +64,8 @@ void pgx_blit_warp(uintptr_t map, int w, int h, pgx_tex_format_t format, int str
 void pgx_blit_bayer_L8_to_RGB(int w, int h);            /* sort the values of a sensor (texture 3; blue, green over green,
                                                            red) into their colours, the others are 0. w, h: half the size */
 void pgx_blit_debayer(int w, int h);                    /* the same size; fill the gaps, but in wrong places, and add the last
-                                                           colour of pgx_set_raster_color(). Use pgx_image_debayer() */
+                                                           colour of pgx_set_raster_color(). On the STM32U5G9 most pixels
+                                                           stay as they are. Use pgx_image_debayer() */
 void pgx_blit_3L8_to_RGB(int w, int h);                 /* red from texture 0, green from 1, blue from 3; to texture 2 */
 void pgx_blit_RGB_to_3L8(int w, int h);                 /* from texture 0; red to texture 1, green to 2, blue to 3 */
 

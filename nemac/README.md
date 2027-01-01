@@ -1,6 +1,6 @@
 # nemac: optimising shader compiler for the Nema pico / GPU2D
 
-Compiles a small subset of GLSL ES 1.00 into fragment programs for the GPU of the STM32H7S7 and the STM32U5G9 and writes a C header. Pure Python 3, no dependencies, no vendor library. The instruction set is described in [../HARDWARE.md](../HARDWARE.md).
+Compiles a small subset of GLSL ES 1.00 into fragment programs for the GPU of the STM32H7S7 and the STM32U5G9 and writes a C header. Pure Python 3, no dependencies, no vendor library. The instruction set comes from the same measurements as the library.
 
 ## Use
 ```
@@ -31,14 +31,14 @@ void main() {
 | `h7s7` (default) | 16 | every known variant |
 | `u5g9` | 32 | variants with vector unit only, if it is longer than 16 words or uses `v_coverage` |
 
-With `--chip u5g9` a shader may read `varying float v_coverage;`, the part of the pixel that is covered (0 to 1). Define `NEMAC_CHIP_WORDS` as 16 or 32 in your project, and headers made for the other chip stop the build with an error. The listing says on which chips a program runs. The instruction set is the same on both.
+With `--chip u5g9` a shader may read `varying float v_coverage;`, the part of the pixel that is covered (0 to 1 in steps of 1/16; 1 in shapes that are drawn without smooth edges). Define `NEMAC_CHIP_WORDS` as 16 or 32 in your project, and headers made for the other chip stop the build with an error. The listing says on which chips a program runs. The instruction set is the same on both.
 
 ## Language
 - Types `float`, `vec2..vec4`, functions, `for` loops with constant bounds (unrolled), swizzles.
 - Uniforms become C0..C3. Expressions of uniforms are computed once by the generated `<name>_constants()` function on the CPU.
 - `mix`, `min`, `max`, `clamp`, `dot`, `texture2D`, `discard`.
 - Extensions: `texture2D(s, v_uv + pixels(x, y))` for neighbours, `textureRaw(s, vec4)` for a coordinate held in a texel, `yuv2rgb(vec4)`.
-- `#pragma nema blend | sampler | opaque | linear`, see the examples.
+- `#pragma nema blend | sampler | opaque | linear`, see the examples. `stencil_add.frag` and `blur4x4_masked.frag` need `--chip u5g9`.
 - No branches other than `discard`: the hardware has none.
 
 ## How it optimises
@@ -59,7 +59,8 @@ With `--chip u5g9` a shader may read `varying float v_coverage;`, the part of th
 ## Limits
 - 16 words (32 with `--chip u5g9`), four constants, values 0..1 with 8 bits. Intermediate results are clamped to 0..1.
 - **A refusal is not a proof.** Some nested expressions have a program that the search does not find. In random tests this affected a few percent of the shaders. Rewriting the expression or storing a value in a variable often helps.
-- Errors of 1 to 3 of 255 are normal: the hardware truncates after each multiplication.
+- Errors of 1 to 3 of 255 are normal, in long programs up to 5: the hardware truncates after each multiplication.
+- The search is limited by time (`--seconds`). A program that the listing does not call "exhausted" may differ between two runs or computers; keep the generated header in your repository.
 - Other variants of the core have not been measured. The vector unit works through drawing commands, not instructions, and needs no compiler support.
 
 The library [picogfx](../README.md) runs these programs with `pgx_set_shader()`.

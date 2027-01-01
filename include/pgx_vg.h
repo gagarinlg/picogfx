@@ -75,11 +75,12 @@ void pgx_vg_bind_stencil_prealloc(int width, int height, pgx_buffer_t stencil_bo
 #define PGX_VG_FILL_DRAW     0x00U
 #define PGX_VG_STROKE        0x00U                      /* draw the outline */
 #define PGX_VG_FILL_EVEN_ODD 0x01U
-#define PGX_VG_FILL_NON_ZERO 0x02U
+#define PGX_VG_FILL_NON_ZERO 0x02U                      /* cores without vector unit count up to 7 windings at one place */
 void     pgx_vg_set_fill_rule(uint8_t fill_rule);
 uint32_t pgx_vg_set_global_matrix(pgx_matrix3x3_t m);   /* applied after the matrix of the path */
 void     pgx_vg_reset_global_matrix(void);
-/* Default PGX_BL_SRC_OVER | PGX_BLOP_SRC_PREMULT. Works with every mode: where the shape does not cover, the target stays. */
+/* Default PGX_BL_SRC_OVER | PGX_BLOP_SRC_PREMULT. Works with every mode: where the shape does not cover, the target stays. Of the
+   operations (PGX_BLOP_...) only SRC_PREMULT counts, the others are ignored. */
 void     pgx_vg_set_blend(uint32_t blend);
 
 #define PGX_VG_QUALITY_BETTER  0x00U
@@ -116,7 +117,8 @@ void     pgx_vg_masking_all(uint8_t masking);
 uint32_t pgx_vg_set_mask(pgx_img_obj_t *mask_obj);
 void     pgx_vg_set_mask_translation(float x, float y);
 
-/* Coordinates outside the range of the hardware are always cut correctly; these functions exist for old source code. */
+/* These functions exist for old source code and change nothing. Shapes beyond the range of the hardware are always cut, where the original
+   library does it with large coordinates enabled; no buffer is needed. */
 void     pgx_vg_handle_large_coords(uint8_t enable, uint8_t allow_internal_alloc);
 uint32_t pgx_vg_bind_clip_coords_buffer(void *segs, uint32_t segs_size, void *data, uint32_t data_size);
 uint32_t pgx_vg_bind_clip_coords_buf(void *segs, uint32_t segs_size_bytes, void *data, uint32_t data_size_bytes) PGX_OLD("use pgx_vg_bind_clip_coords_buffer");
