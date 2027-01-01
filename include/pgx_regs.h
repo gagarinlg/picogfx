@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 /* Copyright (c) 2026 Malte Langermann */
-/* Registers of the Nema pico GPU. Source: HARDWARE.md, whose section numbers are given on the right. */
+/* Registers of the Nema pico GPU. The numbers on the right are sections of the hardware manual HARDWARE.md, which is not
+   part of this repository. */
 #ifndef PGX_REGS_H
 #define PGX_REGS_H
 

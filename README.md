@@ -24,7 +24,7 @@ It is written from a hardware manual (`HARDWARE.md`, not part of this repository
 | `test/` | Test pictures, comparison with the original library, test on a board |
 
 ## Use
-1. Compile `src/*.c` and the platform code for your chip, see [Chips](#chips).
+1. Compile `src/*.c` and the platform code for your chip, see [Chips](#chips), with the include paths `include/` and `port/`.
 2. Call `pgx_init()`, and `pgx_vg_init(width, height)` for vector graphics.
 3. Create a command list, bind it, draw, submit it, wait. See `examples/hello.c`.
 
@@ -51,7 +51,7 @@ Programs written for the original interface need no changes to their source:
 - add `compat/` to the include path; its headers define the original names as macros, or
 - define `PGX_NEMA_NAMES` and include `pgx.h`, `pgx_vg.h` and so on.
 
-The interface is that of version 1.4.17 (vector graphics 1.1.14): all functions, 308 constants and all structures with the same layout. The 81 functions that the original library exports without declaring them in a header are in `pgx_raw.h`, `pgx_filter.h` and `pgx_vg.h`.
+The interface is that of version 1.4.17 (vector graphics 1.1.14): all functions, 308 constants and all structures with the same layout. The 81 `nema_` functions that the original library exports without declaring them in a header are in `pgx_raw.h`, `pgx_filter.h` and `pgx_vg.h`.
 
 **The pictures are the same.** With the original names and with the `pgx_` names every function draws the same pixels as the original, also where the original does something odd. Where that looked like a mistake, a second function with a name of its own does it properly, see below. What still differs is listed under [Differences](#differences-from-the-original).
 
@@ -87,11 +87,12 @@ Each of them does what the function of the original interface was probably meant
 | `pgx_string_indexed_get_bbox` | `pgx_string_indexed_size` | the real width instead of 0 |
 | `pgx_blit_sharpen_...`, `pgx_blit_debayer`, `pgx_blit_warp` and others | `pgx_image_...`, `pgx_table_...` | filters that do what their names say |
 | `pgx_vg_draw_path` | `pgx_vg_draw_path_perspective` | uses the last row of the matrix |
-| `pgx_vg_draw_ring` | `pgx_vg_draw_ring_transformed` | follows the global matrix and one of its own |
+| `pgx_vg_draw_ring` | `pgx_vg_draw_ring_transformed` | follows the global matrix and one of its own; takes any angle |
 | `pgx_vg_draw_tsvg` | `pgx_vg_draw_tsvg_isolated` | the style of one shape does not go on into the next |
 | `pgx_vg_grad_set_accurate` | `pgx_vg_grad_set_exact` | no holes at the stops |
 | `pgx_vg_paint_set_grad_conical` | `pgx_vg_paint_set_grad_conical_exact` | the true angle instead of an approximation, and follows the matrices |
 | `pgx_vg_masking` | `pgx_vg_masking_all` | the mask acts on rectangles, circles and lines too |
+| default | `pgx_vg_set_exact_paths(1)` | elliptical arcs are right if the matrix turns or mirrors, and closed parts have a corner at their start if another part follows |
 | default | `pgx_vg_set_exact_thin_lines(1)` | translucent lines thinner than a pixel are not mixed twice where they cross, at about ten times the cost |
 
 ## Differences from the original
@@ -103,7 +104,11 @@ Known differences in the pictures, all others are mistakes of this library:
 - A large shape is drawn if the clip buffer (`pgx_vg_bind_clip_coords_buffer()`) is too small; the original draws nothing.
 - Masked strokes do not depend on constants that an earlier drawing has left.
 - Nothing is written outside the target. `pgx_blit_median()`, `pgx_blit_sharpen_laplace()` and `pgx_blit_debayer()` of the original write to rows above it. On the STM32U5G9 the original's `debayer` leaves most pixels untouched, and here it does too, with other pixels in a few places.
-- Single pixels at the edges of rings, ellipses, arcs, dashes and very large shapes: corners may differ by 1/65536 of a pixel.
+- Single pixels at the edges of rings, ellipses, arcs, dashes and very large shapes: corners may differ by 1/65536 of a pixel. In some turned letters this is a whole edge, and on the STM32U5G9 the faint seams that the original leaves in filled paths can lie elsewhere.
+- Vector graphics with large coordinates, and arcs of very flat ellipses, are drawn; the original refuses them with an error.
+- Parts of a path that have only a start and no line: the original sometimes draws caps there, without a rule that could be found.
+- The easing functions with sine, exponent or root are up to 3e-6 off.
+- `pgx_load_shader_codeptr()` and the like: a program in the last word of the program memory is overwritten by the next drawing function.
 
 Other differences:
 
@@ -134,15 +139,19 @@ Every source file asks GCC for `-O3` by pragma, so the optimisation level of the
 ## Tests
 They need `arm-none-eabi-gcc`, a GCC for the PC and Python 3 with `unicorn` and `pyelftools`. The programs run on an emulated CPU and a simulated GPU (`sim/`).
 ```
-export ARM_GCC=... HOST_GCC=... VENDOR=... TEST_FLAGS=-DTEST_VG       # directories, see test/build.sh
+export ARM_GCC=... HOST_GCC=... VENDOR=...                                             # directories, see test/build.sh
 sh test/build.sh
-python test/compare.py build/own_h7s7.elf build/vendor_h7s7.elf h7s7 sheet.png
-python test/lists.py build/own_h7s7.elf h7s7                                           # the same pictures with growing and circular lists
+python test/compare.py build/own_h7s7.elf build/vendor_h7s7.elf h7s7 sheet.png         # the test pictures
+python test/lists.py build/own_h7s7.elf h7s7                                           # the same with growing and circular lists
+python test/units.py build/own_h7s7.elf h7s7                                           # single functions, and that all exist
+python test/maths.py build/own_h7s7.elf build/vendor_h7s7.elf h7s7 200                 # mathematical functions
 python test/fuzz.py build/own_h7s7.elf build/vendor_h7s7.elf h7s7 100                  # random arguments
+python test/fuzz_vg.py build/own_h7s7.elf build/vendor_h7s7.elf h7s7 100               # random vector graphics
 python test/blend.py build/own_h7s7.elf build/vendor_h7s7.elf h7s7 blit 2              # combinations of blend operations
+python -m nemac.test gcc                                                               # the shader compiler
 python test/board/board.py u5g9 --show sheet.png                                       # on a board; --show: on its display as well
 ```
-There are 200 test pictures. Those that exist in the original have to be the same in every pixel, including alpha, and leave the same error codes. The others are compared with `test/reference/`. Without `VENDOR`, use `-` in place of the vendor's program.
+There are 209 test pictures. Those that exist in the original have to be the same in every pixel, including alpha, and leave the same error codes; the few with a tolerance are marked in the table in `test/cases.c`. The others, and those that differ on purpose, are compared with the checksums in `test/reference/`. Without `VENDOR`, use `-` in place of the vendor's program; then all pictures are compared with the checksums. `UPDATE=1` writes new ones: look at the pictures before committing them.
 
 The simulator rounds the smoothed edges of triangles in its own way. So its pictures are not those of a chip, but the comparison of both libraries is valid, and has been repeated on both boards.
 

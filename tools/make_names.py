@@ -14,7 +14,7 @@ OWN = {'PGX_H', 'PGX_EQUALIZE_CALLS', 'PGX_RAW_H', 'PGX_FILTER_H', 'PGX_FONT_H',
        # alternatives to functions of the original
        'pgx_enable_anchored_gradient', 'pgx_hide_triangles', 'pgx_interpolate_texture', 'pgx_mat4x4_perspective_rh', 'pgx_set_blend_complete',
        'pgx_string_indexed_size', 'pgx_stroke_rounded_rect_aa', 'pgx_vg_draw_path_perspective', 'pgx_vg_draw_ring_transformed', 'pgx_vg_masking_all', 'pgx_vg_grad_set_exact', 'pgx_vg_draw_tsvg_isolated',
-       'pgx_vg_paint_set_grad_conical_exact', 'pgx_vg_set_exact_thin_lines'}
+       'pgx_vg_paint_set_grad_conical_exact', 'pgx_vg_set_exact_thin_lines', 'pgx_vg_set_exact_paths'}
 SPECIAL = {'pgx_color_var_t': ['color_var_t'], 'pgx_free': ['tsi_free'], 'pgx_malloc': ['tsi_malloc'], 'pgx_malloc_pool': ['tsi_malloc_pool'],
            'pgx_malloc_init': ['tsi_malloc_init'], 'pgx_malloc_init_pool': ['tsi_malloc_init_pool'],
            'pgx_malloc_init_pool_aligned': ['tsi_malloc_init_pool_aligned'], 'pgx_virt2phys': ['tsi_virt2phys'], 'pgx_phys2virt': ['tsi_phys2virt'],
@@ -74,6 +74,6 @@ if __name__ == '__main__':
         text = re.sub(r'/\*.*?\*/', '', open(p, encoding='utf8').read(), flags=re.S)
         text = re.sub(r'(?m)^[ \t]*#(?:.*\\\n)*.*$', '', text)
         text = re.sub(r'static inline[^;{]*\{[^}]*\}', '', text)
-        funcs += [f for f in re.findall(r'\b(pgx_\w+) *\([^;{}]*\)\s*(?:PGX_OLD\([^)]*\))?\s*;', text) if f not in funcs]
+        funcs += [f for f in re.findall(r'\b(pgx_\w+) *\([^;{}]*\)\s*(?:PGX_OLD\([^)]*\))?\s*;', text) if f not in funcs and f not in OWN]
     put('compat/nema_symbols.txt', ''.join('%s %s\n' % (o, f) for f in funcs for o in original(f)))
     print(len(ns), 'names,', len(funcs), 'functions')
