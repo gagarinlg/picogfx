@@ -29,10 +29,11 @@ def main():
             print(w, ' ', isa.dis(value))
         return 0
     if not o.files: a.error('no input')
-    out, bad, names = [], 0, {}
+    if o.width < 1 or not o.seconds > 0 or not o.max_error >= 0: a.error('--width and --seconds must be positive')
+    out, bad, names, macros = [], 0, {}, set()
     for f in o.files:
         name = re.sub(r'\W', '_', os.path.splitext(os.path.basename(f))[0])
-        if name[0].isdigit(): name = '_' + name
+        if not name[:1].isalpha(): name = 's_' + name
         if name.lower() in names:                               # the macros have capital letters only
             print(f'{f}: error: gives the same names as {names[name.lower()]}', file=sys.stderr)
             bad = 1
@@ -47,17 +48,27 @@ def main():
             print(f'{f}: error: {e}', file=sys.stderr)
             bad = 1
             continue
-        except (OSError, UnicodeDecodeError) as e:
+        except (OSError, UnicodeDecodeError, ValueError) as e:
             print(f'{f}: error: cannot read the file: {e}', file=sys.stderr)
             bad = 1
             continue
         print(p.listing())
         print(f'; checked on the model: {n} random pixels, largest error {worst:.1f}/255, mean {mean:.2f}/255, {time.time() - t:.1f} s\n')
         if worst > o.max_error: print(f'{f}: error: largest error {worst:.1f} is above --max-error {o.max_error}', file=sys.stderr); bad = 1
+        found = p.macros()
+        again = {m for m in found if m in macros or found.count(m) > 1} | {m for m in p.p.uniforms if m in macros or m in found}
+        macros |= set(found)
+        if again: print(f'{f}: error: the header would define {", ".join(sorted(again))} twice; rename the shader or the sampler', file=sys.stderr); bad = 1
         out.append(p.header())
     if o.output and not bad:
         g = re.sub(r'\W', '_', os.path.basename(o.output)).upper()
-        with open(o.output, 'w', encoding='utf8', newline='\n') as h: h.write(PROLOGUE.format(guard=g) + '\n' + '\n\n'.join(out) + '\n#endif\n')
+        if not g[:1].isalpha(): g = 'H_' + g
+        text = (PROLOGUE.format(guard=g) + '\n' + '\n\n'.join(out) + '\n#endif\n')
+        try:
+            with open(o.output, 'w', encoding='utf8', newline='\n') as h: h.write(text)
+        except OSError as e:
+            print(f'{o.output}: error: cannot write the file: {e}', file=sys.stderr)
+            return 1
     return bad
 
 

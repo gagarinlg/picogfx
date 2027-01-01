@@ -5,13 +5,19 @@
 Values are 8-bit channels in 0..1; every intermediate result is clamped to 0..1.
 Sums and products are kept as flat, sorted lists, so the optimizer may reorder them freely.
 """
+import math
 import re
 
 
 # not allowed as names: they mean something in the language, or in the C header that is made from the program
 RESERVED = set('''attribute auto break case char const continue default discard do double else enum extern false float for goto highp if in inline inout
     int invariant long lowp main mediump out precision register restrict return sampler2D short signed sizeof static struct switch true typedef
-    uniform union unsigned varying vec2 vec3 vec4 void volatile while'''.split())
+    uniform union unsigned varying vec2 vec3 vec4 void volatile while
+    alignas alignof and and_eq asm bitand bitor bool catch char8_t char16_t char32_t class co_await co_return co_yield compl concept consteval
+    constexpr constinit const_cast decltype delete dynamic_cast explicit export friend mutable namespace new noexcept not not_eq nullptr operator
+    or or_eq private protected public reinterpret_cast requires static_assert static_cast template this thread_local throw try typeid typename
+    using virtual wchar_t xor xor_eq uint8_t uint32_t int32_t'''.split())
+PRAGMAS = {'blend': r'[\w |()+]+', 'sampler': r'\w+\s+[0-3]', 'opaque': '', 'linear': ''}       # name: what may follow
 
 
 class ShaderError(Exception):
@@ -131,6 +137,31 @@ class Num(float):
     """Compile-time number, not limited to 0..1."""
 
 
+class Int(Num):
+    """The same as a whole number: dividing two of them drops the remainder."""
+
+
+class Scope:
+    """Names of a block. What is not found here is looked up in the block around it."""
+
+    def __init__(self, up=None): self.up, self.values, self.types = up, {}, {}
+
+    def find(self, name):
+        s = self
+        while s and name not in s.values: s = s.up
+        return s
+
+    def __contains__(self, name): return self.find(name) is not None
+
+    def __getitem__(self, name): return self.find(name).values[name]
+
+    def declare(self, name, value, ty):                         # ty None: cannot be changed
+        self.values[name], self.types[name] = value, ty
+
+
+NOTHING = object()              # result of "return;"
+
+
 class Coord:
     def __init__(self, base, dx=0, dy=0):
         self.base, self.dx, self.dy = base, dx, dy
@@ -149,14 +180,23 @@ class Parser:
         self.shapes = set()         # vector values as written: hints for register layout
         self.funcs = {}
         src = re.sub(r'/\*.*?\*/', lambda m: '\n' * m[0].count('\n'), src, flags=re.S)
-        lines = []
+        lines, used = [], [True]
         for l in src.split('\n'):
             l = l.split('//')[0]
-            m = re.match(r'\s*#pragma\s+nema\s+(\w+)\s*(.*)', l)
-            if m: self.pragmas.setdefault(m[1], []).append(m[2].strip())
-            elif re.match(r'\s*#', l) and not re.match(r'\s*#(version|pragma|ifdef|endif|extension)', l):
-                raise ShaderError('preprocessor line not supported: ' + l.strip())
-            lines.append('' if re.match(r'\s*#', l) else l)
+            d = re.match(r'\s*#\s*(\w*)\s*(.*)', l)
+            if d and d[1] in ('ifdef', 'ifndef'):               # only GL_ES is defined
+                outer = all(used)
+                used.append((d[2].strip() == 'GL_ES') == (d[1] == 'ifdef') if outer else False)
+            elif d and d[1] in ('else', 'endif') and len(used) > 1:
+                last = used.pop()
+                if d[1] == 'else': used.append(not last)
+            elif d and all(used):
+                m = re.match(r'nema\b\s*(\w*)\s*(.*)', d[2]) if d[1] == 'pragma' else None
+                if m: self.pragma(m[1], m[2].strip(), len(lines) + 1)
+                elif d[1] not in ('version', 'pragma', 'extension'):
+                    raise ShaderError(f'line {len(lines) + 1}: preprocessor line not supported: {l.strip()}')
+            lines.append('' if d or not all(used) else l)
+        if len(used) > 1: raise ShaderError('#endif is missing')
         self.toks = []
         for no, l in enumerate(lines, 1):
             p = 0
@@ -167,8 +207,14 @@ class Parser:
                 p = m.end()
         self.toks.append(('<end>', 'e', len(lines)))
         self.p = 0
-        self.env = {}
+        self.globals = self.env = Scope()
         self.out = None
+
+    def pragma(self, name, rest, line):
+        if name not in PRAGMAS: raise ShaderError(f'line {line}: unknown pragma "{name}", known: {", ".join(PRAGMAS)}')
+        if not re.fullmatch(PRAGMAS[name], rest): raise ShaderError(f'line {line}: bad pragma: {name} {rest}')
+        if name != 'sampler' and name in self.pragmas: raise ShaderError(f'line {line}: pragma {name} given twice')
+        self.pragmas.setdefault(name, []).append(rest)
 
     # --- helpers
     @property
@@ -178,6 +224,7 @@ class Parser:
 
     def next(self):
         t = self.toks[self.p]
+        if t[1] == 'e': self.err('unexpected end of the file')
         self.p += 1
         return t
 
@@ -194,8 +241,8 @@ class Parser:
         return t[0]
 
     def declare(self, name):
-        if name in RESERVED: self.err(f'"{name}" cannot be used as a name')
-        if name in self.env or name in self.samplers or name in self.funcs: self.err(f'"{name}" is declared twice')
+        if name in RESERVED or name.startswith(('nemac_', 'gl_', '_')) or '__' in name: self.err(f'"{name}" cannot be used as a name')
+        if name in self.env.values or name in self.samplers or name in self.funcs: self.err(f'"{name}" is declared twice')
 
     # --- program
     def parse(self):
@@ -211,32 +258,33 @@ class Parser:
                 self.expect(';')
                 if kind == 'varying' and (ty, name) == ('float', 'v_coverage'):
                     if not self.coverage: self.err('v_coverage needs a core with vector unit: --chip u5g9')
-                    self.env[name] = [self.T.mk('cov')]
+                    self.env.declare(name, [self.T.mk('cov')], None)
                 elif kind == 'varying':
                     if ty != 'vec2' or name not in ('v_uv', 'v_pos'):
                         self.err('only "varying vec2 v_uv" (transformed) , "varying vec2 v_pos" (pixel) and "varying float v_coverage" (--chip u5g9) exist')
-                    self.env[name] = Coord(name[2:])
+                    self.env.declare(name, Coord(name[2:]), None)
                 elif ty == 'sampler2D':
                     self.samplers[name] = None
                 elif ty in ('float', 'vec3', 'vec4'):
                     self.uniforms[name] = ty
                     v = [self.T.mk('u', name, i) for i in range(TYPES[ty])]
-                    self.env[name] = v
+                    self.env.declare(name, v, None)
                 else: self.err(f'uniform type {ty} not supported')
             else:
-                self.accept('const')
+                const = self.accept('const')
                 self.accept('lowp', 'mediump', 'highp')
                 ty, name = self.ident(), self.ident()
                 if name != 'main' or self.t != '(': self.declare(name)
                 if self.t == '(':
                     self.function(ty, name)
                 else:
-                    self.expect('='); self.env[name] = self.convert(self.expr(), ty); self.expect(';')
+                    self.env.declare(name, self.initial(ty, const), None if const else ty); self.expect(';')
         if 'main' not in self.funcs: self.err('no main()')
         self.bind_samplers()
         _, _, start = self.funcs['main']
         self.p = start
-        self.block()
+        r = self.block()
+        if r not in (None, NOTHING): raise ShaderError('main() cannot return a value')
         if self.out is None: raise ShaderError('gl_FragColor is never written')
         return self
 
@@ -267,7 +315,6 @@ class Parser:
         depth = 1
         while depth:
             t = self.next()
-            if t[1] == 'e': self.err('missing "}"')
             depth += (t[0] == '{') - (t[0] == '}')
         self.funcs[name] = (ty, args, start)
 
@@ -277,19 +324,28 @@ class Parser:
         self.depth = getattr(self, 'depth', 0) + 1
         if self.depth > 16: self.err('recursion is not possible')
         saved, back = self.env, self.p
-        self.env = {**saved, **{n: self.convert(v, t) for (t, n), v in zip(args, vals)}}
+        scope = Scope(self.globals)                             # not the names of the caller
+        for (t, n), v in zip(args, vals): scope.declare(n, self.convert(v, t), t)
+        self.env = scope
         self.p = start
         r = self.block()
         self.env, self.p = saved, back
         self.depth -= 1
-        if r is None: self.err(f'{name}() does not end with return')
+        if r is None or r is NOTHING: self.err(f'{name}() does not end with return')
         return self.convert(r, ty)
 
     def block(self):
         self.expect('{')
-        while not self.accept('}'):
-            r = self.statement()
-            if r is not None: return r
+        outer, self.env = self.env, Scope(self.env)
+        r = None
+        while r is None and not self.accept('}'): r = self.statement()
+        self.env = outer
+        return r
+
+    def initial(self, ty, const):
+        if self.accept('='): return self.convert(self.expr(), ty)
+        if const: self.err('a constant needs a value')
+        return self.convert(Int(0) if ty == 'int' else Num(0), ty)
 
     def skip_statement(self):
         d = 0
@@ -301,45 +357,53 @@ class Parser:
     def statement(self):
         if self.t == '{': return self.block()
         if self.accept('return'):
+            if self.accept(';'): return NOTHING
             v = self.expr(); self.expect(';'); return v
         if self.accept('discard'):
             self.err('discard is only possible as "if (a == b) discard;"')
         if self.accept('if'): return self.if_()
         if self.accept('for'): return self.for_()
-        self.accept('const'); self.accept('lowp', 'mediump', 'highp')
+        const = self.accept('const'); self.accept('lowp', 'mediump', 'highp')
         if self.t in TYPES and self.toks[self.p + 1][1] == 'i':
             ty = self.next()[0]
             while True:
                 name = self.ident()
-                self.env[name] = self.convert(self.expr(), ty) if self.accept('=') else self.convert(Num(0), ty)
+                self.declare(name)
+                self.env.declare(name, self.initial(ty, const), None if const else ty)
                 if not self.accept(','): break
             self.expect(';'); return None
         self.assign(); self.expect(';')
 
     def assign(self):
         name = self.ident()
-        if name != 'gl_FragColor' and name not in self.env: self.err(f'unknown name {name}')
+        scope = self.env.find(name)
+        if name != 'gl_FragColor' and not scope: self.err(f'unknown name {name}')
+        ty = scope.types[name] if scope else 'vec4'
+        if ty is None: self.err(f'{name} cannot be changed')
         sw = None
         if self.accept('.'): sw = self.ident()
         op = self.next()[0]
-        old = self.out if name == 'gl_FragColor' else self.env.get(name)
-        if op in ('++', '--'): v = Num(old + (1 if op == '++' else -1))
-        elif op in ('=', '+=', '-=', '*='):
+        old = scope.values[name] if scope else self.out
+        if op in ('++', '--'):
+            if sw or not isinstance(old, Num): self.err(f'"{op}" works only with numbers known at compile time')
+            v = self.number(old, 1, '+' if op == '++' else '-')
+        elif op in ('=', '+=', '-=', '*=', '/='):
             v = self.expr()
+            if old is None and op != '=': self.err(f'{name} has no value yet')
             if sw is None:
                 if op != '=': v = self.binop(op[0], old, v)
-                elif isinstance(old, Num): pass
             else:
+                if isinstance(old, Num): self.err('swizzle on something that is not a vector')
                 if old is None: old = [self.T.k(0)] * 4
                 idx = self.swz(sw, len(old))
+                if len(set(idx)) < len(idx): self.err(f'.{sw} names a channel twice')
                 if op != '=': v = self.binop(op[0], [old[i] for i in idx], v)
                 v = self.vec(v, len(idx)); old = list(old)
                 for i, x in zip(idx, v): old[i] = x
                 v = old
         else: self.p -= 1; self.err(f'unexpected "{op}"')
-        if name == 'gl_FragColor': self.out = self.vec(v, 4)
-        elif sw is None and isinstance(old, list): self.env[name] = self.vec(v, len(old))
-        else: self.env[name] = v
+        if scope: scope.values[name] = self.convert(v, ty)
+        else: self.out = self.vec(v, 4)
 
     def if_(self):
         self.expect('(')
@@ -372,11 +436,13 @@ class Parser:
         a, b = self.scalar(a), self.scalar(b)
         if op in ('<', '>='):                     # discard a<b: keep b<=a ; discard a>=b: keep a<b
             if op == '<': cond = ('<=', b, a)
+            elif self.T.kval(b) == 0: self.err('the constant is 0 in steps of 1/255, so this is always true')
             elif self.T.kval(b): cond = ('<=', a, self.T.k(self.T.kval(b) - 1))
             elif self.T.kval(a) is not None: cond = ('<=', self.T.k(self.T.kval(a) + 1), b)
             else: self.err('discard with ">=" needs a constant; use ">"')
         elif op == '<=':                          # keep a > b
-            if self.T.kval(a): cond = ('<=', b, self.T.k(self.T.kval(a) - 1))
+            if self.T.kval(a) == 0: self.err('the constant is 0 in steps of 1/255, so this is always true')
+            elif self.T.kval(a): cond = ('<=', b, self.T.k(self.T.kval(a) - 1))
             elif self.T.kval(b) is not None: cond = ('<=', self.T.k(self.T.kval(b) + 1), a)
             else: self.err('discard with "<=" needs a constant; use "<"')
         elif op == '>': cond = ('<=', a, b)
@@ -385,24 +451,29 @@ class Parser:
 
     def for_(self):
         self.expect('('); self.expect('int')
-        v = self.ident(); self.expect('='); a = self.expr(); self.expect(';')
+        v = self.ident(); self.expect('='); a = self.convert(self.expr(), 'int'); self.expect(';')
+        outer, self.env = self.env, Scope(self.env)
+        self.declare(v)
         cond = self.p
         while self.next()[0] != ';': pass
         step = self.p
         d = 0
         while not (d == 0 and self.t == ')'): t = self.next()[0]; d += (t == '(') - (t == ')')
         self.next(); body = self.p
-        self.env[v] = a; n = 0
+        self.env.declare(v, a, 'int'); n = 0; r = None
         while True:
             self.p = cond
             x = self.expr(); op = self.next()[0]; y = self.expr()
             if not (isinstance(x, Num) and isinstance(y, Num)) or op not in ('<', '<=', '>', '>='): self.err('loop bounds must be constant')
             self.p = body
             if not {'<': x < y, '<=': x <= y, '>': x > y, '>=': x >= y}[op]: self.skip_statement(); break
-            self.statement(); end = self.p
+            r = self.statement(); end = self.p
+            if r is not None: break
             self.p = step; self.assign(); self.p = end
             n += 1
             if n > 64: self.err('more than 64 loop passes')
+        self.env = outer
+        return r
 
     # --- expressions
     def swz(self, s, n):
@@ -427,6 +498,9 @@ class Parser:
 
     def convert(self, v, ty):
         if ty not in TYPES: self.err(f'type {ty} not supported')
+        if ty == 'int' and not isinstance(v, Int): self.err('int needs a whole number known at compile time')
+        if ty != 'int' and isinstance(v, Int): v = Num(v)
+        if isinstance(v, Coord) and ty != 'vec2': self.err(f'{ty} expected, found a coordinate')
         if isinstance(v, (Num, Coord)): 
             return self.vec(v, TYPES[ty]) if isinstance(v, Num) and TYPES[ty] > 1 else v
         return self.vec(v, TYPES[ty] or 1)
@@ -446,17 +520,24 @@ class Parser:
     def unary(self):
         if self.accept('-'):
             v = self.unary()
-            return Num(-v) if isinstance(v, Num) else Neg(v)
+            return type(v)(-v) if isinstance(v, Num) else Neg(v)
         self.accept('+')
         return self.postfix()
 
+    def number(self, a, b, op):
+        """two numbers known at compile time"""
+        whole = isinstance(a, Int) and isinstance(b, (Int, int))
+        if op == '/' and b == 0: self.err('division by zero')
+        v = {'+': lambda: a + b, '-': lambda: a - b, '*': lambda: a * b, '/': lambda: a / b}[op]()
+        if not math.isfinite(v): self.err('the number is too large')
+        return Int(int(v)) if whole else Num(v)
+
     def binop(self, op, a, b):
         T = self.T
-        if isinstance(a, Num) and isinstance(b, Num):
-            return Num({'+': lambda: a + b, '-': lambda: a - b, '*': lambda: a * b, '/': lambda: a / b}[op]())
+        if isinstance(a, Num) and isinstance(b, Num): return self.number(a, b, op)
         if isinstance(a, Coord) or isinstance(b, Coord):
             c, o, s = (a, b, 1 if op == '+' else -1) if isinstance(a, Coord) else (b, a, 1)
-            if op not in '+-' or not isinstance(o, tuple): self.err('coordinates: only v_uv/v_pos + pixels(x, y)')
+            if op not in '+-' or not isinstance(o, tuple) or (op == '-' and c is b): self.err('coordinates: only v_uv/v_pos + pixels(x, y)')
             return Coord(c.base, c.dx + s * o[0], c.dy + s * o[1])
         if isinstance(a, Neg):
             if op == '+': return self.binop('-', b, a.v)
@@ -488,7 +569,9 @@ class Parser:
 
     def postfix(self):
         t = self.next()
-        if t[1] == 'n': v = Num(t[0])
+        if t[1] == 'n':
+            v = (Int if t[0].isdigit() else Num)(t[0])
+            if not math.isfinite(v): self.err('the number is too large')
         elif t[0] == '(': v = self.expr(); self.expect(')')
         elif t[1] == 'i' and self.t == '(': v = self.builtin(t[0])
         elif t[0] == 'gl_FragColor' and self.out is not None: v = self.out
@@ -507,8 +590,12 @@ class Parser:
         if name in self.funcs and name != 'main': return self.call(name, a)
         if name in ('vec2', 'vec3', 'vec4', 'float', 'int'):
             n = TYPES[name] or 1
-            if name == 'int': return Num(int(a[0]))
-            if name == 'float' and isinstance(a[0], Num): return a[0]
+            if not a: self.err(f'{name}() needs a value')
+            if name in ('int', 'float') and len(a) != 1: self.err(f'{name}() takes one value')
+            if name == 'int':
+                if not isinstance(a[0], Num): self.err('int() needs a number known at compile time')
+                return Int(int(a[0]))
+            if name == 'float' and isinstance(a[0], Num): return Num(a[0])
             if len(a) == 1 and (not isinstance(a[0], list) or len(a[0]) == 1): return [self.scalar(a[0])] * n
             v = [x for y in a for x in (y if isinstance(y, list) else [self.scalar(y)])]
             if len(v) < n or (len(a) > 1 and len(v) != n): self.err(f'{name}() needs {n} values')

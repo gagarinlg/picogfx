@@ -5,13 +5,19 @@
 #ifndef PGX_SHADER_BLUR_H
 #define PGX_SHADER_BLUR_H
 #include <stdint.h>
-#ifndef NEMAC_HELPERS_2
-#define NEMAC_HELPERS_2
-static inline uint32_t nemac_u8_mul(uint32_t a, uint32_t b) { return (a * b + 127u) / 255u; }
-static inline uint32_t nemac_u8_add(uint32_t a, uint32_t b) { return a + b > 255u ? 255u : a + b; }
-static inline uint32_t nemac_u8_sub(uint32_t a, uint32_t b) { return a > b ? a - b : 0u; }
-static inline uint32_t nemac_u8_min(uint32_t a, uint32_t b) { return a < b ? a : b; }
-static inline uint32_t nemac_u8_max(uint32_t a, uint32_t b) { return a > b ? a : b; }
+#ifndef NEMAC_HELPERS_3
+#define NEMAC_HELPERS_3
+/* constants are calculated with 16 bits, 65535 is 1 */
+static inline uint32_t nemac_u16(uint32_t a) { return a * 257u; }
+static inline uint32_t nemac_u8(uint32_t a) { return (a + 128u) / 257u; }
+static inline uint32_t nemac_u16_mul(uint32_t a, uint32_t b) { return (a * b + 32767u) / 65535u; }
+static inline uint32_t nemac_u16_add(uint32_t a, uint32_t b) { return a + b > 65535u ? 65535u : a + b; }
+static inline uint32_t nemac_u16_sub(uint32_t a, uint32_t b) { return a > b ? a - b : 0u; }
+static inline uint32_t nemac_u16_min(uint32_t a, uint32_t b) { return a < b ? a : b; }
+static inline uint32_t nemac_u16_max(uint32_t a, uint32_t b) { return a > b ? a : b; }
+static inline uint32_t nemac_u16_yuv_r(uint32_t u, uint32_t v, uint32_t y) { (void)v; return nemac_u16_sub(nemac_u16_min(y + 2u * u, 131327u), 65792u); }
+static inline uint32_t nemac_u16_yuv_g(uint32_t u, uint32_t v, uint32_t y) { return nemac_u16_min(nemac_u16_sub(y + 65792u, u + v), 65535u); }
+static inline uint32_t nemac_u16_yuv_b(uint32_t u, uint32_t v, uint32_t y) { (void)u; return nemac_u16_sub(nemac_u16_min(y + 2u * v, 131327u), 65792u); }
 static inline uint32_t nemac_u8x4(uint32_t r, uint32_t g, uint32_t b, uint32_t a) { return r | g << 8 | b << 16 | a << 24; }
 #endif
 

@@ -4,12 +4,14 @@ Compiles a small subset of GLSL ES 1.00 into fragment programs for the GPU of th
 
 ## Use
 ```
-python -m nemac text.frag blend.frag -o shaders.h    # C header
-python -m nemac text.frag                            # listing
-python -m nemac --chip u5g9 text.frag -o s.h         # up to 32 words, v_coverage
+python -m nemac nemac/examples/text.frag nemac/examples/blend_over.frag -o shaders.h      # C header
+python -m nemac nemac/examples/text.frag             # listing
+python -m nemac --chip u5g9 nemac/examples/stencil_add.frag -o s.h                        # up to 32 words, v_coverage
 python -m nemac --dis 800b0286_004e0002              # disassemble words
-python -m nemac.fuzz 1 40                            # self test: seed, seconds
+python -m nemac.test gcc                             # self test; gcc: compiler for this computer, runs the C functions
+python -m nemac.fuzz 1 40                            # random shaders: seed, seconds
 ```
+Run these in the directory above `nemac/`.
 
 ## Example
 ```glsl
@@ -31,14 +33,21 @@ void main() {
 | `h7s7` (default) | 16 | every known variant |
 | `u5g9` | 32 | variants with vector unit only, if it is longer than 16 words or uses `v_coverage` |
 
-With `--chip u5g9` a shader may read `varying float v_coverage;`, the part of the pixel that is covered (0 to 1 in steps of 1/16; 1 in shapes that are drawn without smooth edges). Define `NEMAC_CHIP_WORDS` as 16 or 32 in your project, and headers made for the other chip stop the build with an error. The listing says on which chips a program runs. The instruction set is the same on both.
+With `--chip u5g9` a shader may read `varying float v_coverage;`, the part of the pixel that is covered. It is 0 to 8 of 255, not 0 to 1: 8/255 is a whole pixel, and shapes without smooth edges have it everywhere. It is meant for adding up in a stencil, as in `stencil_add.frag`. Define `NEMAC_CHIP_WORDS` as 16 or 32 in your project, and headers made for the other chip stop the build with an error. The listing says on which chips a program runs. The instruction set is the same on both.
 
 ## Language
 - Types `float`, `vec2..vec4`, functions, `for` loops with constant bounds (unrolled), swizzles.
 - Uniforms become C0..C3. Expressions of uniforms are computed once by the generated `<name>_constants()` function on the CPU.
 - `mix`, `min`, `max`, `clamp`, `dot`, `texture2D`, `discard`.
 - Extensions: `texture2D(s, v_uv + pixels(x, y))` for neighbours, `textureRaw(s, vec4)` for a coordinate held in a texel, `yuv2rgb(vec4)`.
-- `#pragma nema blend | sampler | opaque | linear`, see the examples. `stencil_add.frag` and `blur4x4_masked.frag` need `--chip u5g9`.
+- `#pragma nema`:
+  - `sampler NAME UNIT`: texture unit 0 to 3. Without it `dst`, `src`, `mask` and `lut` get 0, 1, 2 and 3, others the first free one.
+  - `blend VALUE`: writes `#define <NAME>_ROP VALUE` into the header, the blend mode to use with the shader.
+  - `opaque`: the alpha of the result does not matter.
+  - `linear`: neighbours are always read at the exact distance. Needed if the image is scaled or read with a bilinear filter.
+- `#ifdef`, `#ifndef`, `#else` and `#endif`; only `GL_ES` is defined. No `#define`.
+- `int` only for numbers that are known at compile time.
+- `stencil_add.frag` and `blur4x4_masked.frag` need `--chip u5g9`.
 - No branches other than `discard`: the hardware has none.
 
 ## How it optimises

@@ -5,7 +5,7 @@ import random
 import sys
 import time
 from collections import Counter
-from .compiler import compile_source
+from .compiler import CHIPS, compile_source
 from .glsl import ShaderError
 
 HEAD = '''precision lowp float; varying vec2 v_uv; varying vec2 v_pos;
@@ -30,6 +30,7 @@ def colour(r, n):
 
 
 def main(seed=1, seconds=40, chip='h7s7'):
+    if not (str(seed).isdigit() and str(seconds).isdigit() and int(seconds) > 0 and chip in CHIPS): sys.exit(__doc__)
     seed, seconds, deep = int(seed), int(seconds), 3 if chip == 'u5g9' else 2
     r, t0, n = random.Random(seed), time.time(), Counter()
     while time.time() - t0 < seconds:
@@ -43,10 +44,11 @@ def main(seed=1, seconds=40, chip='h7s7'):
             n['CRASH'] += 1; print('CRASH', repr(e)[:200], src.split('\n')[-1]); continue
         try: worst, mean, _, _ = p.verify(400, seed)
         except AssertionError as e: n['WRONG'] += 1; print('WRONG', e, src.split('\n')[-1]); continue
-        n['ok'] += 1; n['words'] += len(p.words); n['only ' + chip] += not p.portable; n['cut'] += p.o.cut and not p.minimal
+        n['ok'] += 1; n['words'] += len(p.words); n['only ' + p.chip + ' can run it'] += not p.portable; n['cut'] += p.o.cut and not p.minimal
         if worst > 3 + 1.5 * len(p.words): n['WRONG'] += 1; print(f'ERROR {worst:.1f}', len(p.words), src.split('\n')[-1])
     print(dict(n))
-    return n['CRASH'] + n['WRONG']
+    if not n['ok']: print('nothing was compiled')
+    return n['CRASH'] + n['WRONG'] > 0 or not n['ok']
 
 
 if __name__ == '__main__':
