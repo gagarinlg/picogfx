@@ -40,7 +40,7 @@ typedef float pgx_vg_float_t;
 #define PGX_VG_ERR_INVALID_ARGUMENTS      0x00000080U
 #define PGX_VG_ERR_INVALID_ARC_DATA       0x00000100U /* a ring without length. In paths such an arc becomes a line */
 #define PGX_VG_ERR_CL_FULL                0x00000200U
-#define PGX_VG_ERR_DRAW_OUT_OF_BOUNDS     0x00000400U /* not used: an invisible shape is no error */
+#define PGX_VG_ERR_DRAW_OUT_OF_BOUNDS     0x00000400U /* a path without segments */
 #define PGX_VG_ERR_INVALID_MASKING_OBJ    0x00000800U
 #define PGX_VG_ERR_INVALID_MASKING_FORMAT 0x00001000U
 #define PGX_VG_ERR_INVALID_LUT_IDX_FORMAT 0x00002000U
@@ -241,10 +241,11 @@ void pgx_vg_paint_set_grad_radial2(PGX_VG_PAINT_HANDLE paint, PGX_VG_GRAD_HANDLE
 void pgx_vg_set_grad_quality(uint32_t grad_quality, uint8_t grad_algo);
 PGX_VG_GRAD_HANDLE pgx_vg_grad_create(void);
 void pgx_vg_grad_destroy(PGX_VG_GRAD_HANDLE grad); /* only after the GPU has finished */
-/* stops: rising from 0 to 1. Both functions copy the values. The accurate one does not mix the colours beyond a stop,
-   which shows where two stops are at the same place; its first stop has to be at 0 and its last one at 1. Otherwise it
-   leaves holes at the stops, like the original library; pgx_vg_grad_set_exact() is the same function without this
-   error. Both write to the bound command list, as the GPU draws the colours. */
+/* stops: rising from 0 to 1; if one is smaller than the one before, the gradient is grey. Both functions copy the
+   values. The accurate one does not mix the colours beyond a stop, which shows where two stops are at the same place;
+   its first stop has to be at 0 and its last one at 1. Otherwise it leaves holes at the stops, like the original
+   library; pgx_vg_grad_set_exact() is the same function without this error. Both write to the bound command list, as
+   the GPU draws the colours. */
 void pgx_vg_grad_set(PGX_VG_GRAD_HANDLE grad, int stops_count, float* stops, pgx_color_var_t* colors);
 void pgx_vg_grad_set_accurate(PGX_VG_GRAD_HANDLE grad, int stops_count, const float* stops,
                               const pgx_color_var_t* colors);

@@ -3,7 +3,7 @@
 | | |
 |---|---|
 | Document type | Unofficial reference manual, written from measurements |
-| Revision | 2.11, 1 January 2027 |
+| Revision | 2.12, 1 January 2027 |
 | Reference device | STM32H7S7 on an STM32H7S78-DK board |
 | Second device | STM32U5G9 on an STM32U5G9J-DK2 board, core variant with vector unit, section 11 |
 | Core identification | IDREG `0x86362000`, CONFIG `0xf4010104`, CONFIGH `0x00000023` |
@@ -1325,7 +1325,11 @@ The library contains 24 image filters (`nema_blit_*`) that were found in none of
 - **`nema_blit_contrast_linear`** multiplies a sum that is already limited, which is too bright for ranges below 128, and writes beyond its array of 16 words for very small ranges (L). On a core with 16 program words it then also overwrites the resident words, and nothing is drawn correctly until the next initialisation (S).
 - **`nema_blit_median`, `nema_blit_sharpen_laplace`, `nema_blit_debayer`** also write to rows above the target (M). The last pass of `debayer` starts with DRAW_COLOR in r0, so its result depends on what was drawn before (L).
 - **Filled ellipses, circles and rounded rectangles of the build without vector unit** lack parts with the non-zero rule (M).
-- **Accurate gradients:** the entries between two colour stops that the GPU does not fill keep what was in the memory (L).
+- **Accurate gradients:** the entries between two colour stops that the GPU does not fill keep what was in the memory (L). If the first stop is not 0 or the last one not 1, the library reads beyond the end of both arrays (S).
+- **Gradients with unordered stops**, or without any stop in 0..1, become a grey ramp from black to white (S).
+- **Conical gradients:** the borders of the quadrants are cut to whole pixels, the centre is not. A centre between two pixels shows seams (S).
+- **Dashed strokes of a single point** draw a cap in the direction that the last dashed line has left (S).
+- **Text:** a UTF-8 sequence that is cut off at the end of a string makes the library read beyond that end. Kerning in vector fonts is 0.5 pixels too narrow for each pair (S).
 - **Failed initialisation.** If the ID check fails, the library treats all capability bits as 0 (L).
 
 ### B.3 Resident words
@@ -1350,7 +1354,7 @@ The library contains 24 image filters (`nema_blit_*`) that were found in none of
 Per shape the fill is drawn first, then the stroke. A file without the identifier is refused with error `0x8000`. Text needs a bound vector font.
 
 ### B.5 Parts of the library that were not executed
-Almost all functions were run in an emulator with many arguments. 80 % of the instructions of the Cortex-M33 PVG build and 81 % of those of the Cortex-M7 build were executed. The rest was searched for constants that did not occur before (S). It consists of error paths, text and memory functions, easing functions, combinations of path segments and programs for cores without a blend unit. All registers that it uses are listed in this manual: breakpoints (`0x080`, `0x08c`), debug registers (`0x2f0` to `0x2f8`), identification (`0x1ec`, `0x1f4`), initialisation (`0x0e8`, `0x0fc`). The only format that occurs nowhere else is the depth format `0x1d` (16 bits), which the two measured devices do not support. No further unknown bit was found.
+Almost all functions were run in an emulator with many arguments. 87 % of the instructions of the Cortex-M33 PVG build and 88 % of those of the Cortex-M7 build were executed. The rest was searched for constants that did not occur before (S). It consists of error paths, text and memory functions, easing functions, combinations of path segments and programs for cores without a blend unit. All registers that it uses are listed in this manual: breakpoints (`0x080`, `0x08c`), debug registers (`0x2f0` to `0x2f8`), identification (`0x1ec`, `0x1f4`), initialisation (`0x0e8`, `0x0fc`). The only format that occurs nowhere else is the depth format `0x1d` (16 bits), which the two measured devices do not support. No further unknown bit was found.
 
 ---
 
@@ -1386,6 +1390,7 @@ The scripts expect STM32CubeIDE 1.14 in `C:/ST` and a board connected through it
 ## Appendix D. Revision history
 | Revision | Date | Changes |
 |---|---|---|
+| 2.12 | 1 January 2027 | Defects with unusual gradients, dashes, text and conical gradients (B.2). Share of the library that was executed corrected (B.5) |
 | 2.11 | 1 January 2027 | Radial mode belongs to the texture that is read; the statement on strokes under a mask after a radial gradient was wrong and is gone (11.3, B.2). Writing A8 on the STM32H7S7 confirmed (M). Groups of counters (4.7). Defects of raster fonts, dashes and the contrast filter (B.2) |
 | 2.10 | 1 January 2027 | ROP bit 26: when the library writes it, and comparison with and without it (8.2). Published together with picogfx (12.1, 12.3, appendix C) |
 | 2.9 | 1 January 2027 | Found while the vendor's pictures were reproduced exactly: smooth edges depend on direction and on the shape before (7.3), origin of the gradient of lines (7.4), ROP bit 26 (8.2), A8 as target with blending (11.6), return from a list needs `0x00050000` (3.5), more defects of the image filters (B.2), search of the code that was never executed (B.5) |

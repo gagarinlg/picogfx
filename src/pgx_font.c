@@ -11,30 +11,31 @@
 
 static PGX_THREAD_LOCAL pgx_font_t* font;
 
-/* Next character of a UTF-8 string, 0 at the end. Invalid bytes are returned as they are, so Latin-1 text stays
-   legible. */
+/* Next character of a UTF-8 string, 0 at the end. As in the original library only the first byte decides how many bytes
+   belong to the character, and a byte that cannot be first counts without its highest bit. */
 int pgx_i_utf8(const char** s) {
     const uint8_t* p = (const uint8_t*)*s;
-    if (!*p)
-        return 0;
-
-    int n = *p >= 0xf0 && *p < 0xf8   ? 3
-            : *p >= 0xe0 && *p < 0xf0 ? 2
-            : *p >= 0xc2 && *p < 0xe0 ? 1
-                                      : 0,
-        c = n ? *p & (0x3f >> n) : *p;
-    for (int i = 1; i <= n; i++) {
-        if ((p[i] & 0xc0) != 0x80) {
-            *s += 1;
-            return *p;
-        }
-
-        c = c << 6 | (p[i] & 0x3f);
+    const uint32_t lead = *p;
+    if (lead < 0x80) {
+        *s += lead != 0;
+        return (int)lead;
     }
 
-    *s += 1 + n;
+    p++;
+    uint32_t c = lead & 0x7f;
+    if (lead >= 0xc0 && lead < 0xf8) {
+        int n = lead >= 0xf0 ? 3 : lead >= 0xe0 ? 2 : 1;
+        c = lead & (0x3fu >> n);
+        for (; n; n--) {
+            c <<= 6;
+            if (*p) /* the original reads beyond the end of a text that is cut off */
+                c |= *p++ & 0x3fu;
+        }
+    }
 
-    return c;
+    *s = (const char*)p;
+
+    return (int)(c <= ' ' ? c | PGX_I_NO_BREAK : c);
 }
 
 void pgx_bind_font(pgx_font_t* f) {
@@ -57,10 +58,12 @@ int pgx_font_get_x_advance(void) {
 
 /* ------------------------------------------------------------------ glyphs */
 static const pgx_glyph_t* find(int c, const pgx_font_range_t** range) {
+    const uint32_t code = PGX_I_CODE(c);
+
     for (const pgx_font_range_t* r = font->ranges; r && r->glyphs; r++)
-        if ((uint32_t)c >= r->first && (uint32_t)c <= r->last) {
+        if (code >= r->first && code <= r->last) {
             *range = r;
-            return &r->glyphs[(uint32_t)c - r->first];
+            return &r->glyphs[code - r->first];
         }
     return 0;
 }
@@ -71,7 +74,7 @@ PGX_INLINE int kerned(const pgx_glyph_t* g, int last) {
     int x = g->xAdvance;
     if (font->kern_pairs)
         for (int i = 0; i < g->kern_length; i++)
-            if (font->kern_pairs[g->kern_offset + (uint32_t)i].left == (uint32_t)last)
+            if (font->kern_pairs[g->kern_offset + (uint32_t)i].left == PGX_I_CODE(last))
                 x += font->kern_pairs[g->kern_offset + (uint32_t)i].x_offset;
 
     return x;
@@ -189,9 +192,6 @@ static line measure(const char* s, int x, int max_w, bool wrap) {
                 break;
             }
 
-            if (c == '\r')
-                continue;
-
             l.width += advance(c, last);
             last = c;
         }
@@ -213,10 +213,10 @@ static line measure(const char* s, int x, int max_w, bool wrap) {
         if (c != ' ')
             return l;
 
-        l.width += advance(' ', last);
+        l.width += font->xAdvance;
         l.spaces++;
         l.end = s;
-        last = ' ';
+        last = 0;
     }
 }
 
@@ -338,30 +338,30 @@ void pgx_print_to_position(const char* str, int* pos_x, int* pos_y, int x, int y
                 stretch = (float)free_x / (float)l.spaces;
         }
 
-        int last = 0;
+        int last = s > str ? s[-1] : 0; /* space or line feed */
         float before_space = 0;
-        while (s < l.end) {
+        while (s < l.end && px < (float)box.x1) {
             const int c = pgx_i_utf8(&s);
-            if (c == '\r')
+            const int left_of = last;
+            last = c;
+            if (c == ' ') { /* as wide as the font says, even if it has a glyph for it */
+                before_space = px;
+                px += (float)font->xAdvance + stretch;
                 continue;
+            }
 
             const pgx_font_range_t* r;
             const pgx_glyph_t* g = find(c, &r);
-            if (px >= (float)box.x1)
-                break;
             if (!g)
                 continue; /* takes no space here, although the width includes it */
 
-            const int a = kerned(g, last);
+            const int a = kerned(g, left_of);
             if (g->width) {
                 const int left = (int)px + a - g->xAdvance + g->xOffset;
                 draw(g->bitmapOffset, bitmap_end(r, g), g->width, left, baseline + g->yOffset, &box);
             }
 
-            if (c == ' ')
-                before_space = px;
-            px += (float)a + (c == ' ' ? stretch : 0);
-            last = c;
+            px += (float)a;
         }
 
         const float next_y = line_y + line_step;

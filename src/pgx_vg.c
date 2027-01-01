@@ -393,10 +393,11 @@ static bool walk(const pgx_v_shape* s, const sink* k) {
             p = e;
             break;
         default: {
-            if (!(d[0] >= 0) || d[0] > (float)(left - 1))
+            /* an odd count leaves out the last number, and a negative one is none, as in the original library */
+            const size_t n = d[0] >= 2 ? (size_t)d[0] / 2 : 0;
+            if (2 * n > left - 1)
                 return false;
 
-            size_t n = (size_t)d[0] / 2;
             used = 1 + 2 * n;
             for (size_t j = 0; j < n; j++) {
                 p = PT(1 + 2 * j);
@@ -407,11 +408,13 @@ static bool walk(const pgx_v_shape* s, const sink* k) {
 
             if (g == PGX_VG_PRIM_POLYGON) {
                 p = start;
-                if (goes_on)
+                open = goes_on || next == PGX_VG_PRIM_CLOSE;
+                if (open)
                     k->line(OUT(p));
-                else
+                else {
+                    more_parts = i + 1 < s->ns;
                     k->close();
-                open = goes_on;
+                }
             }
 
             break;
@@ -1185,16 +1188,14 @@ static void one_colour(int x0, int x1, const float* c) {
     fill_box(x0, 0, x1, 1, 0);
 }
 
-/* The colours from pixel x0 to x1. a at the position from, slope per pixel; the first pixel gets the colour at the
-   position at. */
-static void slope_box(int x0, int x1, const float* a, const float* slope, float from, int at) {
+/* The colours from pixel x0 to x1, a at the first one, slope per pixel */
+static void slope_box(int x0, int x1, const float* a, const float* slope) {
     uint32_t* w = pgx_i_room(24);
     if (!w)
         return;
 
     for (int c = 0; c < 4; c++) {
-        pgx_i_put(&w, PGX_REG_GRAD_START(c),
-                  (uint32_t)(int32_t)((a[c] + slope[c] * ((float)at - from)) * 65536 + 0.5f));
+        pgx_i_put(&w, PGX_REG_GRAD_START(c), (uint32_t)(int32_t)(a[c] * 65536 + 0.5f));
         pgx_i_put(&w, PGX_REG_GRAD_DX(c), (uint32_t)(int32_t)(slope[c] * 65536 + 0.5f));
         pgx_i_put(&w, PGX_REG_GRAD_DY(c), 0);
     }
@@ -1213,21 +1214,16 @@ static void colour_at(const pgx_v_grad* q, int i, int x, float* c) {
 }
 
 /* Each stop between two pixels: the pixel before it still belongs to the part before it, and nothing is calculated
-   beyond it. Unless the stops go exactly from 0 to 1, the original library makes the pixels at the stops, and parts of
-   one pixel, transparent and writes the last colour to the first one. It leaves out the pixels behind the last stop,
-   which keep what was in the table before. */
+   beyond it. */
 static void accurate_parts(const pgx_v_grad* q) {
     const int last = q->size - 1;
-    int x = 1;
-    const bool holes = !q->exact && (q->pos[0] != 0 || q->pos[q->n - 1] != 1);
-    static const float none[4] = {0, 0, 0, 0};
+    const bool exact = q->way == PGX_V_GRAD_EXACT;
+    int x = exact ? pgx_i_max(1, pgx_i_min(last, pgx_i_ceil(q->pos[0] * (float)last))) : 1;
     float c[4], slope[4];
 
-    if (q->exact)
-        x = pgx_i_max(1, pgx_i_min(last, pgx_i_ceil(q->pos[0] * (float)last)));
     one_colour(0, x, &q->col[0].r);
     for (int i = 0; i + 1 < q->n; i++) {
-        if (q->exact && !(q->pos[i + 1] > q->pos[i]))
+        if (exact && !(q->pos[i + 1] > q->pos[i]))
             continue;
 
         const float to = q->pos[i + 1] * (float)last;
@@ -1240,14 +1236,12 @@ static void accurate_parts(const pgx_v_grad* q) {
             for (int k = 0; k < 4; k++)
                 slope[k] = ((&q->col[i + 1].r)[k] - c[k]) / (to - (float)x);
             if (end == x + 1)
-                one_colour(x, end, !holes ? c : i == 0 && q->pos[0] * (float)last >= 1 ? &q->col[0].r : none);
+                one_colour(x, end, c);
             else
-                slope_box(x, end, c, slope, 0, 0);
+                slope_box(x, end, c, slope);
         }
 
-        if (holes) /* two stops in the first pixel of all leave the colour of the first one */
-            one_colour(end, end + 1, i == 0 && end == (int)(q->pos[0] * (float)last) ? &q->col[0].r : none);
-        else if (end < last) {
+        if (end < last) {
             colour_at(q, i, end, c);
             one_colour(end, end + 1, c);
         }
@@ -1255,38 +1249,113 @@ static void accurate_parts(const pgx_v_grad* q) {
         x = end + 1;
     }
 
-    if (holes)
-        one_colour(0, 1, &q->col[q->pos[q->n - 1] > 0 ? q->n - 1 : 0].r);
-    else
-        one_colour(pgx_i_min(x, last), last + 1, &q->col[q->n - 1].r);
+    one_colour(pgx_i_min(x, last), last + 1, &q->col[q->n - 1].r);
+}
+
+/* One pixel of raw_parts(), between the stops i and i + 1 */
+static void raw_pixel(const pgx_v_grad* q, int i, int x) {
+    const int n = q->n;
+    const float at = (float)x / (float)(q->size - 1);
+    if (x < 0 || x >= q->size)
+        return;
+
+    if (at <= q->pos[i]) {
+        one_colour(x, x + 1, &q->col[i].r);
+        return;
+    }
+
+    while (i < n - 1 && !(at >= q->pos[i] && at <= q->pos[i + 1]))
+        i++;
+    if (at >= q->pos[n - 1] || i == n - 1) {
+        one_colour(x, x + 1, &q->col[n - 1].r);
+        return;
+    }
+
+    float c[4];
+    colour_at(q, i, x, c);
+    one_colour(x, x + 1, c);
+}
+
+/* If the stops do not go from 0 to 1, the original library works with stops that it does not have. Hence pixels at the
+   stops are wrong, and those behind the last one keep what was in the table before. */
+static PGX_RARE void raw_parts(const pgx_v_grad* q) {
+    const int last = q->size - 1;
+    int x = 0;
+
+    one_colour(0, 1, &q->col[0].r);
+    for (int i = 0; i + 1 < q->n; i++) {
+        const float to = q->pos[i + 1] * (float)last;
+        const int before = x;
+        x = (int)to;
+        if (x == before)
+            continue;
+
+        if (x == before + 2)
+            raw_pixel(q, i, x - 1);
+        else if (x > before + 2) {
+            const int from = before + 1;
+            float c[4], slope[4];
+            colour_at(q, i, from, c);
+            for (int k = 0; k < 4; k++)
+                slope[k] = to == (float)from ? 0 : ((&q->col[i + 1].r)[k] - c[k]) / (to - (float)from);
+            slope_box(from, x, c, slope);
+        }
+
+        raw_pixel(q, i, x);
+    }
+}
+
+static PGX_RARE void grey_parts(const pgx_v_grad* q) {
+    static const float black[4] = {0, 0, 0, 255};
+    const float step = 255 / (float)q->size, slope[4] = {step, step, step, 0};
+    slope_box(0, q->size, black, slope);
+}
+
+/* The part between the stops i - 1 and i for quick_parts(): colour of its first pixel, slope per pixel. Only the first
+   stop can be below 0. */
+static void quick_part(const pgx_v_grad* q, int i, float* start, float* slope) {
+    const float *a = &q->col[i - 1].r, *b = &q->col[i].r, steps = (float)(q->size - 1);
+    const float from = q->pos[i - 1] * steps, length = q->pos[i] * steps - from;
+    const float skip = (float)(from < 0 ? (int)(from + 0.5f) : pgx_i_ceil(from)) - from;
+
+    for (int c = 0; c < 4; c++) {
+        slope[c] = (b[c] - a[c]) / length;
+        start[c] = a[c] + slope[c] * skip;
+    }
 }
 
 static void quick_parts(const pgx_v_grad* q) {
     static const float none[4] = {0, 0, 0, 0};
-    const float n = (float)q->size, steps = (float)(q->size - 1);
+    const float n = (float)q->size;
+    const float* left = &q->col[0].r;
+    float start[4], slope[4];
     int x = 0;
 
-    for (int i = 0; i <= q->n; i++) { /* before the first stop, between two, behind the last */
+    /* before the first stop, between two, behind the last; a single stop at the start is only written to both ends */
+    for (int i = q->way == PGX_V_GRAD_ENDS ? 2 : 0; i <= q->n; i++) {
         const int end = i == q->n ? q->size : pgx_i_min(q->size, (int)(q->pos[i] * n));
         if (end <= x)
             continue;
 
-        const float* a = &q->col[i ? i - 1 : 0].r;
         if (i == 0 || i == q->n)
-            slope_box(x, end, a, none, 0, 0);
+            slope_box(x, end, &q->col[i ? i - 1 : 0].r, none);
         else {
-            const float *b = &q->col[i].r, from = q->pos[i - 1] * steps, length = q->pos[i] * steps - from;
-            float slope[4];
-            for (int c = 0; c < 4; c++)
-                slope[c] = (b[c] - a[c]) / length;
-            slope_box(x, end, a, slope, from, pgx_i_ceil(from));
+            quick_part(q, i, start, slope);
+            slope_box(q->pos[i - 1] < 0 ? (int)(q->pos[i - 1] * n) : x, end, start, slope);
         }
 
         x = end;
     }
 
     /* The original library leaves everything before the start transparent if the second stop is at 0, too. */
-    one_colour(0, 1, q->n > 1 && q->pos[1] == 0 ? none : &q->col[0].r);
+    if (q->pos[0] == 0 && (q->n == 1 || q->pos[1] == 0))
+        left = none;
+    else if (q->pos[0] < 0 && q->n > 1) {
+        quick_part(q, 1, start, slope);
+        left = start;
+    }
+
+    one_colour(0, 1, left);
     one_colour(q->size - 1, q->size, &q->col[q->n - 1].r);
 }
 
@@ -1326,8 +1395,12 @@ static PGX_RARE bool table(pgx_v_grad* q, bool lookups) {
     pgx_i_clip(0, 0, q->size, 1);
     pgx_i_set(PGX_REG_ROP, 1);
     pgx_i_code(CODE(pgx_i_program(&out, 1)));
-    if (q->accurate)
+    if (q->way == PGX_V_GRAD_ACCURATE || q->way == PGX_V_GRAD_EXACT)
         accurate_parts(q);
+    else if (q->way == PGX_V_GRAD_RAW)
+        raw_parts(q);
+    else if (q->way == PGX_V_GRAD_GREY)
+        grey_parts(q);
     else
         quick_parts(q);
     if (lookups)
@@ -1461,6 +1534,9 @@ static bool opaque(const pgx_v_paint* q, float alpha) {
     if (q->type != PGX_VG_PAINT_GRAD_LINEAR && (q->wrap & PGX_TEX_MIRROR) == PGX_TEX_BORDER)
         return false;
 
+    if (q->grad->way == PGX_V_GRAD_ENDS)
+        return false;
+
     for (int i = 0; i < q->grad->n; i++)
         if (q->grad->col[i].a < 254.5f)
             return false;
@@ -1570,7 +1646,7 @@ static bool paint(const pgx_v_paint* q, const float* m, float alpha, painting* p
                 t[2] = n - 0.5f; /* no length: the last colour, as in SVG */
         } else if (pgx_i_dev.radial) {
             x = (pgx_i_tex){x.base, PGX_RGBA8888, q->wrap | PGX_FILTER_BL | PGX_TEX_RADIAL, 1, c->size, 4};
-            if (q->g[2] != 0 && q->g[3] != 0) {
+            if (fabsf(q->g[2]) > 1e-5f && fabsf(q->g[3]) > 1e-5f) { /* otherwise only the last colour */
                 t[0] = -n / q->g[2];
                 t[2] = -t[0] * q->g[0];
                 t[4] = -n / q->g[3];
@@ -1858,9 +1934,8 @@ static void draw_quadrants(const pgx_v_paint* q, void (*part)(void)) {
     const float cx = q->g[0], cy = q->g[1];
     const int w = (pgx_v.w + 3) & ~3, h = (pgx_v.h + 3) & ~3;
     const int x = pgx_i_max(0, (int)cx), y = pgx_i_max(0, (int)cy);
-    const int left = pgx_i_max(0, pgx_i_round(cx)), above = pgx_i_max(0, pgx_i_round(cy));
     const int right = (int)cx + pgx_i_round((float)w - cx), below = (int)cy + pgx_i_round((float)h - cy);
-    const int area[4][4] = {{x, y, right, below}, {0, y, left, below}, {0, 0, left, above}, {x, 0, right, above}};
+    const int area[4][4] = {{x, y, right, below}, {0, y, x, below}, {0, 0, x, y}, {x, 0, right, y}};
 
     for (int i = 0; i < 4; i++) {
         const int *r = area[i], x0 = pgx_i_max(r[0], g.clip[0]), y0 = pgx_i_max(r[1], g.clip[1]);
@@ -2537,6 +2612,7 @@ static PGX_THREAD_LOCAL struct pen_s {
     float h;       /* half the width */
     bool thin;     /* lines of one pixel */
     bool drew;     /* there was more than a move */
+    bool stays;    /* the last point was the one before again */
     float hx, hy;  /* half the width along x and y; only different for shapes */
     bool placed;   /* points are transformed before curves are divided */
     bool outline;  /* of a shape: its curves and lines meet without corners */
@@ -2560,20 +2636,25 @@ PGX_INLINE point right_of(point p, point n) {
     return (point){p.x + n.y, p.y - n.x};
 }
 
+/* The vector unit rounds the corners itself, for negative ones differently from pgx_i_poly(). */
+static void float_piece(const point* v, int n, uint32_t cmd) {
+    uint32_t* w = pgx_i_room(18);
+    if (!w)
+        return;
+
+    for (int i = 0; i < n; i++)
+        w = float_vertex(w, i, v[i]);
+    w[0] = PGX_CMD_HOLD | PGX_REG_DRAW_CMD;
+    w[1] = cmd;
+    pgx_i_end(w + 2);
+}
+
 /* corners in the coordinates of the path */
 static void piece(const point* v, int n, uint32_t smooth) {
     const uint32_t cmd = (n == 4 ? PGX_DRAW_QUAD : PGX_DRAW_TRIANGLE) | (g.aa & smooth);
 
     if (g.quick) {
-        uint32_t* w = pgx_i_room(18);
-        if (!w)
-            return;
-
-        for (int i = 0; i < n; i++)
-            w = float_vertex(w, i, v[i]);
-        w[0] = PGX_CMD_HOLD | PGX_REG_DRAW_CMD;
-        w[1] = cmd;
-        pgx_i_end(w + 2);
+        float_piece(v, n, cmd);
         return;
     }
 
@@ -2621,7 +2702,12 @@ static void place(float* q, int n, uint32_t smooth) {
         return;
 
     if (w == SEEN) {
-        pgx_i_poly(q, n, (n == 4 ? PGX_DRAW_QUAD : PGX_DRAW_TRIANGLE) | smooth);
+        const uint32_t cmd = (n == 4 ? PGX_DRAW_QUAD : PGX_DRAW_TRIANGLE) | smooth;
+        if (pgx_i_dev.vg)
+            float_piece((const point*)q, n, cmd);
+        else
+            pgx_i_poly(q, n, cmd);
+
         return;
     }
 
@@ -2885,8 +2971,16 @@ static bool store(point p, bool smooth) {
         return false;
 
     float* q = &pgx_v.pts[3 * pgx_v.npts];
-    if (pgx_v.npts && q[-3] == p.x && q[-2] == p.y)
-        return true;
+    if (pgx_v.npts) { /* less than 1/300 is no line for the original library */
+        const float dx = p.x - q[-3], dy = p.y - q[-2];
+        pen.stays = dx * dx + dy * dy <= 1e-5f;
+        if (pen.stays) {
+            q[-3] = p.x;
+            q[-2] = p.y;
+            return true;
+        }
+    } else
+        pen.stays = false;
 
     pgx_v.npts++;
     q[0] = p.x;
@@ -3002,28 +3096,20 @@ static void whole_part(int n, bool closed) /* n points; closed: the last one is 
     if (closed)
         return;
 
+    /* After a line without length the end has the direction that a point has, as in the original library. */
+    if (pen.stays)
+        before.n = (point){pen.h, 0};
     cap(first.a, &first, false, pgx_v.cap0);
     cap(before.b, &before, true, pgx_v.cap1);
 }
 
 /* ---- thin lines */
-static void thin_piece(const point* v, int n, uint32_t cmd) {
-    uint32_t* w = pgx_i_room(18);
-    if (!w)
-        return;
-
-    for (int i = 0; i < n; i++)
-        w = float_vertex(w, i, v[i]);
-    w[0] = PGX_CMD_HOLD | PGX_REG_DRAW_CMD;
-    w[1] = cmd | g.aa;
-    pgx_i_end(w + 2);
-}
 
 /* Without vector unit a dash of one pixel is a quad whose ends lie across the diagonal of a pixel. */
 static void thin_dash(const segment_t* s, uint32_t ends) {
     if (g.quick) {
         const point v[2] = {s->a, s->b};
-        thin_piece(v, 2, PGX_DRAW_THIN_LINE);
+        float_piece(v, 2, PGX_DRAW_THIN_LINE | g.aa);
         return;
     }
 
@@ -3268,8 +3354,9 @@ static void stroke_part(bool closed) {
     }
 
     if (n == 1) { /* a point: only its caps */
+        /* With dashes the original library draws one cap in the direction of whatever dash it drew last. */
         pgx_v.npts = 0;
-        if (pen.thin)
+        if (pen.thin || dash.total > 0)
             return;
 
         const point p = stored(0);
@@ -3285,7 +3372,7 @@ static void stroke_part(bool closed) {
             if (!store(a, false))
                 return;
 
-            n++;
+            n = pgx_v.npts; /* not one more if it is almost the same point */
         }
     }
 
@@ -3501,7 +3588,7 @@ static void thin_to(point p) {
     const point from = g.p;
     g.p = p;
     if (!thin_quads()) {
-        thin_piece((const point[2]){from, p}, 2, PGX_DRAW_THIN_LINE);
+        float_piece((const point[2]){from, p}, 2, PGX_DRAW_THIN_LINE | g.aa);
         return;
     }
 
@@ -3524,7 +3611,7 @@ static void thin_quad(point a, point e) {
     a = thin_place(a);
     e = thin_place(e);
     const point v[3] = {g.p, a, e};
-    thin_piece(v, 3, PGX_DRAW_THIN_QUADRATIC);
+    float_piece(v, 3, PGX_DRAW_THIN_QUADRATIC | g.aa);
     g.p = e;
 }
 
@@ -3533,7 +3620,7 @@ static void thin_cubic(point a, point b, point e) {
     b = thin_place(b);
     e = thin_place(e);
     const point v[4] = {g.p, a, b, e};
-    thin_piece(v, 4, PGX_DRAW_THIN_CUBIC);
+    float_piece(v, 4, PGX_DRAW_THIN_CUBIC | g.aa);
     g.p = e;
 }
 
@@ -4048,8 +4135,8 @@ uint32_t pgx_vg_draw_path(PGX_VG_PATH_HANDLE path, PGX_VG_PAINT_HANDLE paint_) {
     float m[9];
     if (!p || !paint_)
         return pgx_v_error(PGX_VG_ERR_BAD_HANDLE);
-    if (!p->s.ns)
-        return 0;
+    if (!p->s.ns || !p->s.nd) /* the original library has no name for this either */
+        return pgx_v_error(PGX_VG_ERR_INVALID_VERTEX_DATA | (p->s.ns ? 0 : PGX_VG_ERR_DRAW_OUT_OF_BOUNDS));
 
     pgx_v_total(p->m, m);
     if (pgx_v.perspective && m[8] > 0 && m[8] != 1) {
@@ -4776,7 +4863,7 @@ void pgx_vg_path_set_shape_and_bbox(PGX_VG_PATH_HANDLE path, const size_t ns, co
         p->box[1] = bbox[1];
         p->box[2] = bbox[2];
         p->box[3] = bbox[3];
-    } else if (!pgx_v_bounds(&p->s, p->box))
+    } else if (!pgx_v_bounds(&p->s, p->box) && nd) /* without data that is an error when it is drawn */
         pgx_v_error(PGX_VG_ERR_INVALID_VERTEX_DATA);
 }
 
@@ -4992,6 +5079,60 @@ static PGX_RARE void table_before(pgx_v_grad* q) {
     leave();
 }
 
+/* The original library uses the stops between 0 and 1. If one is smaller than the one before, whether used or not, or
+   if none is left, the gradient goes from black to white. */
+static void take_stops(pgx_v_grad* q, int n, const float* stops, const pgx_color_var_t* colors, bool accurate) {
+    static const pgx_color_var_t black = {0, 0, 0, 255}, white = {255, 255, 255, 255}, none = {0, 0, 0, 0};
+    int used = 0;
+    for (int i = 0; i < n; i++) {
+        if (i && stops[i] < stops[i - 1]) {
+            used = 0;
+            break;
+        }
+
+        if (stops[i] >= 0 && stops[i] <= 1) {
+            /* If the first one is at 0, it starts with the first of all, even if that is below 0. */
+            const int from = used || stops[i] > 0 ? i : 0;
+            q->pos[used] = stops[from];
+            q->col[used++] = colors[from];
+        }
+    }
+
+    q->n = used;
+    if (!used) {
+        q->n = 2;
+        q->col[0] = black;
+        q->col[1] = white;
+        q->way = PGX_V_GRAD_GREY;
+    } else if (!accurate) {
+        q->way = used == 1 && q->pos[0] <= 0 ? PGX_V_GRAD_ENDS : PGX_V_GRAD_QUICK;
+    } else if (stops[0] == 0 && stops[n - 1] == 1) {
+        q->way = PGX_V_GRAD_ACCURATE;
+    } else {
+        /* It counts a start and an end that are missing, but then it takes the stops as they are given. What it finds
+           behind them is unknown, here it is 0. */
+        q->n += (q->pos[0] > 0) + (q->pos[used - 1] < 1);
+        q->way = PGX_V_GRAD_RAW;
+        for (int i = 0; i < q->n; i++) {
+            q->pos[i] = i < n ? stops[i] : 0;
+            q->col[i] = i < n ? colors[i] : none;
+        }
+    }
+}
+
+/* any stops, none below the one before */
+static void take_all_stops(pgx_v_grad* q, int n, const float* stops, const pgx_color_var_t* colors) {
+    float low = 0;
+    for (int i = 0; i < n; i++) {
+        low = pgx_i_minf(1, pgx_i_maxf(low, stops[i]));
+        q->pos[i] = low;
+        q->col[i] = colors[i];
+    }
+
+    q->n = n;
+    q->way = PGX_V_GRAD_EXACT;
+}
+
 static void set_stops(pgx_v_grad* q, int n, const float* stops, const pgx_color_var_t* colors, bool accurate,
                       bool exact) {
     if (!q) {
@@ -5004,20 +5145,15 @@ static void set_stops(pgx_v_grad* q, int n, const float* stops, const pgx_color_
         return;
     }
 
-    if (accurate && !exact && (stops[0] != 0 || stops[n - 1] != 1))
+    if (!exact && (accurate ? stops[0] != 0 || stops[n - 1] != 1 : stops[0] <= 0 && (n == 1 || stops[n - 1] > 1)))
         table_before(q);
 
-    float low = 0;
-    for (int i = 0; i < n; i++) {
-        low = pgx_i_minf(1, pgx_i_maxf(low, stops[i])); /* not below the one before */
-        q->pos[i] = low;
-        q->col[i] = colors[i];
-    }
+    if (exact)
+        take_all_stops(q, n, stops, colors);
+    else
+        take_stops(q, n, stops, colors, accurate);
 
-    q->n = n;
     q->size = pgx_v.grad_size ? pgx_v.grad_size : (int)PGX_VG_GRAD_QUALITY_FASTER;
-    q->accurate = accurate;
-    q->exact = exact;
     q->changed = true;
 }
 

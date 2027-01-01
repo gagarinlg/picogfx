@@ -165,7 +165,10 @@ void pgx_i_tri_corner(int i, float x, float y, uint32_t aa); /* the last triangl
 float pgx_i_sin_r(float r);                                  /* exact */
 float pgx_i_cos_r(float r);
 int pgx_i_utf8(const char** s); /* next character, 0 at the end */
-void* pgx_i_alloc(size_t n);    /* zeroed */
+/* This bit marks an unusual code of a control character or space: it is looked up in the font, but ends no word. */
+#define PGX_I_NO_BREAK 0x40000000u
+#define PGX_I_CODE(c)  ((uint32_t)(c) & ~PGX_I_NO_BREAK)
+void* pgx_i_alloc(size_t n); /* zeroed */
 
 /* --- program words, HARDWARE.md 5.2 to 5.5 */
 #define LO_IDLE            0x000c0000u

@@ -58,9 +58,11 @@ int pgx_vg_get_ascender_pt(void) {
 
 /* ------------------------------------------------------------------ characters, in font units */
 static const pgx_vg_glyph_t* find(int c) {
+    const uint32_t code = PGX_I_CODE(c);
+
     for (const pgx_vg_font_range_t* r = pgx_v.font->ranges; r && r->glyphs; r++)
-        if ((uint32_t)c >= r->first && (uint32_t)c <= r->last)
-            return &r->glyphs[(uint32_t)c - r->first];
+        if (code >= r->first && code <= r->last)
+            return &r->glyphs[code - r->first];
     return 0;
 }
 
@@ -68,19 +70,26 @@ static const pgx_vg_kern_pair_t* pair(const pgx_vg_glyph_t* g, int last) {
     const pgx_vg_kern_pair_t* k = pgx_v.font->kern_pairs;
     if (k && last)
         for (int i = 0; i < g->kern_length; i++)
-            if (k[g->kern_offset + (uint32_t)i].left == (uint32_t)last)
+            if (k[g->kern_offset + (uint32_t)i].left == PGX_I_CODE(last))
                 return &k[g->kern_offset + (uint32_t)i];
     return 0;
 }
 
-static float kerning(const pgx_vg_glyph_t* g, int last) {
-    const pgx_vg_kern_pair_t* k = pair(g, last);
-    return k ? k->x_offset : 0;
+/* Kerning takes half a pixel more than the font says, as in the original library. */
+static float kerning(const pgx_vg_kern_pair_t* p) {
+    return pgx_v.font_scale * p->x_offset - 0.5f;
 }
 
-static float advance(int c, int last) {
+/* width of a text with one more character; kerning is added on its own, so that the sum rounds like in the original */
+static float add_width(float x, int c, int last) {
     const pgx_vg_glyph_t* g = find(c);
-    return g ? g->xAdvance + kerning(g, last) : pgx_v.font->xAdvance;
+    if (!g)
+        return x + pgx_v.font_scale * pgx_v.font->xAdvance;
+
+    x += pgx_v.font_scale * g->xAdvance;
+    const pgx_vg_kern_pair_t* p = pair(g, last);
+
+    return p ? x + kerning(p) : x;
 }
 
 static pgx_v_shape shape(const pgx_vg_glyph_t* g, float k, float x, float y) {
@@ -94,21 +103,18 @@ static pgx_v_shape shape(const pgx_vg_glyph_t* g, float k, float x, float y) {
                          y};
 }
 
-/* box of a glyph whose origin is at x, y; false = nothing to draw */
+/* Box of a glyph whose origin is at x, y; false = nothing to draw. It is the one in the font even if that one is empty,
+   as in the original library: then of a filled letter only the pixels at its origin are drawn. */
 static bool glyph_box(const pgx_vg_glyph_t* g, float k, float x, float y, float b[4]) {
     if (!g || !g->segment_length)
         return false;
-    if (g->bbox_xmax > g->bbox_xmin && g->bbox_ymax > g->bbox_ymin) {
-        b[0] = x + k * (float)g->bbox_xmin;
-        b[1] = y - k * (float)g->bbox_ymax;
-        b[2] = x + k * (float)g->bbox_xmax;
-        b[3] = y - k * (float)g->bbox_ymin;
-        return true;
-    }
 
-    pgx_v_shape s = shape(g, k, x, y);
+    b[0] = x + k * (float)g->bbox_xmin;
+    b[1] = y - k * (float)g->bbox_ymax;
+    b[2] = x + k * (float)g->bbox_xmax;
+    b[3] = y - k * (float)g->bbox_ymin;
 
-    return pgx_v_bounds(&s, b) && b[0] <= b[2];
+    return true;
 }
 
 /* ------------------------------------------------------------------ lines. All lengths in pixels before the matrix */
@@ -116,21 +122,21 @@ typedef struct line_s {
     const char *end, *next; /* behind its last character, spaces included; the next line or 0 */
     float width;            /* with these spaces */
     int gaps;               /* parts of the free space when it is justified */
+    bool character;         /* from pgx_vg_print_char(), which draws lines like those of any path */
 } line_t;
 
 /* A line ends before the first word that does not fit. Where several spaces follow each other there are empty words
    between them. The first word is never too long. Like in the original library, a character that the font does not have
    counts here with the width of the font. */
 static line_t measure(const char* s, float max_w, bool wrap) {
-    line_t l = {s, 0, 0, *s == ' '};
-    int last = 0;
+    line_t l = {s, 0, 0, *s == ' ', false};
     float x = 0;
 
     for (bool first = true;; first = false) {
-        int c;
+        int c, last = 0;
         float word = 0; /* on its own, so that the sum rounds like in the original library */
         while (c = pgx_i_utf8(&s), c && c != '\n' && c != ' ') {
-            word += advance(c, last) * pgx_v.font_scale;
+            word = add_width(word, c, last);
             last = c;
         }
 
@@ -150,8 +156,7 @@ static line_t measure(const char* s, float max_w, bool wrap) {
             return l;
         }
 
-        x += advance(c, last) * pgx_v.font_scale;
-        last = c;
+        x += pgx_v.font->xAdvance * pgx_v.font_scale; /* even if the font has a glyph for it */
         l.width = x;
         l.gaps++;
     }
@@ -181,11 +186,7 @@ int pgx_vg_string_get_bbox(const char* str, float* w, float* h, float max_w, uin
             int c, last = 0;
             float x = 0; /* on its own, so that the sum rounds like in the original library */
             while (c = pgx_i_utf8(&s), c && c != '\n' && c != ' ') {
-                const pgx_vg_glyph_t* g = find(c);
-                x += k * (g ? g->xAdvance : f->xAdvance);
-                const pgx_vg_kern_pair_t* p = g ? pair(g, last) : 0;
-                if (p)
-                    x += k * p->x_offset - 0.5f;
+                x = add_width(x, c, last);
                 last = c;
                 at = s;
             }
@@ -238,20 +239,27 @@ static void place_letter(letter_t* l, const float* m, float k, float x, float y)
 }
 
 /* The next letter that has an outline. Characters that the font does not have take no room here, except a space. */
-static const pgx_vg_glyph_t* next_glyph(cursor_t* at, const char* end, float space, float* x) {
+static const pgx_vg_glyph_t* next_glyph(cursor_t* at, const char* end, float space, float limit, float* x) {
     const float k = pgx_v.font_scale;
 
-    while (at->s < end) {
-        const int c = pgx_i_utf8(&at->s);
-        const pgx_vg_glyph_t* g = find(c);
-        const float kern = g ? kerning(g, at->last) * k : 0;
-        *x = at->x + kern;
-        float width = g ? (g->xAdvance + kerning(g, at->last)) * k : c == ' ' ? pgx_v.font->xAdvance * k : 0;
-        if (c == ' ')
-            width += space;
-        at->x += width;
+    while (at->s < end && at->x < limit) {
+        const int c = pgx_i_utf8(&at->s), last = at->last;
         at->last = c;
-        if (g && g->segment_length)
+        if (c == ' ') {
+            at->x += space;
+            continue;
+        }
+
+        const pgx_vg_glyph_t* g = find(c);
+        if (!g)
+            continue;
+
+        const pgx_vg_kern_pair_t* p = pair(g, last);
+        if (p)
+            at->x += kerning(p);
+        *x = at->x;
+        at->x += g->xAdvance * k;
+        if (g->segment_length)
             return g;
     }
 
@@ -260,8 +268,8 @@ static const pgx_vg_glyph_t* next_glyph(cursor_t* at, const char* end, float spa
 
 /* Neighbours share the stencil as long as the smooth edges of both do not touch the same pixels, where they would be
    mixed twice, and as long as the gap between them has few pixels. */
-static void draw_line(const line_t* l, const char* s, float x, float y, float space, float limit, const float* m,
-                      const pgx_v_paint* q) {
+static void draw_line(const line_t* l, const char* s, int before, float x, float y, float space, float limit,
+                      const float* m, const pgx_v_paint* q) {
     enum gap_e {
         GAP = 500
     }; /* pixels that take as long as painting another part */
@@ -272,24 +280,27 @@ static void draw_line(const line_t* l, const char* s, float x, float y, float sp
     const bool lines = pgx_v.rule == PGX_VG_STROKE;
     const bool single = lines || (q->locked && q->type != PGX_VG_PAINT_COLOR); /* the paint moves with every letter */
 
-    cursor_t at = {s, x, 0};
-    const pgx_vg_glyph_t* g = next_glyph(&at, l->end, space, &x);
+    cursor_t at = {s, x, before};
+    const pgx_vg_glyph_t* g = next_glyph(&at, l->end, space, limit, &x);
     while (g && x < limit) {
         cursor_t from = at;
         const pgx_vg_glyph_t* first = g;
         const float start = x;
         float box[4], b[4];
         int count = 0;
+        bool empty = false; /* such a letter is painted alone */
 
         /* which letters can be painted together? */
-        for (; g && x < limit; g = next_glyph(&at, l->end, space, &x)) {
+        for (; g && x < limit; g = next_glyph(&at, l->end, space, limit, &x)) {
             if (!glyph_box(g, k, x, y, b))
                 continue;
             if (!count) {
                 for (int i = 0; i < 4; i++)
                     box[i] = b[i];
+                empty = g->bbox_xmin == g->bbox_xmax;
             } else {
-                if (single || b[0] - box[2] < narrowest || b[0] - box[2] > widest)
+                if (single || empty || g->bbox_xmin == g->bbox_xmax || b[0] - box[2] < narrowest
+                    || b[0] - box[2] > widest)
                     break;
 
                 box[1] = pgx_i_minf(box[1], b[1]);
@@ -306,7 +317,8 @@ static void draw_line(const line_t* l, const char* s, float x, float y, float sp
         letter_t one;
         float at_x = start;
         const bool open = !lines && pgx_v_begin(box, m, 0, q, pgx_v.rule);
-        for (const pgx_vg_glyph_t* n = first; count && (open || lines); n = next_glyph(&from, l->end, space, &at_x)) {
+        for (const pgx_vg_glyph_t* n = first; count && (open || lines);
+             n = next_glyph(&from, l->end, space, limit, &at_x)) {
             if (!glyph_box(n, 1, 0, 0, b))
                 continue;
 
@@ -322,9 +334,9 @@ static void draw_line(const line_t* l, const char* s, float x, float y, float sp
                 /* The corners of letters are never round in the original library, and pointed only with the vector
                    unit. */
                 const uint8_t join = pgx_v.join;
-                if (join != PGX_VG_JOIN_MITER || !pgx_i_dev.vg)
+                if (!l->character && (join != PGX_VG_JOIN_MITER || !pgx_i_dev.vg))
                     pgx_v.join = PGX_VG_JOIN_BEVEL;
-                pgx_v.lettering = true;
+                pgx_v.lettering = !l->character;
                 pgx_v_draw(&one.shape, one.box, one.m, q, PGX_VG_STROKE);
                 pgx_v.lettering = false;
                 pgx_v.join = join;
@@ -347,7 +359,7 @@ void pgx_v_text(const pgx_v_paint* q, const char* str, float x, float y, const f
         return;
 
     const line_t l = measure(str, 0, false);
-    draw_line(&l, str, x, y, 0, 1e30f, m, q);
+    draw_line(&l, str, 0, x, y, pgx_v.font->xAdvance * pgx_v.font_scale, 1e30f, m, q);
 }
 
 void pgx_vg_print(PGX_VG_PAINT_HANDLE paint, const char* str, float x, float y, float w, float h, uint32_t align,
@@ -392,7 +404,8 @@ void pgx_vg_print(PGX_VG_PAINT_HANDLE paint, const char* str, float x, float y, 
     for (; s && base < y + h; base += step) {
         const line_t l = measure(s, w, wrap);
         const float rest = w - l.width;
-        float left = x, space = 0;
+        const float blank = pgx_v.font->xAdvance * pgx_v.font_scale;
+        float left = x, space = blank;
         switch (align & PGX_VG_ALIGNX_MASK) {
         case PGX_VG_ALIGNX_RIGHT:
             left = x + w - l.width;
@@ -402,13 +415,13 @@ void pgx_vg_print(PGX_VG_PAINT_HANDLE paint, const char* str, float x, float y, 
             break;
         case PGX_VG_ALIGNX_JUSTIFY:
             if (l.gaps > 0 && rest > 0)
-                space = rest / (float)l.gaps;
+                space = pgx_i_maxf(blank, rest / (float)l.gaps + blank);
             break;
         default:
             break;
         }
 
-        draw_line(&l, s, left, base, space, x + w, t, paint);
+        draw_line(&l, s, s > str ? s[-1] : 0, left, base, space, x + w, t, paint);
         s = l.next;
     }
 }
@@ -422,17 +435,18 @@ float pgx_vg_print_char(PGX_VG_PAINT_HANDLE paint, char ch, float x, float y, pg
     if (!ready())
         return 0;
 
-    const char s[2] = {ch, 0};
-    const float a = advance((uint8_t)ch, 0) * pgx_v.font_scale;
-    const line_t l = {s + 1, 0, a, 0};
+    /* in two bytes, as a byte above 127 would not stand for itself */
+    const char s[3] = {(char)(0xc0 | (uint8_t)ch >> 6), (char)(0x80 | (ch & 0x3f)), 0};
+    const float a = ch == ' ' ? pgx_v.font->xAdvance * pgx_v.font_scale : add_width(0, (uint8_t)ch, 0);
+    const line_t l = {s + 2, 0, a, 0, true};
     float t[9];
     pgx_v_total(m ? &m[0][0] : 0, t);
     if (orientation & PGX_VG_CHAR_RTL)
         x -= a;
     if (orientation & PGX_VG_CHAR_BTT)
         y -= pgx_v.font->size * pgx_v.font_scale;
-    if (ch)
-        draw_line(&l, s, x, y, 0, 1e30f, t, paint);
+    if (ch && ch != ' ')
+        draw_line(&l, s, 0, x, y, 0, 1e30f, t, paint);
 
     return a;
 }

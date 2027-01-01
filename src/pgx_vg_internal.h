@@ -8,18 +8,27 @@
 
 #define PGX_V_GRAD_MOST 2048 /* colours in the table of a gradient */
 
+/* How the table of a gradient is drawn */
+typedef enum pgx_v_grad_way_e {
+    PGX_V_GRAD_QUICK,
+    PGX_V_GRAD_ACCURATE, /* stops from 0 to 1 */
+    PGX_V_GRAD_RAW,      /* accurate, with other stops */
+    PGX_V_GRAD_EXACT,    /* pgx_vg_grad_set_exact(): any stops, no holes */
+    PGX_V_GRAD_GREY,     /* from black to white, for stops in the wrong order */
+    PGX_V_GRAD_ENDS      /* quick, with a single stop at 0 */
+} pgx_v_grad_way;
+
 typedef struct pgx_v_grad_s {
     int n;
-    float pos[PGX_VG_PAINT_MAX_GRAD_STOPS];
-    pgx_color_var_t col[PGX_VG_PAINT_MAX_GRAD_STOPS];
+    float pos[PGX_VG_PAINT_MAX_GRAD_STOPS + 2]; /* PGX_V_GRAD_RAW needs two more */
+    pgx_color_var_t col[PGX_VG_PAINT_MAX_GRAD_STOPS + 2];
     pgx_buffer_t bos[4]; /* for up to 64, 256, 1024 and PGX_V_GRAD_MOST colours, as needed */
     pgx_buffer_t bo;     /* the one in use: size colours, then 256 colours in the order for lookups by index */
     int size;            /* number of colours in the table */
-    bool accurate;       /* set by pgx_vg_grad_set_accurate() */
-    bool exact;          /* set by pgx_vg_grad_set_exact(): any stops */
-    bool lookups;        /* the second table is there */
-    bool changed;        /* the colours in bo are out of date */
-    uint32_t epoch;      /* pgx_i.epoch when they were drawn */
+    pgx_v_grad_way way;
+    bool lookups;   /* the second table is there */
+    bool changed;   /* the colours in bo are out of date */
+    uint32_t epoch; /* pgx_i.epoch when they were drawn */
 } pgx_v_grad;
 
 typedef struct pgx_v_paint_s {
