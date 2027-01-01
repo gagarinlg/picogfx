@@ -17,7 +17,7 @@ extern uint8_t test_mem[];      /* frame buffer, sources */
 #ifndef TESTMEM
 #define TESTMEM 0x40000
 #endif
-typedef struct { const char *name; void (*run)(void); int tolerance; } test_case;
+typedef struct test_case_s { const char *name; void (*run)(void); int tolerance; } test_case;
 extern const test_case test_cases[];
 void test_reset(void);          /* fill the memory, bind the target */
 #endif

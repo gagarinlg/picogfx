@@ -1,0 +1,6 @@
+include/pgx_nema_names.h
+src/pgx_filter_code.h
+src/pgx_shader_blur.h
+test/tsvg_data.h
+compat/*
+build/*

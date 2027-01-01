@@ -66,7 +66,7 @@ float pgx_sqrt(float x)
 {
     if (x == 0) return 0;
 
-    union { float f; uint32_t u; } guess = { x };
+    union bits_u { float f; uint32_t u; } guess = { x };
     guess.u = 0x5f3759dfu - (guess.u >> 1);
     const float y = guess.f;
 
@@ -77,7 +77,7 @@ float pgx_sqrt(float x)
 /* Works on the bits, which are roughly the logarithm: up to 7 % off for powers of 2, 20 % for others. powf() is the exact one. */
 float pgx_pow(float x, float y)
 {
-    union { float f; int32_t i; } v = { x };
+    union signed_bits_u { float f; int32_t i; } v = { x };
     v.i = (int32_t)(y * (float)(v.i - 1065307417) + 1065307417.0f);
 
     return v.f;

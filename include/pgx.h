@@ -178,7 +178,7 @@ int            pgx_cl_almost_full(pgx_cmdlist_t *cl);
 int            pgx_cl_enough_space(int cmd_no);         /* 0 = fits, negative = does not fit */
 
 /* =============================================================== textures and formats */
-typedef enum {
+typedef enum pgx_tex_e {
     PGX_NOTEX = -1, PGX_TEX0 = 0, PGX_TEX1 = 1, PGX_TEX2 = 2, PGX_TEX3 = 3, PGX_TEXMAX = 4
 } pgx_tex_t;
 typedef uint32_t pgx_tex_format_t;
@@ -365,7 +365,7 @@ void pgx_set_const_reg(int reg, uint32_t value);
 #define PGX_AA_E2 (1U << 24)
 #define PGX_AA_E3 (1U << 23)
 #define PGX_AA_ALL (PGX_AA_E0 | PGX_AA_E1 | PGX_AA_E2 | PGX_AA_E3)
-typedef enum {
+typedef enum pgx_tri_cull_e {
     PGX_CULL_NONE = 0, PGX_CULL_CW = (1U << 28), PGX_CULL_CCW = (1U << 29), PGX_CULL_ALL = PGX_CULL_CW | PGX_CULL_CCW
 } pgx_tri_cull_t;
 
@@ -488,7 +488,7 @@ void pgx_blit_quad_m(float dx0, float dy0, float dx1, float dy1, float dx2, floa
 
 /* =============================================================== transitions between two images
    step 0 shows the second image, 1 the first one. The other values of step are the way between them. */
-typedef enum {
+typedef enum pgx_transition_e {
     PGX_TRANS_LINEAR_H, PGX_TRANS_CUBE_H, PGX_TRANS_INNERCUBE_H, PGX_TRANS_STACK_H, PGX_TRANS_LINEAR_V, PGX_TRANS_CUBE_V,
     PGX_TRANS_INNERCUBE_V, PGX_TRANS_STACK_V, PGX_TRANS_FADE, PGX_TRANS_FADE_ZOOM, PGX_TRANS_MAX, PGX_TRANS_NONE
 } pgx_transition_t;

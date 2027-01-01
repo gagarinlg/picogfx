@@ -663,7 +663,7 @@ void pgx_ext_hold_deassert(uint32_t n)       { if (n < 4) pgx_i_cmd(PGX_REG_HOLD
 /* ------------------------------------------------------------------ allocator
    Every block begins with a header; the headers form a list in address order. */
 typedef struct block { struct block *next; uint32_t size, used, pool; } block;      /* size without the header */
-typedef struct { uint8_t *virt; uintptr_t phys; uint32_t size, align; block *first; } pool_t;
+typedef struct pool_s { uint8_t *virt; uintptr_t phys; uint32_t size, align; block *first; } pool_t;
 #define POOLS 4
 static pool_t pools[POOLS];
 #define HEAD(p) (((uint32_t)sizeof(block) + (p)->align - 1u) & ~((p)->align - 1u))

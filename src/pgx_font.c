@@ -69,7 +69,7 @@ static void begin(uint32_t color)
 }
 
 /* The rectangle of the text, which cuts letters off. */
-typedef struct {
+typedef struct text_box_s {
     int x0, y0, x1, y1;
 } text_box;
 
@@ -110,7 +110,7 @@ static uint32_t bitmap_end(const pgx_font_range_t *range, const pgx_glyph_t *g)
 }
 
 /* ------------------------------------------------------------------ lines */
-typedef struct {
+typedef struct line_s {
     const char *end, *next;             /* first character that is not drawn; beginning of the next line, 0 = none */
     int  width, spaces;
     bool ends_line;                     /* the text ends with a line feed */

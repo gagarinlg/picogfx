@@ -64,7 +64,7 @@ static void show_pin(char port, int pin, uint32_t function)
 
 static void show_display_on(void)
 {
-    enum { WIDTH = 800, HEIGHT = 480, SIDE = 480, LEFT = 12 + (WIDTH - SIDE) / 2 };
+    enum place_e { WIDTH = 800, HEIGHT = 480, SIDE = 480, LEFT = 12 + (WIDTH - SIDE) / 2 };
     const uint32_t rcc = 0x46020c00u, power = 0x46020800u, layer = SHOW_LTDC + 0x84u;
 
     show_target = (show_target_t){ 0x20270000u, SIDE, SIDE, SIDE * 2 };                 /* SRAM6 */

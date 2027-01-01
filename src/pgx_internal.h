@@ -22,9 +22,9 @@
 #define PGX_CL_PREALLOC  16u            /* in memory of the user */
 #define PGX_CL_FULL      32u            /* something did not fit; closed until the next rewind */
 
-typedef struct { uint32_t lo, hi; } pgx_word;           /* program word */
+typedef struct pgx_word_s { uint32_t lo, hi; } pgx_word;           /* program word */
 
-typedef struct {
+typedef struct pgx_i_tex_s {
     uint32_t base, format, mode;
     int      w, h, stride;
 } pgx_i_tex;
@@ -39,7 +39,7 @@ typedef struct {
 #define PGX_LOST_GRAD 768u              /* and the steps */
 #define PGX_LOST_ALL 1023u
 
-typedef struct {
+typedef struct pgx_i_context_s {
     pgx_cmdlist_t *root, *cl;           /* bound list; the piece of it that is being written */
     uint32_t  shadow[PGX_SHADOW / 4];
     uint32_t  known[PGX_SHADOW / 128 + 1];
@@ -71,7 +71,7 @@ typedef struct {
     uint32_t  epoch;                    /* grows whenever a list begins or is bound */
 } pgx_i_context;
 
-typedef struct {
+typedef struct pgx_i_device_s {
     pgx_ringbuffer_t *rb;
     int       next;                     /* ring entry after the prepared one, in words */
     int       slots;                    /* jobs that fit into the ring */
@@ -141,8 +141,8 @@ void     *pgx_i_alloc(size_t n);                                /* zeroed */
 #define CODE(start) (0x141f0000u | (uint32_t)(start))
 #define CODE_PRELOAD(t, pixel, d) (0x8000u | (uint32_t)((t) == 1 ? 0 : (t) == 0 ? 1 : (t)) << 10 | ((pixel) ? 0x1000u : 0u) | (uint32_t)(d) << 13)
 
-static inline uint32_t pgx_i_bits(float f) { union { float f; uint32_t u; } v; v.f = f; return v.u; }
-static inline float pgx_i_float(uint32_t u) { union { float f; uint32_t u; } v; v.u = u; return v.f; }
+static inline uint32_t pgx_i_bits(float f) { union bits_u { float f; uint32_t u; } v; v.f = f; return v.u; }
+static inline float pgx_i_float(uint32_t u) { union bits_u { float f; uint32_t u; } v; v.u = u; return v.f; }
 static inline uint32_t pgx_i_yx(int x, int y) { return ((uint32_t)y & 0xffffu) << 16 | ((uint32_t)x & 0xffffu); }
 #define PGX_CL_TAIL 4                   /* words a grown list needs for the jump to its next piece */
 #if defined(__GNUC__)

@@ -98,6 +98,7 @@
 #define nema_cl_return                           pgx_cl_return
 #define nema_cl_almost_full                      pgx_cl_almost_full
 #define nema_cl_enough_space                     pgx_cl_enough_space
+#define nema_tex_e                               pgx_tex_e
 #define NEMA_NOTEX                               PGX_NOTEX
 #define NEMA_TEX0                                PGX_TEX0
 #define NEMA_TEX1                                PGX_TEX1
@@ -251,6 +252,7 @@
 #define RAST_AA_E1                               PGX_AA_E1
 #define RAST_AA_E2                               PGX_AA_E2
 #define RAST_AA_E3                               PGX_AA_E3
+#define nema_tri_cull_e                          pgx_tri_cull_e
 #define NEMA_CULL_NONE                           PGX_CULL_NONE
 #define NEMA_CULL_CW                             PGX_CULL_CW
 #define NEMA_CULL_CCW                            PGX_CULL_CCW
@@ -344,6 +346,7 @@
 #define nema_blit_quad_fit                       pgx_blit_quad_fit
 #define nema_blit_subrect_quad_fit               pgx_blit_subrect_quad_fit
 #define nema_blit_quad_m                         pgx_blit_quad_m
+#define nema_transition_e                        pgx_transition_e
 #define NEMA_TRANS_LINEAR_H                      PGX_TRANS_LINEAR_H
 #define NEMA_TRANS_CUBE_H                        PGX_TRANS_CUBE_H
 #define NEMA_TRANS_INNERCUBE_H                   PGX_TRANS_INNERCUBE_H
@@ -496,10 +499,15 @@
 #define NEMA_ALIGNY_JUSTIFY                      PGX_ALIGNY_JUSTIFY
 #define NEMA_ALIGNY_MASK                         PGX_ALIGNY_MASK
 #define NEMA_TEXT_WRAP                           PGX_TEXT_WRAP
+#define nema_kern_pair_s                         pgx_kern_pair_s
 #define nema_kern_pair_t                         pgx_kern_pair_t
+#define nema_glyph_s                             pgx_glyph_s
 #define nema_glyph_t                             pgx_glyph_t
+#define nema_glyph_indexed_s                     pgx_glyph_indexed_s
 #define nema_glyph_indexed_t                     pgx_glyph_indexed_t
+#define nema_font_range_s                        pgx_font_range_s
 #define nema_font_range_t                        pgx_font_range_t
+#define nema_font_s                              pgx_font_s
 #define nema_font_t                              pgx_font_t
 #define nema_bind_font                           pgx_bind_font
 #define nema_string_get_bbox                     pgx_string_get_bbox
@@ -703,9 +711,13 @@
 #define NEMA_VG_CHAR_RTL                         PGX_VG_CHAR_RTL
 #define NEMA_VG_CHAR_TTB                         PGX_VG_CHAR_TTB
 #define NEMA_VG_CHAR_BTT                         PGX_VG_CHAR_BTT
+#define nema_vg_kern_pair_s                      pgx_vg_kern_pair_s
 #define nema_vg_kern_pair_t                      pgx_vg_kern_pair_t
+#define nema_vg_glyph_s                          pgx_vg_glyph_s
 #define nema_vg_glyph_t                          pgx_vg_glyph_t
+#define nema_vg_font_range_s                     pgx_vg_font_range_s
 #define nema_vg_font_range_t                     pgx_vg_font_range_t
+#define nema_vg_font_s                           pgx_vg_font_s
 #define nema_vg_font_t                           pgx_vg_font_t
 #define nema_vg_bind_font                        pgx_vg_bind_font
 #define nema_vg_set_font_size                    pgx_vg_set_font_size

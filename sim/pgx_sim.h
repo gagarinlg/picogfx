@@ -7,10 +7,10 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
-enum { PGX_SIM_H7S7 = 0, PGX_SIM_U5G9 = 1 };
+enum pgx_sim_chip_e { PGX_SIM_H7S7 = 0, PGX_SIM_U5G9 = 1 };
 /* translate a GPU address; return 0 if the range is not valid */
 typedef uint8_t *(*pgx_sim_mem_fn)(uint32_t address, uint32_t bytes);
-typedef struct {
+typedef struct pgx_sim_stats_s {
     uint32_t errors;                /* things that would hang the core, write outside of the target or read junk */
     uint32_t hang;                  /* the real core would stand still now */
     uint32_t jobs, irqs, draws, commands, writes;

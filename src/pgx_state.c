@@ -147,8 +147,8 @@ void pgx_set_dst_color_key(uint32_t rgba) { pgx_i_set(PGX_REG_DST_KEY, rgba); }
    Registers in the program: r0 source, r1 texture coordinate, r2 background, r3 stencil or intermediate result.
    All parts of a word see the registers as they were before it. So a texture read can share a word with a computation that does not
    need the texel yet. */
-typedef struct { pgx_word w[12]; int n; } builder;
-enum { A_COPY = 1, A_MAD = 2, A_MUL = 3, C_MAD = 1, C_B = 2 };
+typedef struct builder_s { pgx_word w[12]; int n; } builder;
+enum operation_e { A_COPY = 1, A_MAD = 2, A_MUL = 3, C_MAD = 1, C_B = 2 };
 /* alpha operand B: 0..3 rn.a, 4..7 1 - rn.a, 11..13 C0.a..C2.a, 14 one, 15 zero. Colour operand B: number, modifier */
 #define ZERO 4              /* operand C = C0, which the driver keeps at 0 */
 

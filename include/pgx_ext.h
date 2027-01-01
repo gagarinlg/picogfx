@@ -16,7 +16,7 @@ extern "C" {
 #endif
 
 /* =============================================================== what the GPU can do */
-typedef struct {
+typedef struct pgx_capabilities_s {
     uint32_t config, configh;           /* CONFIG and CONFIGH as read */
     uint8_t  program_words;             /* 16 or 32 */
     uint8_t  vector_unit;               /* draws curves and winding numbers itself */
@@ -35,7 +35,7 @@ int  pgx_cl_done(const pgx_cmdlist_t *cl);              /* 1 if the GPU has fini
 int  pgx_wait_idle(void);                               /* wait for everything that was submitted. 0 = good */
 
 /* =============================================================== images */
-typedef struct {
+typedef struct pgx_image_s {
     uintptr_t        base;              /* address for the GPU */
     uint16_t         w, h;
     int32_t          stride;            /* -1 = calculated */
@@ -96,13 +96,13 @@ void pgx_fill_rect_vgradient(int x, int y, int w, int h, uint32_t top, uint32_t 
 /* Bound source image with borders that keep their size; the middle parts are stretched. */
 void pgx_blit_nine_patch(int x, int y, int w, int h, int left, int top, int right, int bottom);
 
-typedef struct { float x, y, w, u, v; } pgx_vertex_t;   /* screen position, depth for perspective (1 = none), texel position */
+typedef struct pgx_vertex_s { float x, y, w, u, v; } pgx_vertex_t;   /* screen position, depth for perspective (1 = none), texel position */
 /* Triangles of the bound source image. index = 0: vertices in order. Triangles with a depth <= 0 are left out. */
 void pgx_blit_mesh(const pgx_vertex_t *vertices, const uint16_t *index, int triangles);
 
 /* Soft shadow or glow of a rounded rectangle. create() draws a small mask into memory it allocates; then any number of shadows of any
    size can be drawn from it. radius: of the corners, level: as in pgx_image_blur(). */
-typedef struct {
+typedef struct pgx_shadow_s {
     pgx_buffer_t bo;
     int16_t      size, border, margin;
 } pgx_shadow_t;
@@ -124,7 +124,7 @@ void pgx_shadow_destroy(pgx_shadow_t *s);                                       
 int pgx_set_shader(const uint32_t (*code)[2], int words, uint32_t codeptr, const uint32_t constants[4], pgx_tex_t fg, uint32_t blending_mode);
 
 /* =============================================================== looking into command lists */
-typedef struct {
+typedef struct pgx_cl_stats_s {
     uint32_t words;                     /* length including called and continued lists */
     uint32_t draws, texture_binds, program_words, matrix_writes, waits;
 } pgx_cl_stats_t;

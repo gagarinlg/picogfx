@@ -39,14 +39,14 @@ static uint8_t *mem(uint32_t adr, uint32_t n, const char *what)
     return p;
 }
 
-static float  f32(uint32_t v) { union { uint32_t u; float f; } x = { v }; return x.f; }
+static float  f32(uint32_t v) { union bits_u { uint32_t u; float f; } x = { v }; return x.f; }
 static int    c8(int v) { return v < 0 ? 0 : v > 255 ? 255 : v; }
 static int    s16(uint32_t v) { return (int16_t)(v & 0xffff); }
 static uint32_t pack(const int *c) { return (uint32_t)c8(c[0]) | (uint32_t)c8(c[1]) << 8 | (uint32_t)c8(c[2]) << 16 | (uint32_t)c8(c[3]) << 24; }
 static void   unpack(uint32_t v, int *c) { for (int i = 0; i < 4; i++) c[i] = (int)(v >> 8 * i & 255); }
 
 /* ------------------------------------------------------------------ texture formats */
-typedef struct { uint8_t fmt, bits, pg, r, nr, g, ng, b, nb, a, na; } fmt_t;   /* pg: only with vector unit; position, width */
+typedef struct fmt_s { uint8_t fmt, bits, pg, r, nr, g, ng, b, nb, a, na; } fmt_t;   /* pg: only with vector unit; position, width */
 static const fmt_t FM[] = {
     { 0x00, 32, 0, 0, 8, 8, 8, 16, 8, 24, 0 }, { 0x01, 32, 0, 0, 8, 8, 8, 16, 8, 24, 8 }, { 0x02, 32, 0, 8, 8, 16, 8, 24, 8, 0, 0 },
     { 0x03, 32, 0, 8, 8, 16, 8, 24, 8, 0, 8 }, { 0x04, 16, 0, 11, 5, 5, 6, 0, 5, 0, 0 }, { 0x05, 16, 0, 11, 5, 6, 5, 1, 5, 0, 1 },
@@ -88,7 +88,7 @@ static uint32_t texel_at(int u, int x, int y)
     st.texels++;
     if (!(written[(4 * u) / 32] >> (4 * u) % 32 & 1)) { fail("texture %d is read but was never bound", u); return 0; }
     /* small formats */
-    static const struct { uint8_t f, bits, le, alpha; } S[] = { { 0x08, 8, 0, 1 }, { 0x09, 8, 0, 0 }, { 0x0b, 1, 0, 0 }, { 0x0c, 1, 0, 1 },
+    static const struct small_s { uint8_t f, bits, le, alpha; } S[] = { { 0x08, 8, 0, 1 }, { 0x09, 8, 0, 0 }, { 0x0b, 1, 0, 0 }, { 0x0c, 1, 0, 1 },
         { 0x27, 1, 1, 1 }, { 0x28, 2, 1, 1 }, { 0x29, 4, 1, 1 }, { 0x2a, 1, 1, 0 }, { 0x2b, 2, 1, 0 }, { 0x2c, 4, 1, 0 }, { 0x30, 2, 0, 1 },
         { 0x34, 4, 0, 1 }, { 0x31, 2, 0, 0 }, { 0x35, 4, 0, 0 }, { 0x32, 2, 0, 0 }, { 0x36, 4, 0, 0 }, { 0x18, 8, 0, 2 }, { 0x19, 8, 0, 3 },
         { 0x1a, 8, 0, 4 }, { 0x2e, 8, 0, 5 }, { 0x2f, 8, 0, 6 } };
@@ -319,7 +319,7 @@ static void program(uint32_t cp, int px, int py, uint32_t uv, uint32_t col, int 
 
 /* ------------------------------------------------------------------ rasteriser */
 static int clip_x0, clip_y0, clip_x1, clip_y1;
-typedef struct { float x, y; } pt;
+typedef struct pt_s { float x, y; } pt;
 
 static uint32_t coord(int x, int y)
 {

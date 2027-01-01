@@ -323,7 +323,7 @@ int pgx_set_shader(const uint32_t (*code)[2], int words, uint32_t codeptr, const
 /* ------------------------------------------------------------------ looking into command lists, HARDWARE.md 3.1 and 3.5 */
 #define NESTING 8
 
-typedef struct { uint32_t lo[32], hi[32], known, at, start; } loaded;      /* program memory; start: 32 = unknown */
+typedef struct loaded_s { uint32_t lo[32], hi[32], known, at, start; } loaded;      /* program memory; start: 32 = unknown */
 
 static bool ends(const loaded *m)
 {

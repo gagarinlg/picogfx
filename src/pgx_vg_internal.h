@@ -7,7 +7,7 @@
 #include "pgx_vg.h"
 
 #define PGX_V_GRAD_MOST 2048    /* colours in the table of a gradient */
-typedef struct {
+typedef struct pgx_v_grad_s {
     int             n;
     float           pos[PGX_VG_PAINT_MAX_GRAD_STOPS];
     pgx_color_var_t col[PGX_VG_PAINT_MAX_GRAD_STOPS];
@@ -21,7 +21,7 @@ typedef struct {
     uint32_t        epoch;                      /* pgx_i.epoch when they were drawn */
 } pgx_v_grad;
 
-typedef struct {
+typedef struct pgx_v_paint_s {
     uint8_t         type, wrap;
     bool            locked;
     bool            exact;                      /* conical: by the true angle */
@@ -33,7 +33,7 @@ typedef struct {
     float           tm[9];
 } pgx_v_paint;
 
-typedef struct {
+typedef struct pgx_v_shape_s {
     const uint8_t  *seg;
     size_t          ns;
     const float    *data;
@@ -41,13 +41,13 @@ typedef struct {
     float           sx, sy, ox, oy;             /* applied to the data first: x * sx + ox */
 } pgx_v_shape;
 
-typedef struct {
+typedef struct pgx_v_path_s {
     pgx_v_shape     s;
     float           m[9];
     float           box[4];
 } pgx_v_path;
 
-typedef struct {
+typedef struct pgx_v_context_s {
     bool            ready, own_stencil;
     pgx_buffer_t    stencil;
     int             w, h;

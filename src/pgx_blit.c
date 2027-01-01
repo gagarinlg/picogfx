@@ -88,7 +88,7 @@ void pgx_blit_rotate_pivot(float cx, float cy, float px, float py, float degrees
 }
 
 /* A value that is linear on the screen, a x + b y + c, from its values at the corners of a triangle */
-typedef struct { float x0, y0, ax, ay, bx, by; } plane;
+typedef struct plane_s { float x0, y0, ax, ay, bx, by; } plane;
 
 static bool plane_of(const float *v, plane *p)
 {

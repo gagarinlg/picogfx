@@ -268,12 +268,12 @@ void pgx_vg_get_tsvg_resolution(const void *buffer, uint32_t *width, uint32_t *h
 #define PGX_VG_CHAR_TTB       0x00U                     /* y is the base line */
 #define PGX_VG_CHAR_BTT       0x02U                     /* one line height above y */
 
-typedef struct {
+typedef struct pgx_vg_kern_pair_s {
     const uint32_t left;                                /* character before this one */
     const float    x_offset;
 } pgx_vg_kern_pair_t;
 
-typedef struct {
+typedef struct pgx_vg_glyph_s {
     const uint32_t data_offset;
     const size_t   data_length;
     const uint32_t segment_offset;
@@ -284,12 +284,12 @@ typedef struct {
     const int16_t  bbox_xmin, bbox_ymin, bbox_xmax, bbox_ymax;
 } pgx_vg_glyph_t;
 
-typedef struct {
+typedef struct pgx_vg_font_range_s {
     const uint32_t first, last;
     const pgx_vg_glyph_t *glyphs;
 } pgx_vg_font_range_t;                                  /* the list of ranges ends with glyphs = 0 */
 
-typedef struct {                                        /* all lengths in font units, y points up */
+typedef struct pgx_vg_font_s {                                        /* all lengths in font units, y points up */
     const uint32_t version;
     const pgx_vg_font_range_t *ranges;
     const pgx_vg_float_t *data;

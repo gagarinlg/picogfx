@@ -21,12 +21,12 @@ extern "C" {
 #define PGX_ALIGNY_MASK    0x0cU
 #define PGX_TEXT_WRAP      0x10U                /* break lines between words */
 
-typedef struct {
+typedef struct pgx_kern_pair_s {
     uint32_t left;                              /* character before this one */
     int8_t   x_offset;
 } pgx_kern_pair_t;
 
-typedef struct {
+typedef struct pgx_glyph_s {
     uint32_t bitmapOffset;                      /* bytes; the height follows from the offset of the next glyph */
     uint8_t  width;                             /* pixels; every line begins with a new byte */
     uint8_t  xAdvance;
@@ -36,7 +36,7 @@ typedef struct {
     uint8_t  kern_length;
 } pgx_glyph_t;
 
-typedef struct {
+typedef struct pgx_glyph_indexed_s {
     int     bitmapOffset;
     uint8_t width;
     uint8_t xAdvance;
@@ -45,12 +45,12 @@ typedef struct {
     int     id;
 } pgx_glyph_indexed_t;
 
-typedef struct {
+typedef struct pgx_font_range_s {
     uint32_t first, last;                       /* characters */
     const pgx_glyph_t *glyphs;
 } pgx_font_range_t;                             /* the list of ranges ends with first = last = 0 or glyphs = 0 */
 
-typedef struct {
+typedef struct pgx_font_s {
     pgx_buffer_t bo;                            /* filled by pgx_bind_font(), if base_virt is 0 */
     const pgx_font_range_t *ranges;
     const int      bitmap_size;

@@ -77,7 +77,7 @@ static bool glyph_box(const pgx_vg_glyph_t *g, float k, float x, float y, float 
 }
 
 /* ------------------------------------------------------------------ lines. All lengths in pixels before the matrix */
-typedef struct {
+typedef struct line_s {
     const char *end, *next;             /* behind its last character, spaces included; the next line or 0 */
     float       width;                  /* with these spaces */
     int         gaps;                   /* parts of the free space when it is justified */
@@ -141,13 +141,13 @@ int pgx_vg_string_get_bbox(const char *str, float *w, float *h, float max_w, uin
 }
 
 /* A letter in the units of the font and the matrix that brings it to its place */
-typedef struct {
+typedef struct letter_s {
     pgx_v_shape shape;
     float       box[4];
     float       m[9];
 } letter_t;
 
-typedef struct { const char *s; float x; int last; } cursor_t;  /* next character, its position, the character before */
+typedef struct cursor_s { const char *s; float x; int last; } cursor_t;  /* next character, its position, the character before */
 
 static void place_letter(letter_t *l, const float *m, float k, float x, float y)
 {
@@ -182,7 +182,7 @@ static const pgx_vg_glyph_t *next_glyph(cursor_t *at, const char *end, float spa
    long as the gap between them has few pixels. */
 static void draw_line(const line_t *l, const char *s, float x, float y, float space, float limit, const float *m, const pgx_v_paint *q)
 {
-    enum { GAP = 500 };                                         /* pixels that take as long as painting another part */
+    enum gap_e { GAP = 500 };                                         /* pixels that take as long as painting another part */
     const float k = pgx_v.font_scale, height = pgx_v.font->size * k, area = fabsf(m[0] * m[4] - m[1] * m[3]);
     const float widest = area * height > 1e-6f ? GAP / (area * height) : 1e30f;
     const float narrowest = area > 1e-6f ? 1.5f * pgx_i_sqrt(m[1] * m[1] + m[4] * m[4]) / area : 1e30f;
@@ -258,7 +258,7 @@ void pgx_v_text(const pgx_v_paint *q, const char *str, float x, float y, const f
 
 void pgx_vg_print(PGX_VG_PAINT_HANDLE paint, const char *str, float x, float y, float w, float h, uint32_t align, pgx_matrix3x3_t m)
 {
-    enum { LEADING = 2 };                                       /* 1 / pixels between two lines; does not count for the height of the text */
+    enum leading_e { LEADING = 2 };                                       /* 1 / pixels between two lines; does not count for the height of the text */
     float t[9];
     if (!paint) { pgx_v_error(PGX_VG_ERR_BAD_HANDLE); return; }
     if (!ready() || !str || !*str) return;

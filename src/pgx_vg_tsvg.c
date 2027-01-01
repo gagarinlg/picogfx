@@ -23,7 +23,7 @@ static bytes field(bytes t, uint32_t i)
 static float number(bytes t, uint32_t i, float missing)
 {
     bytes p = field(t, i);
-    union { uint32_t u; float f; } v;
+    union bits_u { uint32_t u; float f; } v;
     if (!p) return missing;
     v.u = u32(p);
     return v.f;

@@ -95,7 +95,7 @@ bool pgx_v_thin(const float *m, float width, float *alpha)
     return thin_line_width(m, width, alpha) && (pgx_i_dev.vg || width <= 1);
 }
 
-typedef struct { float x, y; } point;
+typedef struct point_s { float x, y; } point;
 static inline point apply(const float *m, float x, float y)
 {
     point p = { m[0] * x + m[1] * y + m[2], m[3] * x + m[4] * y + m[5] };
@@ -107,7 +107,7 @@ static inline point apply(const float *m, float x, float y)
 }
 
 /* ------------------------------------------------------------------ reading a path */
-typedef struct {
+typedef struct sink_s {
     void (*move)(point p);
     void (*line)(point p);
     void (*quad)(point a, point p);
@@ -272,7 +272,7 @@ static bool walk(const pgx_v_shape *s, const sink *k)
 }
 
 /* ------------------------------------------------------------------ the box around a path */
-typedef struct {
+typedef struct extent_s {
     float box[4];
     float bad;                  /* not 0 after a coordinate that is infinite or not a number */
     float x, y;                 /* end of the last segment */
@@ -378,7 +378,7 @@ bool pgx_v_bounds(const pgx_v_shape *s, float box[4])
 }
 
 /* ------------------------------------------------------------------ the shape being drawn */
-static PGX_THREAD_LOCAL struct {
+static PGX_THREAD_LOCAL struct g_s {
     int      box[4];            /* pixels to be painted */
     int      clip[4];           /* the user's clip rectangle inside target and stencil */
     bool     inside;            /* the whole shape is visible */
@@ -1097,7 +1097,7 @@ static void bind_coverages(void)
 }
 
 /* ------------------------------------------------------------------ paint */
-typedef struct {
+typedef struct painting_s {
     bool     texel, lookup;     /* r0 comes from texture 1; and is an index into texture 2 */
     bool     premultiply;
     bool     lerp;              /* the program blends, then mixes the result with the target according to the coverage */
@@ -1239,12 +1239,12 @@ static bool paint(const pgx_v_paint *q, const float *m, float alpha, painting *p
 }
 
 /* ------------------------------------------------------------------ programs that paint */
-typedef struct { pgx_word w[24]; int n; } program;
+typedef struct program_s { pgx_word w[24]; int n; } program;
 static void put(program *p, uint32_t lo, uint32_t hi) { p->w[p->n].lo = lo; p->w[p->n].hi = hi; p->n++; }
 /* Leave out pixels whose alpha of register r is 0, compared with C0. Without them the GPU need not read and write the target. */
 #define LO_COMPARE      0x00300000u
 #define LO_NOT_EMPTY(r) (4u << 17 | 1u << 20 | (uint32_t)(r) << 22 | 1u << 25)
-enum { A_COPY = 1, A_MAD = 2, A_MUL = 3, C_MAD = 1, C_B = 2 };
+enum operation_e { A_COPY = 1, A_MAD = 2, A_MUL = 3, C_MAD = 1, C_B = 2 };
 
 static void run_program(program *p, uint32_t code, int unit)
 {
@@ -1464,7 +1464,7 @@ static void draw_quadrants(const pgx_v_paint *q, void (*part)(void))
    its middle line, which a matrix with perspective gives; for 8 triangles it differs from the angle by 0.45 degrees at most. */
 static PGX_RARE void draw_sectors(const pgx_v_paint *q, const float *m)
 {
-    enum { N = 8 };
+    enum count_e { N = 8 };
     const float n = (float)(q->grad->size - 1), o = 0.5f;
     float base[9], inv[9], r = 1;
     paint_matrix(q, m, base);
@@ -1896,7 +1896,7 @@ typedef struct segment_s_ {
     point m;                    /* the same at the start, where it can be that of the segment before */
 } segment_t;
 
-static PGX_THREAD_LOCAL struct {
+static PGX_THREAD_LOCAL struct pen_s {
     float h;                    /* half the width */
     bool  thin;                 /* lines of one pixel */
     bool  drew;                 /* there was more than a move */
@@ -1907,7 +1907,7 @@ static PGX_THREAD_LOCAL struct {
     bool    loop;                       /* a shape: with dashes it always has caps at its ends, and a corner where they meet */
 } pen;
 
-enum { LONG_SIDES = PGX_AA_E0 | PGX_AA_E2, START_SIDE = PGX_AA_E3, END_SIDE = PGX_AA_E1, OUTER_SIDES = PGX_AA_E1 | PGX_AA_E2, CAP_SIDES = PGX_AA_E1 | PGX_AA_E2 | PGX_AA_E3 };
+enum sides_e { LONG_SIDES = PGX_AA_E0 | PGX_AA_E2, START_SIDE = PGX_AA_E3, END_SIDE = PGX_AA_E1, OUTER_SIDES = PGX_AA_E1 | PGX_AA_E2, CAP_SIDES = PGX_AA_E1 | PGX_AA_E2 | PGX_AA_E3 };
 
 PGX_INLINE point left_of(point p, point n) { return (point){ p.x - n.y, p.y + n.x }; }
 PGX_INLINE point right_of(point p, point n) { return (point){ p.x + n.y, p.y - n.x }; }
@@ -1938,7 +1938,7 @@ static void piece(const point *v, int n, uint32_t smooth)
     place(q, n, g.aa & smooth);
 }
 
-enum { SEEN, FAR, HIDDEN };
+enum sight_e { SEEN, FAR, HIDDEN };
 static int where(const float *q, int n)
 {
     if (g.near) return SEEN;
@@ -2334,7 +2334,7 @@ static void thin_part(int n)
 }
 
 /* ---- dashes */
-static PGX_THREAD_LOCAL struct { float phase, first, total; } dash;    /* position in the pattern at the start of the next part */
+static PGX_THREAD_LOCAL struct dash_s { float phase, first, total; } dash;    /* position in the pattern at the start of the next part */
 
 /* Within a dash the original library joins only the chords of curves, except at the last corner. */
 static void dash_join(const segment_t *a, const segment_t *b, bool smooth, bool last)
@@ -2767,7 +2767,7 @@ uint32_t pgx_v_draw(const pgx_v_shape *s, const float *box, const float *m, cons
 /* Shapes without stencil, in the pieces of the original library */
 typedef enum shape_kind_e { SHAPE_DISC, SHAPE_CIRCLE, SHAPE_ELLIPSE, SHAPE_ROUNDED, SHAPE_RING, SHAPE_QUAD, SHAPE_FRAME, SHAPE_OUTLINE } shape_kind_t;
 
-static PGX_THREAD_LOCAL struct {
+static PGX_THREAD_LOCAL struct shape_s {
     shape_kind_t kind;
     float        x, y, w, h;            /* the middle of round shapes, the upper left corner of a rounded rectangle */
     float        rx, ry;
