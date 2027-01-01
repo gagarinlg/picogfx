@@ -2682,13 +2682,20 @@ static void round_cap(point l, point r, bool forward) {
     const point c = {(l.x + r.x) * 0.5f, (l.y + r.y) * 0.5f};
     float x = (r.x - l.x) * 0.5f, y = (r.y - l.y) * 0.5f;
     point last = r;
-    uint32_t* w = pgx_i_room(4 + 15 * 6 + 4);
+    uint32_t* w = pgx_i_room(4 * 2 + 7 * 6);
     if (!w)
         return;
 
     w = pgx_i_corner(w, 0, l.x, l.y);
     w = pgx_i_corner(w, 1, r.x, r.y);
     for (int i = 0; i < 14; i++) {
+        if (i == 7) {
+            pgx_i_end(w);
+            w = pgx_i_room(4 + 7 * 6);
+            if (!w)
+                return;
+        }
+
         const float u = x * co - y * si;
         y = y * co + x * si;
         x = u;
@@ -2914,9 +2921,10 @@ static PGX_THREAD_LOCAL struct dash_s {
 } dash;
 
 enum dash_limits_e {
-    LONG = 16384, /* pixels: of a longer line only the visible part is divided */
-    MANY = 1000,  /* periods of the phase that are walked through */
-    FINEST = 64   /* 1 / pixels: a shorter pattern looks like a solid line */
+    LONG = 16384,     /* pixels: of a longer line only the visible part is divided */
+    LONG_WAY = 65536, /* pixels: lengths above this need no rounding, a phase above it no steps */
+    MANY = 1000,      /* periods of the phase that are walked through */
+    FINEST = 64       /* 1 / pixels: a shorter pattern looks like a solid line */
 };
 
 /* The visible part of a line: whole periods are left out at its start. rest: what is missing at its end. False: there
@@ -2972,6 +2980,19 @@ static void dashed_part(int n, bool closed) {
     /* position on the line, rest of the entry k */
     float at = dash.left > 0 ? 0 : -dash.phase, left = dash.left > 0 ? dash.left : pgx_v.dash[0];
     bool on = true, begins = true, goes_on = false, any = false, ends = false, reaches = false;
+
+    /* Of a very long way before the line only the entries count, not the steps of the original library. */
+    if (at < -LONG_WAY) {
+        while (left <= -at) {
+            at += left;
+            k = (k + 1) % pgx_v.dashes;
+            left = pgx_v.dash[k];
+            on = !on;
+        }
+
+        left += at;
+        at = 0;
+    }
 
     for (int i = 0; i + 1 < n; i++) {
         segment_t s = segment(stored(i), stored(i + 1));
@@ -3045,7 +3066,9 @@ static void dashed_part(int n, bool closed) {
             const bool was_on = on;
             here = next;
             at = to;
-            left = (float)(int)(left - room);
+            left -= room;
+            if (left < LONG_WAY)
+                left = (float)(int)left;
             if (ends || left == 0) {
                 /* If less than a pixel is left, the original library goes on with a gap or dash, but takes the same
                    entry again. */

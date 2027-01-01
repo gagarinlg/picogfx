@@ -427,6 +427,8 @@ static bool circular_next(pgx_cmdlist_t* cl) {
     int32_t id = (int32_t)*sector_job(cl, (int)next);
     if (!pgx_i_done(id) && pgx_wait_irq_cl(id) != 0) {
         pgx_i_error(PGX_ERR_DRIVER_FAILURE);
+        cl->flags |= PGX_CL_FULL; /* nothing more: the GPU must not see a sequence with a hole */
+        cl->size = cl->offset;
         return false;
     }
 
@@ -457,21 +459,25 @@ void pgx_i_forget(void) {
     }
 }
 
+/* The matrix may be one of the user, who expects it to stay. Nothing is known of the other rows from here on, which
+   later shows whether another matrix has been set. */
+static void keep_row(void) {
+    const uint32_t* row = &pgx_i.shadow[PGX_REG_MATRIX(6) / 4];
+    if (!(pgx_i.known[PGX_REG_MATRIX(6) / 128] >> (PGX_REG_MATRIX(6) / 4 & 31) & 1u))
+        return;
+
+    for (int i = 0; i < 3; i++)
+        pgx_i.row[i] = row[i];
+    pgx_i.lost |= PGX_LOST_ROW;
+    pgx_i.known[PGX_REG_MATRIX(0) / 128] &= ~ROW_0_TO_1;
+}
+
 static PGX_RARE void settle_matrix(void) {
     uint32_t* p = pgx_i_room(6);
     if (!p)
         return;
 
-    /* The matrix may be one of the user, who expects it to stay. Nothing is known of the other rows from here on, which
-       later shows whether another matrix has been set. */
-    const uint32_t* row = &pgx_i.shadow[PGX_REG_MATRIX(6) / 4];
-    if (pgx_i.known[PGX_REG_MATRIX(6) / 128] >> (PGX_REG_MATRIX(6) / 4 & 31) & 1u) {
-        for (int i = 0; i < 3; i++)
-            pgx_i.row[i] = row[i];
-        pgx_i.lost |= PGX_LOST_ROW;
-        pgx_i.known[PGX_REG_MATRIX(0) / 128] &= ~ROW_0_TO_1;
-    }
-
+    keep_row();
     pgx_i_put(&p, PGX_REG_MATRIX(6), 0);
     pgx_i_put(&p, PGX_REG_MATRIX(7), 0);
     pgx_i_put(&p, PGX_REG_MATRIX(8), 0x3f800000u);
@@ -613,7 +619,7 @@ PGX_FAST void pgx_i_set_any(uint32_t reg, uint32_t value) {
 }
 
 /* Commands from outside: remember what they change. */
-static void observe(uint32_t reg, uint32_t value) {
+static PGX_RARE void observe(uint32_t reg, uint32_t value) {
     uint32_t r = reg & 0xffffffu;
     if (r >= 0x10000u || r == PGX_REG_CMDADDR || r == PGX_REG_CMDSIZE) {
         if (r != PGX_CL_NOP)
@@ -643,8 +649,27 @@ static void observe(uint32_t reg, uint32_t value) {
         pgx_i_note(r, value);
 }
 
+/* What is still to be restored would undo a command from outside later. */
+static PGX_RARE void restore_before(uint32_t reg) {
+    reg &= 0xffffffu;
+    if (reg >= PGX_REG_GRAD_START(0) && reg <= PGX_REG_GRAD_DY(3) && !pgx_i.gradient)
+        pgx_i_gradient_regs();
+    /* whoever loads a program does not need the one before it */
+    const bool program = (reg >= PGX_REG_IMEM_ADDR && reg <= PGX_REG_IMEM_HIGH) || reg == PGX_REG_CODEPTR;
+    pgx_i_restore(~(PGX_LOST_GRAD | (program ? PGX_LOST_BLEND : 0)));
+}
+
 void pgx_cl_add_cmd(uint32_t reg, uint32_t data) {
-    observe(reg, data);
+    const uint32_t r = reg & 0xffffffu;
+    if (pgx_i.lost)
+        restore_before(reg);
+
+    /* drawing and corners are most frequent and change nothing that has to be remembered */
+    const bool drawing = r - 0x100u < 0x60u && r - 0x110u >= 0x10u;
+    if (!drawing)
+        observe(reg, data);
+    else if (r == PGX_REG_DRAW_COLOR)
+        pgx_i_note(PGX_REG_DRAW_COLOR, data);
     pgx_i_cmd(reg, data);
 }
 
@@ -656,6 +681,9 @@ static int words_of(int cmd_no) {
 int pgx_cl_add_multiple_cmds(int cmd_no, uint32_t* cmd) {
     if (cmd_no <= 0)
         return 0;
+
+    for (int i = 0; pgx_i.lost & ~PGX_LOST_GRAD && i < cmd_no; i++)
+        restore_before(cmd[2 * i]);
 
     uint32_t* p = pgx_i_room(words_of(cmd_no));
     if (!p)
@@ -819,11 +847,16 @@ void pgx_i_close(pgx_cmdlist_t* cl) {
 static void settle_ring(void) {
     static const pgx_word plain = PGX_I_PLAIN;
     if (pgx_i.bent) {
+        keep_row();
+        pgx_i.bent = false;
         enqueue(PGX_REG_MATRIX(6), 0, PGX_REG_MATRIX(7), 0, 0);
         enqueue(PGX_REG_MATRIX(8), 0x3f800000u, PGX_CMD_NOP, 0, 0);
     }
 
     if (pgx_i.no_plain) {
+        pgx_i.no_plain = false;
+        if (!(pgx_i.prog_const0 & PGX_RAW_CODE))
+            pgx_i.lost |= PGX_LOST_BLEND; /* the program that used the word may still be the active one */
         enqueue(PGX_REG_IMEM_ADDR, PGX_I_PLAIN_AT, PGX_REG_IMEM_LOW, plain.lo, 0);
         enqueue(PGX_REG_IMEM_HIGH, plain.hi, PGX_CMD_NOP, 0, 0);
     }
@@ -951,12 +984,19 @@ int pgx_i_program(const pgx_word* w, int n) {
     }
 
     int at = pgx_i.imem_next + n < size ? pgx_i.imem_next : 0;
-    uint32_t* p = pgx_i_room(2 + 4 * n);
+    uint32_t* p = pgx_i_room(2 + 4 * pgx_i_min(n, PGX_I_AT_ONCE));
     if (!p)
         return at;
 
     pgx_i_put(&p, PGX_REG_IMEM_ADDR, (uint32_t)at);
     for (int i = 0; i < n; i++) {
+        if (i && i % PGX_I_AT_ONCE == 0) {
+            pgx_i_end(p);
+            p = pgx_i_room(4 * pgx_i_min(n - i, PGX_I_AT_ONCE));
+            if (!p)
+                return at;
+        }
+
         pgx_i_put(&p, PGX_REG_IMEM_LOW, w[i].lo);
         pgx_i_put(&p, PGX_REG_IMEM_HIGH, w[i].hi);
         pgx_i.imem[at + i] = w[i];

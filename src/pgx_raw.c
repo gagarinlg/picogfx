@@ -74,7 +74,7 @@ static void matrix_unknown(void) {
     pgx_i.known[PGX_REG_MATRIX(0) / 128] &= 0x00ffffffu; /* MM00 to MM21 */
     pgx_i_drop(PGX_REG_MATRIX(8));
     pgx_i_drop(PGX_REG_MATMULT);
-    pgx_i.bent = true;
+    pgx_i.bent = pgx_i.matrix_off = true;
 }
 
 void pgx_set_matrix(const float m[9]) {
@@ -94,6 +94,7 @@ void pgx_set_matrix(const float m[9]) {
     pgx_i_put(&p, PGX_REG_MATRIX(8), pgx_i_bits(m[8]));
 
     pgx_i_end(p);
+    pgx_i.lost &= ~PGX_LOST_ROW;
     matrix_unknown();
 }
 
@@ -102,6 +103,7 @@ void pgx_set_matrix_all(const float m[9]) {
 }
 
 void pgx_set_matrix_translate(float x, float y) {
+    pgx_i_restore(PGX_LOST_ROW); /* stays as it is */
     uint32_t* p = pgx_i_room(4);
     if (!p)
         return;
@@ -115,6 +117,7 @@ void pgx_set_matrix_translate(float x, float y) {
 
 void pgx_set_matrix_scale(float x, float y, float w, float h, float src_x, float src_y, float src_w, float src_h) {
     const float across = src_w / w, down = src_h / h;
+    pgx_i_restore(PGX_LOST_ROW); /* stays as it is */
     uint32_t* p = pgx_i_room(8);
     if (!p)
         return;
@@ -129,11 +132,24 @@ void pgx_set_matrix_scale(float x, float y, float w, float h, float src_x, float
 }
 
 void pgx_set_matmul_ctrl(uint32_t value) {
+    /* After a translation the library has not written the rest of the matrix. */
+    const uint32_t* s = &pgx_i.shadow[PGX_REG_MATRIX(0) / 4];
+    if (!pgx_i.matrix_off && pgx_i.shadow[PGX_REG_MATMULT / 4] == PGX_MATMULT_TRANSLATE) {
+        const union row_u {
+            uint32_t u[2];
+            float f[2];
+        } at = {{s[2], s[5]}};
+
+        pgx_set_matrix((const float[9]){1, 0, at.f[0], 0, 1, at.f[1], 0, 0, 1});
+    }
+
     pgx_cl_add_cmd(PGX_REG_MATMULT, value);
+    pgx_i.matrix_off = true;
 }
 
 void pgx_matmul_bypass(void) {
     pgx_cl_add_cmd(PGX_REG_MATMULT, 0x80000000u | PGX_MATMULT_TRANSLATE);
+    pgx_i.matrix_off = true;
 }
 
 static uint32_t tiling(uint32_t bits) {
@@ -179,12 +195,19 @@ void pgx_set_gradient_fx(int r, int g, int b, int a, int r_dx, int r_dy, int g_d
 void pgx_load_frag_shader(const uint32_t* words, int count, uint32_t address) {
     if (count < 0)
         count = 0;
-    uint32_t* p = pgx_i_room(2 + 4 * count);
+    uint32_t* p = pgx_i_room(2);
     if (!p)
         return;
 
     pgx_i_put(&p, PGX_REG_IMEM_ADDR, address);
     for (int i = 0; i < count; i++) {
+        if (i % PGX_I_AT_ONCE == 0) {
+            pgx_i_end(p);
+            p = pgx_i_room(4 * pgx_i_min(count - i, PGX_I_AT_ONCE));
+            if (!p)
+                return;
+        }
+
         pgx_i_put(&p, PGX_REG_IMEM_LOW, words[2 * i]);
         pgx_i_put(&p, PGX_REG_IMEM_HIGH, words[2 * i + 1]);
     }

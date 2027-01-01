@@ -104,7 +104,7 @@ float pgx_sqrt(float x) {
     return x * y * (1.5f - 0.5f * x * y * y);
 }
 
-/* Works on the bits, which are roughly the logarithm: up to 7 % off for powers of 2, 20 % for others. powf() is the
+/* Works on the bits, which are roughly the logarithm: up to 7 % off for powers of 2, 25 % for others. powf() is the
    exact one. */
 float pgx_pow(float x, float y) {
     union signed_bits_u {
@@ -319,16 +319,26 @@ int pgx_mat3x3_quad_to_rect(int width, int height, float x0, float y0, float x1,
     if (width <= 0 || height <= 0)
         return -1;
 
-    int error = pgx_mat3x3_square_to_quad(x0, y0, x1, y1, x2, y2, x3, y3, m);
-    if (!error)
-        error = pgx_mat3x3_invert(m);
-    if (error)
-        return error;
+    if (pgx_mat3x3_square_to_quad(x0, y0, x1, y1, x2, y2, x3, y3, m) != 0)
+        return -1;
 
-    for (int i = 0; i < 3; i++) {
-        m[0][i] *= (float)width;
-        m[1][i] *= (float)height;
-    }
+    /* pgx_mat3x3_invert() for a matrix whose last element is 1, and the scaling to the size of the image */
+    const float a = m[0][0], b = m[0][1], c = m[0][2], d = m[1][0], e = m[1][1], f = m[1][2], g = m[2][0], h = m[2][1];
+    const float r0 = e - f * h, r1 = f * g - d, r2 = d * h - e * g;
+    const float t0 = a * r0, t1 = b * r1, t2 = c * r2, det = t0 + t1 + t2;
+    if (!(fabsf(det) > 1e-6f * (fabsf(t0) + fabsf(t1) + fabsf(t2))))
+        return -1;
+
+    const float k = 1.0f / det, across = (float)width, down = (float)height;
+    m[0][0] = r0 * k * across;
+    m[0][1] = (c * h - b) * k * across;
+    m[0][2] = (b * f - c * e) * k * across;
+    m[1][0] = r1 * k * down;
+    m[1][1] = (a - c * g) * k * down;
+    m[1][2] = (c * d - a * f) * k * down;
+    m[2][0] = r2 * k;
+    m[2][1] = (b * g - a * h) * k;
+    m[2][2] = (a * e - b * d) * k;
 
     return 0;
 }

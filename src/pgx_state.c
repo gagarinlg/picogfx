@@ -357,6 +357,19 @@ static uint32_t mad(int ca, int cb, int cc, int cd, int aa, int ab, int ac, int 
     return HI(C_MAD, ca, cb & 15, cb >> 4, cc, cd, A_MAD, aa, ab, ac, ad);
 }
 
+/* Fills need no texture coordinates; without the whole matrix they take 24 cycles less per primitive. The next blend
+   mode with a texture switches it on again, as the matrix may be one that the user wants to go on with. */
+PGX_INLINE void matrix_for(uint32_t** p, bool texture) {
+    if (!texture) {
+        if (pgx_i.shadow[PGX_REG_MATMULT / 4] != PGX_MATMULT_TRANSLATE)
+            pgx_i.matrix_off = true;
+        pgx_i_keep(p, PGX_REG_MATMULT, PGX_MATMULT_TRANSLATE);
+    } else if (pgx_i.matrix_off) {
+        pgx_i_keep(p, PGX_REG_MATMULT, 0);
+        pgx_i.matrix_off = false;
+    }
+}
+
 /* most frequent: nothing but the blend equation */
 static void plain_blend(uint32_t rop, uint32_t out, pgx_tex_t fg) {
     const uint32_t hi = HI_END | HI_R0, ptr = CODE(0) | (fg != PGX_NOTEX ? CODE_PRELOAD(fg, 0, 0) : 0);
@@ -374,8 +387,7 @@ static void plain_blend(uint32_t rop, uint32_t out, pgx_tex_t fg) {
         return;
     }
 
-    if (fg == PGX_NOTEX)
-        pgx_i_keep(&p, PGX_REG_MATMULT, PGX_MATMULT_TRANSLATE); /* saves 24 cycles per primitive */
+    matrix_for(&p, fg != PGX_NOTEX);
     pgx_i_keep(&p, PGX_REG_ROP, rop);
     uint32_t at = PGX_I_PLAIN_AT;
     bool loaded = out == LO_OUT && !pgx_i.no_plain;
@@ -591,8 +603,12 @@ static void general_blend(uint32_t mode, pgx_tex_t dst_tex, pgx_tex_t fg, pgx_te
         pgx_i_busy(b.w, b.n);
     b.w[b.n - 1].hi |= HI_END;
     rop |= mode & (PGX_BLOP_DST_CKEY | PGX_BLOP_DST_CKEY_NEG);
-    if (fg == PGX_NOTEX && !(mode & PGX_BLOP_STENCIL_TXTY))
-        pgx_i_set(PGX_REG_MATMULT, PGX_MATMULT_TRANSLATE);
+    uint32_t* p = pgx_i_room(2);
+    if (p) {
+        matrix_for(&p, fg != PGX_NOTEX || mode & PGX_BLOP_STENCIL_TXTY);
+        pgx_i_end(p);
+    }
+
     for (int i = 0; i < b.n; i++)
         pgx_i.prog[i] = b.w[i];
     pgx_i.prog_n = b.n;
@@ -774,11 +790,13 @@ void pgx_set_gradient(float r_init, float g_init, float b_init, float a_init, fl
     VALUE(1, 2, PGX_REG_GRAD_DX, b_dx)
     VALUE(2, 2, PGX_REG_GRAD_DY, b_dy)
     START(3, a_init)
-    VALUE(1, 3, PGX_REG_GRAD_DX, a_dx) VALUE(2, 3, PGX_REG_GRAD_DY, a_dy)
+    VALUE(1, 3, PGX_REG_GRAD_DX, a_dx)
+    VALUE(2, 3, PGX_REG_GRAD_DY, a_dy)
 #undef START
 #undef VALUE
 
-        if (p) pgx_i_end(p);
+    if (p)
+        pgx_i_end(p);
 }
 
 /* what pgx_set_gradient() has set, if a new command list or the anchored gradient has changed it */
@@ -928,6 +946,7 @@ void pgx_i_matrix(const float m[9]) {
     pgx_i.known[PGX_REG_MATRIX(0) / 128] |= 0xff000000u;
     pgx_i.known[PGX_REG_MATRIX(8) / 128] |= 1u;
     pgx_i_keep(&p, PGX_REG_MATMULT, 0); /* last, since writing MM00 changes it */
+    pgx_i.matrix_off = false;
     pgx_i_end(p);
 }
 
@@ -978,6 +997,7 @@ void pgx_i_scaling(float a, float c, float e, float f) {
     pgx_i.known[PGX_REG_MATRIX(0) / 128] |= 0xff000000u;
     pgx_i.known[PGX_REG_MATRIX(8) / 128] |= 1u;
     pgx_i_keep(&p, PGX_REG_MATMULT, 0);
+    pgx_i.matrix_off = false;
     pgx_i_end(p);
 }
 

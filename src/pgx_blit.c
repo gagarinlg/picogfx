@@ -418,6 +418,9 @@ static void faded(pgx_tex_t t, float k, uint32_t alpha, int width, int height) {
 static void stack(pgx_tex_t first, pgx_tex_t second, float step, int width, int height, bool vertical) {
     clear_area(width, height);
     faded(second, 1.0f - 0.5f * step, 255u - opacity(step), width, height);
+    if (step <= 0)
+        return; /* the first image is not visible yet */
+
     pgx_set_const_color(opacity(step) << 24);
     show(first, PGX_BL_SIMPLE | PGX_BLOP_MODULATE_A);
     if (vertical)
@@ -437,6 +440,7 @@ void pgx_transition_stack_ver(pgx_tex_t u, pgx_tex_t d, float step, int w, int h
 /* Both images are mixed in the program, which writes every pixel; the blend mode has no influence. */
 void pgx_transition_fade(pgx_tex_t initial, pgx_tex_t final, uint32_t mode, float step, int w, int h) {
     (void)mode;
+    pgx_set_raster_color(0); /* the original leaves it like this */
     pgx_set_const_color(opacity(step) << 24);
     pgx_set_blend(PGX_BL_SIMPLE | PGX_BLOP_MODULATE_A, PGX_TEX0, initial, final);
     pgx_blit_rect_fit(0, 0, w, h);

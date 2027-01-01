@@ -51,8 +51,9 @@ typedef struct pgx_i_context_s {
     pgx_word imem[32];
     uint32_t imem_known;
     int imem_next;
-    bool no_plain; /* a program of full length has overwritten the resident word */
-    bool bent;     /* the last row of the matrix is not 0, 0, 1 */
+    bool no_plain;   /* a program of full length has overwritten the resident word */
+    bool bent;       /* the last row of the matrix is not 0, 0, 1 */
+    bool matrix_off; /* a fill has switched the whole matrix to translation only, or a command of the user may have */
 
     uint32_t lost;
     pgx_i_tex tex[4];
@@ -76,6 +77,9 @@ typedef struct pgx_i_context_s {
     int clips[8][4], clip_n; /* pgx_clip_push(); up to here state of the user, beginning at "lost" */
     uint32_t epoch;          /* grows whenever a list begins or is bound */
 } pgx_i_context;
+
+/* Words of a program that are written in one piece: two of these fit into the smallest sector of a circular list. */
+#define PGX_I_AT_ONCE 8
 
 typedef struct pgx_i_device_s {
     pgx_ringbuffer_t* rb;
@@ -313,6 +317,7 @@ PGX_INLINE uint32_t* pgx_i_translate_words(uint32_t* p, float x, float y) /* at 
 
     pgx_i.known[PGX_REG_MATRIX(0) / 128] |= 0x24u << (PGX_REG_MATRIX(0) / 4 & 31);
     pgx_i_keep(&p, PGX_REG_MATMULT, PGX_MATMULT_TRANSLATE);
+    pgx_i.matrix_off = false;
 
     return p;
 }

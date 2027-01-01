@@ -18,7 +18,9 @@
 extern uint32_t __stack;
 volatile uint32_t mbox[8]; /* request (number + 1), done, error, wait result, cycles of the GPU job */
 pgx_cmdlist_t CL;
-uint32_t bench[200][4]; /* CPU cycles, cycles from submitting to the end, words of the list, cycles of submitting */
+#define BENCH_MAX 400
+uint32_t bench[BENCH_MAX]
+              [4]; /* CPU cycles, cycles from submitting to the end, words of the list, cycles of submitting */
 #define CYC (*(volatile uint32_t*)0xe0001004)
 static void run(void);
 
@@ -95,7 +97,8 @@ static void run(void) {
         } else
 #endif
             if (r == 0x3000) {
-            for (int i = 0; test_cases[i].name; i++) {
+            memset(bench, 0, sizeof bench); /* not in the .bss on every board */
+            for (int i = 0; i < BENCH_MAX && test_cases[i].name; i++) {
                 const char* q = test_cases[i].name;
                 /* not in the original, or crashes there */
                 if (BENCH_SKIP && (q[0] == 'e' || (q[0] == 'v' && q[2] == 'r' && q[3] == 'a' && q[4] == 's')))

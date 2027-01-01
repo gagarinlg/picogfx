@@ -12,6 +12,8 @@ It is written from a hardware manual (`HARDWARE.md`, not part of this repository
 | `include/pgx_vg.h` | Vector graphics, vector fonts, TSVG |
 | `include/pgx_ext.h` | Functions the original interface does not have |
 | `include/pgx_filter.h` | Image filters and colour conversions of the original library |
+| `include/pgx_regs.h` | Names of the registers |
+| `include/pgx_nema_names.h` | The original names as macros, generated |
 | `include/pgx_raw.h` | Registers, program memory and job ring, for programs below the usual interface |
 | `compat/` | Headers with the original file names, for existing programs |
 | `src/` | The library. Compile all files |
@@ -27,6 +29,8 @@ It is written from a hardware manual (`HARDWARE.md`, not part of this repository
 1. Compile `src/*.c` and the platform code for your chip, see [Chips](#chips), with the include paths `include/` and `port/`.
 2. Call `pgx_init()`, and `pgx_vg_init(width, height)` for vector graphics.
 3. Create a command list, bind it, draw, submit it, wait. See `examples/hello.c`.
+
+The platform code has a heap of 256 KB. Vector graphics needs one byte per pixel of it for the stencil, so for 800x480 pixels set `-DPGX_HEAP_SIZE=...` to 384000 more than the command lists and the 1 KB ring need, or hand over memory of your own with `pgx_vg_init_stencil_prealloc()`.
 
 `pgx_get_error()` and `pgx_vg_get_error()` tell what went wrong; an error is reported once.
 
@@ -51,7 +55,7 @@ Programs written for the original interface need no changes to their source:
 - add `compat/` to the include path; its headers define the original names as macros, or
 - define `PGX_NEMA_NAMES` and include `pgx.h`, `pgx_vg.h` and so on.
 
-The interface is that of version 1.4.17 (vector graphics 1.1.14): all functions, 308 constants and all structures with the same layout. The 81 `nema_` functions that the original library exports without declaring them in a header are in `pgx_raw.h`, `pgx_filter.h` and `pgx_vg.h`.
+The interface is that of version 1.4.17 (vector graphics 1.1.14): all functions, constants and structures with the same layout. The 81 `nema_` functions that the original library exports without declaring them in a header are in `pgx_raw.h`, `pgx_filter.h` and `pgx_vg.h`.
 
 **The pictures are the same.** With the original names and with the `pgx_` names every function draws the same pixels as the original, also where the original does something odd. Where that looked like a mistake, a second function with a name of its own does it properly, see below. What still differs is listed under [Differences](#differences-from-the-original).
 
@@ -113,20 +117,23 @@ Known differences in the pictures, all others are mistakes of this library:
 Other differences:
 
 - `pgx_texture_size()` rounds the height up as well for formats in Morton order.
+- After vector graphics, filters and `pgx_clear()` the blend mode, colours, constants, clip rectangle and textures that the program has set are valid again. The original leaves what it needed itself, so a drawing that follows without setting them anew can differ.
+- After an image of size 0, also the last step of `pgx_transition_fade_zoom()`, the matrix stays as it was; the original writes one that cannot be used.
+- `pgx_draw_rounded_rect()` and dashes return for every argument; the original does not with sizes around 10^9.
 - Locked paints act on each letter of a text.
 - Mask formats with the other bit order (`PGX_A1LE` and so on) are accepted.
 
 ## Speed
-CPU and GPU time of the 180 comparable test pictures, sums in cycles. The library is measured against the original with the same test program, on the STM32U5G9J-DK2 and the STM32H7S78-DK:
+CPU and GPU time of the comparable test pictures (185 and 181), sums in cycles. The library is measured against the original with the same test program, on the STM32U5G9J-DK2 and the STM32H7S78-DK:
 
 | | CPU | GPU |
 |---|---|---|
 | STM32U5G9 | 79 % of the original | 92 % |
-| STM32H7S7 | 39 % | 68 % |
+| STM32H7S7 | 39 % | 67 % |
 
 No single picture takes longer, up to 1 % that depends on where the linker puts things. The exception is the clip-buffer case above, in which the original draws nothing.
 
-Every source file asks GCC for `-O3` by pragma, so the optimisation level of the project does not matter. To save flash, remove the pragma.
+Every source file asks GCC for `-O3` by pragma, so the optimisation level of the project does not matter. To save flash, remove the pragma. The whole library is about 200 KB on a Cortex-M7. Compile with `-ffunction-sections -fdata-sections` and link with `-Wl,--gc-sections`, then only what is used counts: 13 KB for a single rectangle, about 120 KB for `examples/hello.c` with its vector graphics and text.
 
 ## Limits
 - No depth buffer: neither variant has one. The functions exist and do nothing.
@@ -147,11 +154,12 @@ python test/units.py build/own_h7s7.elf h7s7                                    
 python test/maths.py build/own_h7s7.elf build/vendor_h7s7.elf h7s7 200                 # mathematical functions
 python test/fuzz.py build/own_h7s7.elf build/vendor_h7s7.elf h7s7 100                  # random arguments
 python test/fuzz_vg.py build/own_h7s7.elf build/vendor_h7s7.elf h7s7 100               # random vector graphics
+python test/sequences.py build/own_h7s7.elf build/vendor_h7s7.elf h7s7 500            # random sequences of state changes
 python test/blend.py build/own_h7s7.elf build/vendor_h7s7.elf h7s7 blit 2              # combinations of blend operations
 python -m nemac.test gcc                                                               # the shader compiler
 python test/board/board.py u5g9 --show sheet.png                                       # on a board; --show: on its display as well
 ```
-There are 209 test pictures. Those that exist in the original have to be the same in every pixel, including alpha, and leave the same error codes; the few with a tolerance are marked in the table in `test/cases.c`. The others, and those that differ on purpose, are compared with the checksums in `test/reference/`. Without `VENDOR`, use `-` in place of the vendor's program; then all pictures are compared with the checksums. `UPDATE=1` writes new ones: look at the pictures before committing them.
+There are 209 test pictures. Those that exist in the original have to be the same in every pixel, including alpha, and leave the same error codes. The others, and those that differ on purpose, are compared with the checksums in `test/reference/`. Without `VENDOR`, use `-` in place of the vendor's program of `compare.py`; then all pictures are compared with the checksums. `lists.py`, `units.py` and the compiler's test do not need it, the others do. `UPDATE=1` writes new ones: look at the pictures before committing them.
 
 The simulator rounds the smoothed edges of triangles in its own way. So its pictures are not those of a chip, but the comparison of both libraries is valid, and has been repeated on both boards.
 
@@ -159,6 +167,7 @@ The simulator rounds the smoothed edges of triangles in its own way. So its pict
 | File | Command |
 |---|---|
 | `include/pgx_nema_names.h`, `compat/` | `python tools/make_names.py` |
+| `test/tsvg_data.h` | `python test/make_tsvg.py` |
 | filter programs | `python tools/make_filters.py` |
 | `src/pgx_shader_blur.h` | `python -m nemac shaders/blur3d.frag -o src/pgx_shader_blur.h`, then put the two licence lines on top again |
 

@@ -118,9 +118,9 @@ void t_list(int kind, int pad) {
     if (kind == 1)
         CL = nema_cl_create();
     else
-        CL = nema_cl_create_sized(kind == 2 ? 4096 : 1 << 20);
-    if (kind == 2)
-        nema_cl_bind_sectored_circular(&CL, 4);
+        CL = nema_cl_create_sized(kind >= 2 ? 4096 : 1 << 20);
+    if (kind >= 2) /* 3: the smallest sectors, 64 words */
+        nema_cl_bind_sectored_circular(&CL, kind == 2 ? 4 : 16);
 }
 
 void t_run(int i) {

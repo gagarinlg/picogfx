@@ -503,7 +503,7 @@ int pgx_image_table(const pgx_image_t* dst, const pgx_image_t* src, const pgx_bu
 int pgx_image_warp(const pgx_image_t* dst, const pgx_image_t* src, const pgx_image_t* map, uint32_t mode) {
     if (!pgx_i_usable(dst, src) || !pgx_i_usable(dst, map) || dst->w != map->w || dst->h != map->h)
         return -1;
-    if (pgx_format_size(map->format) != 4 || dst->base == src->base || dst->base == map->base)
+    if (pgx_stride_size(map->format, 0, 8) != 32 || dst->base == src->base || dst->base == map->base)
         return -1;
 
     pgx_i.lost |= IMAGES | PGX_LOST_TEX(2);

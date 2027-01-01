@@ -8,7 +8,7 @@ The beginning of the list is moved step by step, so that different commands fall
 import os, sys
 from compare import HERE, Machine, arguments, errors
 
-GROWING, CIRCULAR, STEPS = 1, 2, 4
+GROWING, CIRCULAR, SMALL, STEPS = 1, 2, 3, 4
 
 def main(elf, chip, names):
     sim = os.path.join(HERE, '..', 'build', 'pgx_sim.dll')
@@ -24,7 +24,7 @@ def main(elf, chip, names):
         for i, name in cases: expected[name] = m.picture(i)[0], errors(m, prefix)
 
     bad = 0
-    for kind in GROWING, CIRCULAR:
+    for kind in GROWING, CIRCULAR, SMALL:
         for step in range(STEPS):
             m.call('t_list', kind, 11 * step)
             for i, name in cases:
@@ -33,9 +33,9 @@ def main(elf, chip, names):
                 different = sum(picture[k:k + 4] != expected[name][0][k:k + 4] for k in range(0, len(picture), 4))
                 if different or counts[0] or found != expected[name][1]:
                     bad += 1
-                    print('%-18s %s, step %d: %d pixels different, errors %x %x %s' % (name, ('growing', 'circular')[kind - 1], step, different, *found, text.split('\n')[0][:100]))
+                    print('%-18s %s, step %d: %d pixels different, errors %x %x %s' % (name, ('growing', 'circular', 'small sectors')[kind - 1], step, different, *found, text.split('\n')[0][:100]))
 
-    print('%d pictures with %d lists, %d failed' % (len(cases), 2 * STEPS, bad))
+    print('%d pictures with %d lists, %d failed' % (len(cases), 3 * STEPS, bad))
     return bad != 0
 
 if __name__ == '__main__':

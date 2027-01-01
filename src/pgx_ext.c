@@ -316,8 +316,8 @@ static void borders(int from, int size, int a, int b, int out[4]) {
 
 void pgx_blit_nine_patch(int x, int y, int w, int h, int left, int top, int right, int bottom) {
     const pgx_i_tex* t = &pgx_i.tex[pgx_i.fg >= 0 ? pgx_i.fg : 1];
-    if (w <= 0 || h <= 0 || left < 0 || top < 0 || right < 0 || bottom < 0 || left + right > t->w
-        || top + bottom > t->h)
+    if (w <= 0 || h <= 0 || left < 0 || top < 0 || right < 0 || bottom < 0 || left > t->w || top > t->h
+        || right > t->w - left || bottom > t->h - top)
         return;
 
     int sx[4] = {0, left, t->w - right, t->w}, sy[4] = {0, top, t->h - bottom, t->h}, dx[4], dy[4];

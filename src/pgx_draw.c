@@ -38,7 +38,7 @@ static bool same_pieces(void) {
 
 /* Both ends are drawn. The registers of the two corners are those of vertices 0 and 1, which accept negative values. */
 void pgx_raster_line(int x0, int y0, int x1, int y1) {
-    if ((x0 == x1 || y0 == y1) && !same_pieces()) {
+    if ((x0 == x1 || y0 == y1) && !same_pieces() && !(pgx_i.flags & PGX_CULL_ALL)) { /* lines are not hidden */
         pgx_i_rect(pgx_i_min(x0, x1), pgx_i_min(y0, y1), pgx_i_max(x0, x1) + 1, pgx_i_max(y0, y1) + 1);
         return;
     }
@@ -348,20 +348,24 @@ PGX_INLINE uint32_t* put_corner(uint32_t* p, int i, corner_t c) {
     return p + 4;
 }
 
-static uint32_t before_shape(const corner_t* v) /* returns the bit for the gradient */
-{
+/* returns the bit for the gradient, which the GPU begins at the uppermost of the n corners */
+static uint32_t before_shape(const corner_t* v, int n) {
     if (pgx_i.lost)
         pgx_i_restore(~PGX_LOST_GRAD);
     if (!pgx_i.gradient)
         return 0;
 
-    pgx_i_gradient(v[0].x >> 16, v[0].y >> 16);
+    const corner_t* top = v;
+    for (int i = 1; i < n; i++)
+        if (v[i].y < top->y || (v[i].y == top->y && v[i].x < top->x))
+            top = v + i;
+    pgx_i_gradient(top->x >> 16, top->y >> 16);
 
     return PGX_DRAW_GRADIENT;
 }
 
 static void triangle(const corner_t* v, uint32_t aa) {
-    const uint32_t gradient = before_shape(v);
+    const uint32_t gradient = before_shape(v, 3);
     uint32_t* p = pgx_i_room(14);
     if (!p)
         return;
@@ -390,7 +394,7 @@ static uint32_t turned(uint32_t aa, int k) {
 PGX_INLINE void strip(const corner_t* v, int i, uint32_t aa) {
     uint32_t* p;
     if (!i || pgx_i.gradient) {
-        aa |= before_shape(v);
+        aa |= before_shape(v, 4);
         p = pgx_i_room(18);
         if (!p)
             return;
@@ -515,7 +519,7 @@ PGX_INLINE uint32_t* put_quad(uint32_t* p, uint32_t aa) {
 
 /* The strips of a filled circle, one below and one above the centre in turn. The corners move on by one place with
    every strip, so that two of the four x are already there. x: distances from the centre. */
-#define STRIPS 4 /* so many at once, as the smallest sectors and pieces of lists are not much larger */
+#define STRIPS 4 /* so many at once, as pieces of lists are not much larger */
 
 static void slices(corner_t centre, const corner_t* d, int n, uint32_t sides) {
     if (pgx_i.gradient) { /* its origin is the first corner of every piece */
@@ -541,15 +545,16 @@ static void slices(corner_t centre, const corner_t* d, int n, uint32_t sides) {
 
     if (pgx_i.lost)
         pgx_i_restore(~PGX_LOST_GRAD);
-    uint32_t* p = pgx_i_room(4 + 28 * STRIPS);
+    const int strips = pgx_i.cl->flags & PGX_CL_CIRCULAR && pgx_i.cl->sector_size < 128 ? 1 : STRIPS;
+    uint32_t* p = pgx_i_room(4 + 28 * strips);
     if (!p)
         return;
 
     p = put_x(put_x(p, 0, centre.x - d[0].x), 3, centre.x + d[0].x);
     for (int i = 0; i < n; i++) {
-        if (i && i % STRIPS == 0) {
+        if (i && i % strips == 0) {
             pgx_i_end(p);
-            p = pgx_i_room(28 * STRIPS);
+            p = pgx_i_room(28 * strips);
             if (!p)
                 return;
         }
@@ -630,9 +635,22 @@ void pgx_raster_rounded_rect(int x0, int y0, int w, int h, int r) {
         return;
 
     const int x1 = pgx_i_end_of(x0, w), y1 = pgx_i_end_of(y0, h);
-    r = w <= 2 && !same_pieces() ? 0 : pgx_clamp(r, 0, pgx_i_min(w, h) / 2);
-    if (x1 - x0 < 2 * r || y1 - y0 < 2 * r)
+    r = pgx_clamp(r, 0, pgx_i_min(w, h) / 2);
+    if (r > 0xffff || (int64_t)x1 - x0 < 2 * r || (int64_t)y1 - y0 < 2 * r)
         return; /* almost everything lies beyond the largest coordinate */
+
+    if (w <= 2 && !same_pieces()) {
+        if (r && pgx_i.flags & PGX_CULL_CCW) { /* hides areas, but not the lines at both ends */
+            uint32_t cull;
+            lines_begin(&cull);
+            pgx_i_rect(x0, y0, x1, y0 + 1);
+            pgx_i_rect(x0, y1 - 1, x1, y1);
+            pgx_i.flags = cull;
+            return;
+        }
+
+        r = 0;
+    }
 
     filled_pixels(x0 + r, y0 + r, x1 - r, y1 - r, r);
 }
@@ -737,10 +755,12 @@ static void smooth_box(float x, float y, float w, float h, float r) {
     }
 
     const bool composed = pgx_i_compose(x, y);
-    const float xa = x + r, xb = x + w - r, ya = y + r, yb = y + h - r, x1 = x + w, y1 = y + h;
-    quad(x, ya, x1, ya, x1, yb, x, yb, pgx_i.aa);
-    quad(xa, y, xb, y, xb, ya, xa, ya, pgx_i.aa);
-    quad(xa, yb, xb, yb, xb, y1, xa, y1, pgx_i.aa);
+    const float xa = x + r, xb = x + w - r, ya = y + r, yb = y + h - r, x1 = x + w;
+    /* corner plus size, as in the original library: that rounds differently from xb and yb */
+    const float right = xa + (w - 2 * r), low = ya + (h - 2 * r), bottom = yb + r;
+    quad(x, ya, x1, ya, x1, low, x, low, pgx_i.aa);
+    quad(xa, y, right, y, right, ya, xa, ya, pgx_i.aa);
+    quad(xa, yb, right, yb, right, bottom, xa, bottom, pgx_i.aa);
 
     const int q = steps(r);
     const step_t* points = quarter + (q / 4 - 2) * (q + 4) / 2; /* 0, 8, 20, 36, 56 */
@@ -779,18 +799,28 @@ static void smooth_box(float x, float y, float w, float h, float r) {
 
         if (pgx_i.lost)
             pgx_i_restore(~PGX_LOST_GRAD);
-        uint32_t* p = pgx_i_room(8 + 6 * q);
+        uint32_t* p = pgx_i_room(8 + 6 * 8);
         if (!p)
             break;
 
         p = put_corner(put_corner(p, 0, centre), 1, (corner_t){to_x[0], to_y[0]});
         const uint32_t command = PGX_DRAW_TRIANGLE | E1 | pgx_i.flags;
         for (int k = 1; k <= q; k++) {
+            if (k > 8 && k % 8 == 1) {
+                pgx_i_end(p);
+                p = pgx_i_room(6 * 8);
+                if (!p)
+                    break;
+            }
+
             p = put_corner(p, 1 + (k & 1), (corner_t){to_x[k], to_y[k]});
             p[0] = PGX_CMD_HOLD | PGX_REG_DRAW_CMD;
             p[1] = command;
             p += 2;
         }
+
+        if (!p)
+            break;
 
         pgx_i_end(p);
     }
@@ -1135,16 +1165,23 @@ void pgx_draw_rounded_rect(int x0, int y0, int w, int h, int r, uint32_t c) {
     }
 
     pgx_set_raster_color(c);
-    outline_pixels(x0 + r, y0 + r, pgx_i_end_of(x0, w) - r, pgx_i_end_of(y0, h) - r, r);
+    const int x1 = pgx_i_end_of(x0, w), y1 = pgx_i_end_of(y0, h);
+    if (r > 0xffff || (int64_t)x1 - x0 < 2 * r || (int64_t)y1 - y0 < 2 * r)
+        return; /* almost everything lies beyond the largest coordinate */
+
+    outline_pixels(x0 + r, y0 + r, x1 - r, y1 - r, r);
 }
 
 void pgx_fill_circle(int x, int y, int r, uint32_t c) {
     pgx_set_raster_color(c);
     if (r <= 0 || r > 0xffff || x < -0x20000 || x > 0x20000 || y < -0x20000 || y > 0x20000)
         return; /* far outside */
-    if (r == 1 && !same_pieces())
+    if (r == 1 && !same_pieces()) {
+        uint32_t cull;
+        lines_begin(&cull);
         pgx_i_rect(x - 1, y - 1, x + 1, y + 1);
-    else
+        pgx_i.flags = cull;
+    } else
         filled_pixels(x, y, x, y, r);
 }
 
@@ -1347,6 +1384,8 @@ static float hole_of_quad(const float* v) /* half the distance of a corner from 
 /* Outline of a polygon with 3 or 4 corners. Two triangles for every edge, of which the sides along the outline are
    smooth. Like the original it draws nothing if a quad is not convex; pgx_vg_draw_path() can do that. */
 static void outline(const float* v, int n, float w, uint32_t rgba) {
+    if (w < 0)
+        w = 1; /* like the original library */
     if (!(w > 0)) {
         if (n == 3)
             pgx_set_raster_color(rgba);
@@ -1400,7 +1439,7 @@ static void outline(const float* v, int n, float w, uint32_t rgba) {
         /* inside and outside in turn: every triangle takes over two corners from the one before, which stay in the
            registers */
         static const uint32_t smooth[3] = {E2 | E3, E0, E1};
-        before_shape(p[0]);
+        before_shape(p[0], 1);
         uint32_t* q = pgx_i_room(8);
         if (q)
             pgx_i_end(put_corner(put_corner(q, 0, p[0][0]), 2, p[1][0]));
