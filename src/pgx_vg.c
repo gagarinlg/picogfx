@@ -413,7 +413,7 @@ static PGX_THREAD_LOCAL struct {
     uint32_t lost;
     int      gradient;
     /* direct drawing */
-    bool     collect;
+    extent  *measured;          /* the pieces of a cut shape are not drawn but measured */
 } g;
 
 static void take_matrix(const float *m) { pgx_i_copy9(g.m, m); g.flat = affine(m); }
@@ -515,10 +515,48 @@ static void spoke(point a, point b, bool thin, float limit)
     pgx_i_clip(g.clip[0], g.clip[1], g.clip[2], g.clip[3]);
 }
 
+/* With the vector unit the GPU also transforms the points. They are in the list as they are in the path. */
+#define FLOAT_X(n) (PGX_REG_VERTEX_X(n) + 0x200u)
+#define FLOAT_Y(n) (PGX_REG_VERTEX_Y(n) + 0x200u)
+
+PGX_INLINE uint32_t *float_vertex(uint32_t *w, int n, point p)
+{
+    w[0] = FLOAT_X(n);
+    w[1] = pgx_i_bits(p.x);
+    w[2] = FLOAT_Y(n);
+    w[3] = pgx_i_bits(p.y);
+    return w + 4;
+}
+
+PGX_INLINE uint32_t *fan_back(uint32_t *w)
+{
+    w[0] = PGX_REG_FAN_X;
+    w[1] = g.fan_x;
+    w[2] = PGX_REG_FAN_Y;
+    w[3] = g.fan_y;
+    g.fan_moved = false;
+    return w + 4;
+}
+
 static void edge(point a, point b)
 {
-    if (pgx_i_dev.vg) POLY(2, PGX_DRAW_FAN_EDGE | g.aa, a.x, a.y, b.x, b.y);
-    else spoke(a, b, thin_spoke(a, b), g.linked && !g.begun ? 0.01f : 0);
+    if (!pgx_i_dev.vg) {
+        spoke(a, b, thin_spoke(a, b), g.linked && !g.begun ? 0.01f : 0);
+        return;
+    }
+
+    if (g.measured) {
+        extend(g.measured, a.x, a.y);
+        extend(g.measured, b.x, b.y);
+        return;
+    }
+
+    if (g.fan_moved) {                                          /* by quick_curve() */
+        uint32_t *w = pgx_i_room(4);
+        if (!w) return;
+        pgx_i_end(fan_back(w));
+    }
+    POLY(2, PGX_DRAW_FAN_EDGE | g.aa, a.x, a.y, b.x, b.y);
 }
 
 static point clamped(point p)
@@ -556,29 +594,6 @@ static PGX_RARE void cut_edge(point a, point b)
         edge(u, v);
         u = v;
     }
-}
-
-/* With the vector unit the GPU also transforms the points. They are in the list as they are in the path. */
-#define FLOAT_X(n) (PGX_REG_VERTEX_X(n) + 0x200u)
-#define FLOAT_Y(n) (PGX_REG_VERTEX_Y(n) + 0x200u)
-
-PGX_INLINE uint32_t *float_vertex(uint32_t *w, int n, point p)
-{
-    w[0] = FLOAT_X(n);
-    w[1] = pgx_i_bits(p.x);
-    w[2] = FLOAT_Y(n);
-    w[3] = pgx_i_bits(p.y);
-    return w + 4;
-}
-
-PGX_INLINE uint32_t *fan_back(uint32_t *w)
-{
-    w[0] = PGX_REG_FAN_X;
-    w[1] = g.fan_x;
-    w[2] = PGX_REG_FAN_Y;
-    w[3] = g.fan_y;
-    g.fan_moved = false;
-    return w + 4;
 }
 
 PGX_INLINE void quick_edge(point p)
@@ -665,18 +680,31 @@ static void halve_cubic(point a, point b, point c, point e, int depth)
     halve_cubic(m, r, ce, e, depth + 1);
 }
 
+static void quick_curve(const point *p, int n, uint32_t cmd);
+
 /* A curve inside the guard rectangle goes to the GPU or becomes chords. One outside is halved until its parts are inside or on one side
    of the rectangle, where only the ends matter. */
 static void curve(const point *p, int depth)
 {
     if (g.cut) {
+        /* With the vector unit the original library no longer follows a curve that is so close to the border. */
+        const float band = pgx_i_dev.vg ? 50 : 0;
         int in = 0;
+        bool beyond = false;
         for (int i = 0; i < 4; i++) {
-            const float c = g.guard[i];
-            int out = 0;
-            for (int j = 0; j < 4; j++) { float q = i & 1 ? p[j].y : p[j].x; out += i < 2 ? q < c : q > c; }
-            if (out == 4) { cut_edge(p[0], p[3]); return; }
+            const float c = g.guard[i], near = i < 2 ? c + band : c - band;
+            int out = 0, close = 0;
+            for (int j = 0; j < 4; j++) {
+                const float q = i & 1 ? p[j].y : p[j].x;
+                out += i < 2 ? q < c : q > c;
+                close += i < 2 ? q < near : q > near;
+            }
+            beyond |= close == 4;
             in += !out;
+        }
+        if (in < 4 && beyond) {
+            cut_edge(p[0], p[3]);
+            return;
         }
         if (in < 4 && depth < 12) {
             #define MIDDLE(a, b) { 0.5f * ((a).x + (b).x), 0.5f * ((a).y + (b).y) }
@@ -687,7 +715,19 @@ static void curve(const point *p, int depth)
             curve(r, depth + 1);
             return;
         }
-        if (in == 4 && pgx_i_dev.vg) { POLY(4, PGX_DRAW_FAN_CUBIC | g.aa, p[0].x, p[0].y, p[1].x, p[1].y, p[2].x, p[2].y, p[3].x, p[3].y); return; }
+        if (pgx_i_dev.vg) {
+            if (in == 4 && g.measured) {
+                const float d[6] = { p[1].x, p[1].y, p[2].x, p[2].y, p[3].x, p[3].y };
+                extend(g.measured, p[0].x, p[0].y);
+                g.measured->x = p[0].x;
+                g.measured->y = p[0].y;
+                extend_cubic(g.measured, d);
+            } else if (in == 4) {
+                g.p = p[0];
+                quick_curve(p + 1, 3, PGX_DRAW_FAN_CUBIC);
+            } else cut_edge(p[0], p[3]);
+            return;
+        }
     }
     const int n = pgx_i_max(chords(p[0].x - 2 * p[1].x + p[2].x, p[0].y - 2 * p[1].y + p[2].y, 6), chords(p[1].x - 2 * p[2].x + p[3].x, p[1].y - 2 * p[2].y + p[3].y, 6));
     const float step = 1 / (float)n;
@@ -1459,8 +1499,13 @@ static PGX_RARE void convert(uint8_t rule, const pgx_img_obj_t *mask)
     const bool done = g.inverting || g.stroking;                /* the stencil is the coverage already, which has to arrive in r, g, b */
     if (done) pgx_i_tex_regs(3, &s);
     if (pgx_i_dev.vg) {
-        put(&p, LO_READ_XY(3, 1), 0);
-        put(&p, LO_IDLE, mask ? HI(0, 0, 0, 0, 0, 0, A_MAD, 1, 0, ZERO, 0) : HI(C_B, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0));
+        if (mask && done) {                                     /* the blend unit multiplies */
+            pgx_i_set(PGX_REG_ROP, PGX_BL_DST_IN);
+            put(&p, LO_IDLE, HI_R0);
+        } else {
+            put(&p, LO_READ_XY(3, 1), 0);
+            put(&p, LO_IDLE, mask ? HI(0, 0, 0, 0, 0, 0, A_MAD, 1, 0, ZERO, 0) : HI(C_B, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0));
+        }
         run_program(&p, mask ? CODE_PRELOAD(1, 0, 0) : 0, 0);
     } else {
         if (done || (rule == PGX_VG_FILL_NON_ZERO && coverages())) {
@@ -1505,6 +1550,14 @@ static PGX_RARE void turned(const float *m, float x, float y, float w, float h)
     g.turned = true;
 }
 
+static void fan_between(const float *box)
+{
+    g.centre[0] = g.fan[0] = (float)((pgx_i_floor(box[0]) + pgx_i_ceil(box[2])) / 2);
+    g.centre[1] = g.fan[1] = (float)((pgx_i_floor(box[1]) + pgx_i_ceil(box[3])) / 2);
+    g.fan_x = pgx_i_fx(g.fan[0]);
+    g.fan_y = pgx_i_fx(g.fan[1]);
+}
+
 /* The centre of the fan: the middle of the box around the shape, whose sides are at whole numbers. With the vector unit all this is
    in the coordinates of the path. */
 void pgx_v_aim(const float *box, const float *m)
@@ -1516,8 +1569,15 @@ void pgx_v_aim(const float *box, const float *m)
         g.fan[0] = (float)((x0 + x1) / 2);
         g.fan[1] = (float)((y0 + y1) / 2);
     } else if (g.cut) {
-        g.centre[0] = g.fan[0] = 0.5f * (g.guard[0] + g.guard[2]);
-        g.centre[1] = g.fan[1] = 0.5f * (g.guard[1] + g.guard[3]);
+        point low = { g.guard[2], g.guard[3] }, high = { g.guard[0], g.guard[1] };
+        for (int i = 0; i < 4; i++) {
+            const point p = clamped(apply(m, box[i & 1 ? 2 : 0], box[i & 2 ? 3 : 1]));
+            low.x = pgx_i_minf(low.x, p.x);
+            low.y = pgx_i_minf(low.y, p.y);
+            high.x = pgx_i_maxf(high.x, p.x);
+            high.y = pgx_i_maxf(high.y, p.y);
+        }
+        fan_between((const float[4]){ low.x, low.y, high.x, high.y });
     } else {
         const float x = 0.5f * (float)(x0 + x1), y = 0.5f * (float)(y0 + y1);
         const point c = apply(m, x, y);
@@ -1709,8 +1769,19 @@ static void vertex_matrix(const float *m)
 void pgx_v_add_fill(const pgx_v_shape *s, const float *m)
 {
     static const sink k = { fill_move, fill_line, fill_quad, fill_cubic, fill_close, 0 };
-    start_adding();
     take_matrix(m);
+
+    if (g.cut && pgx_i_dev.vg) {                                /* the fan is in the middle of what is left */
+        extent e = { { 1e30f, 1e30f, -1e30f, -1e30f }, 0, 0, 0 };
+        g.measured = &e;
+        g.open = false;
+        walk(s, &k);
+        fill_close();
+        g.measured = 0;
+        if (e.box[0] <= e.box[2]) fan_between(e.box);
+    }
+
+    start_adding();
     if (g.quick) vertex_matrix(m);
     g.open = false;
     g.linked = g.inverting;
