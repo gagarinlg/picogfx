@@ -20,6 +20,7 @@
 PGX_THREAD_LOCAL pgx_v_context pgx_v;
 
 #define GUARD 8192.0f /* coordinates beyond it are cut, far inside the 16.16 range */
+#define REACH 32000   /* coordinates of a path that the vector unit still transforms itself */
 #define LOST  (PGX_LOST_BLEND | PGX_LOST_CONST | PGX_LOST_COLOR | PGX_LOST_TEX(1) | PGX_LOST_TEX(2) | PGX_LOST_TEX(3))
 #define ZERO  4 /* operand C = C0, which is 0 during all of this */
 
@@ -102,6 +103,11 @@ static float row_y(const float* m) {
     return m[3] == 0 ? fabsf(m[4]) : pgx_i_sqrt(m[3] * m[3] + m[4] * m[4]);
 }
 
+/* A pixel in the coordinates of the path. The original library does not divide by very small scales. */
+PGX_INLINE float pixel_along(float row) {
+    return row > 0.001f ? 1 / row : 1;
+}
+
 /* Is a line thin, that is, not wider than a pixel? The original library asks for the larger of both scales, and it
    lowers the alpha only if they are the same. Without vector unit the width before the matrix must not be more than 1
    either. */
@@ -119,7 +125,14 @@ bool pgx_v_thin(const float* m, float width, float* alpha) {
         return width <= 1;
     }
 
-    return thin_line_width(m, width, alpha) && (pgx_i_dev.vg || width <= 1);
+    if (!thin_line_width(m, width, alpha))
+        return false;
+    if (pgx_i_dev.vg || width <= 1)
+        return true;
+
+    *alpha = 1;
+
+    return false;
 }
 
 typedef struct point_s {
@@ -144,10 +157,29 @@ typedef struct sink_s {
     void (*quad)(point a, point p);
     void (*cubic)(point a, point b, point p);
     void (*close)(void);
-    void (*extreme)(point p); /* only for the box around a path: arcs give their outermost points instead of curves */
+    void (*border)(point p);    /* lines and closings along the border of what can be drawn, without a stroke */
+    void (*border_close)(void); /* both only for paths that get cut */
+    void (*nowhere)(void);      /* only for areas: a path begins with a polygon without points */
+    void (*blank)(void);        /* only for lines: a polyline without points */
+    void (*extreme)(point p);   /* only for the box around a path: arcs give their outermost points instead of curves */
+    void (*closed_twice)(point p); /* only for lines: closed there where no part is open */
 } sink;
 
-static PGX_THREAD_LOCAL bool of_an_arc; /* the curve that is drawn */
+/* What closes a part of a path. It makes a difference for dashes. */
+typedef enum closing_e {
+    CLOSED_BY_CLOSE,
+    CLOSED_BY_POLYGON,
+    CLOSED_BY_BOTH
+} closing_t;
+
+static PGX_THREAD_LOCAL uint8_t closing;
+/* Dashes end at an absolute MOVE only. Of other segments behind a closed part the original library takes no notice. */
+static PGX_THREAD_LOCAL bool unnoticed;
+static PGX_THREAD_LOCAL bool of_an_arc;   /* the curve that is drawn */
+static PGX_THREAD_LOCAL bool arc_goes_on; /* and it is not its last one, so the next one connects smoothly */
+static PGX_THREAD_LOCAL point arc_from;   /* the start of a piece that is not the first one, calculated anew */
+static PGX_THREAD_LOCAL bool arc_again;   /* arc_from is valid */
+static PGX_THREAD_LOCAL bool arc_runs;    /* and it is not its first one */
 static PGX_THREAD_LOCAL const float* path_matrix;
 static PGX_THREAD_LOCAL bool more_parts; /* another part of the path follows the one that is being closed */
 
@@ -156,9 +188,12 @@ static PGX_THREAD_LOCAL bool more_parts; /* another part of the path follows the
 static PGX_RARE void arc_extremes(const sink* k, const pgx_v_shape* s, point c, float rx, float ry, float co, float si,
                                   float a0, float da) {
     const float angle[2] = {atan2f(-si * ry, co * rx), atan2f(co * ry, si * rx)};
+    const float wide = pgx_i_sqrt(rx * rx * (co * co) + ry * ry * (si * si)),
+                high = pgx_i_sqrt(rx * rx * (si * si) + ry * ry * (co * co));
+    const float across = (rx * rx - ry * ry) * co * si; /* the outermost points lie beside the axes if it is turned */
     const point reach[2] = {
-        {pgx_i_sqrt(rx * rx * (co * co) + ry * ry * (si * si)), 0},
-        {0, pgx_i_sqrt(rx * rx * (si * si) + ry * ry * (co * co))},
+        {wide, across / wide},
+        {across / high, high},
     };
     const float full = 2 * PGX_PI;
 
@@ -187,27 +222,28 @@ static PGX_RARE void arc(const sink* k, const pgx_v_shape* s, point p, const flo
         (X) * s->sx + s->ox, (Y) * s->sy + s->oy                                                                       \
     }
 
+    const float radian = PGX_PI / 180, degree = 57.29578f;
+
     /* The original library turns the ellipse further if the matrix turns or mirrors: by the angle of the matrix, but
        with its radians taken for degrees. */
     float degrees = d[2];
     if (!k->extreme && !pgx_v.exact_paths)
         degrees += atan2f(path_matrix[3], path_matrix[0]);
-    const float turned = degrees * (PGX_PI / 180);
+    const float turned = degrees * radian;
     /* not exact at 90 degrees, on purpose */
     float rx = fabsf(d[0]), ry = fabsf(d[1]), co = cosf(turned), si = sinf(turned);
-    if (rx < 1e-6f || ry < 1e-6f || (p.x == e.x && p.y == e.y)) {
+    if (rx <= 1e-5f || ry <= 1e-5f || (p.x == e.x && p.y == e.y)) {
         k->line(OUT(e.x, e.y));
         return;
     }
 
-    /* Both ends in a space where the ellipse is a circle with the radius 1. With half circles, which are common, the
-       last bit of these divisions decides whether the centre lies beside the line between the ends, so they have to be
-       done like this. */
+    /* Both ends in a space where the ellipse is a circle with the radius 1. Here and below the order of the
+       calculations is that of the original library, as the last bit can decide about a pixel. */
     const point t0 = {co * p.x + si * p.y, co * p.y - si * p.x}, t1 = {co * e.x + si * e.y, co * e.y - si * e.x};
     point u0 = {t0.x / rx, t0.y / ry}, u1 = {t1.x / rx, t1.y / ry};
     float dx = u0.x - u1.x, dy = u0.y - u1.y, side = 1 / (dx * dx + dy * dy) - 0.25f;
     if (side < 0) { /* too far away from each other: the smallest ellipse that reaches both */
-        const float grow = 0.5f * pgx_i_len(dx, dy);
+        const float grow = pgx_i_sqrt((dx * dx + dy * dy) * 0.25f);
         rx *= grow;
         ry *= grow;
         u0 = (point){t0.x / rx, t0.y / ry};
@@ -217,58 +253,345 @@ static PGX_RARE void arc(const sink* k, const pgx_v_shape* s, point p, const flo
         side = 0;
     }
 
-    side = pgx_i_sqrt(side) * (large != sweep ? 1.0f : -1.0f);
+    side = pgx_i_sqrt(side);
 
-    const point middle = {0.5f * (u0.x + u1.x) + side * dy, 0.5f * (u0.y + u1.y) - side * dx};
-    float a0 = atan2f(u0.y - middle.y, u0.x - middle.x), da = atan2f(u1.y - middle.y, u1.x - middle.x) - a0;
-    if (sweep && da < 0)
-        da += 2 * PGX_PI;
-    if (!sweep && da > 0)
-        da -= 2 * PGX_PI;
-    if (!(fabsf(da) < 1e3f)) { /* not a number */
+    const point half = {(u0.x + u1.x) * 0.5f, (u0.y + u1.y) * 0.5f}, aside = {dy * side, dx * side};
+    point middle = {aside.x + half.x, half.y - aside.y};
+    float a0 = atan2f(u0.y - middle.y, u0.x - middle.x) * degree,
+          a1 = atan2f(u1.y - middle.y, u1.x - middle.x) * degree;
+    const float between = a1 - a0;
+    if (((between < 0 ? between + 360 : between) < 180) == (large == sweep)) { /* it is the other centre */
+        middle = (point){half.x - aside.x, aside.y + half.y};
+        a0 = atan2f(u0.y - middle.y, u0.x - middle.x) * degree;
+        a1 = atan2f(u1.y - middle.y, u1.x - middle.x) * degree;
+    }
+
+    if (sweep && a0 > a1)
+        a1 += 360;
+    if (!sweep && a0 < a1)
+        a0 += 360;
+    if (!(fabsf(a1 - a0) < 1e3f)) { /* not a number */
         k->line(OUT(e.x, e.y));
         return;
     }
 
+    const point wide = {rx * middle.x, ry * middle.y};
+    const point centre = {co * wide.x - si * wide.y, si * wide.x + co * wide.y};
     if (k->extreme) {
-        const point centre = {co * rx * middle.x - si * ry * middle.y, si * rx * middle.x + co * ry * middle.y};
-        arc_extremes(k, s, centre, rx, ry, co, si, a0, da);
+        arc_extremes(k, s, centre, rx, ry, co, si, a0 * radian, (a1 - a0) * radian);
         k->line(OUT(e.x, e.y));
         return;
     }
 
-    const float turn = da < 0 ? -0.5f * PGX_PI : 0.5f * PGX_PI;
-    float c0 = pgx_i_cos_r(a0), s0 = pgx_i_sin_r(a0);
+    const float again = degrees / 180 * PGX_PI;
+    if (again != turned) {
+        co = cosf(again);
+        si = sinf(again);
+    }
 
-    /* quarters from the start and the rest, like the original library */
-    for (float rest = da; rest != 0;) {
-        const bool last = fabsf(rest) <= fabsf(turn) * 1.00001f;
-        const float step = last ? rest : turn, t = 4.0f / 3.0f * tanf(step / 4);
-        rest = last ? 0 : rest - turn;
-        a0 += step;
-        const float c1 = pgx_i_cos_r(a0), s1 = pgx_i_sin_r(a0);
-        const float u[6] = {middle.x + (c0 - t * s0),
-                            middle.y + (s0 + t * c0),
-                            middle.x + (c1 + t * s1),
-                            middle.y + (s1 - t * c1),
-                            middle.x + c1,
-                            middle.y + s1};
+    /* quarters from the start and the rest, each one turned from the angle 0 to its place */
+    const float quarter_turn = sweep ? 90.0f : -90.0f;
+    float from = a0 * radian;
+    bool first = true;
+    for (bool last = a0 == a1; !last;) {
+        const float next = a0 + quarter_turn;
+        last = sweep ? next >= a1 : next <= a1;
+        a0 = last ? a1 : next;
+        const float to = a0 * radian, angle = to - from, t = tanf(angle * 0.25f) * (4.0f / 3.0f);
+        const float ca = cosf(angle), sa = sinf(angle), c0 = cosf(from), s0 = sinf(from);
+        const point b = {t * sa + ca, sa - t * ca};
+        const point u[3] = {{c0 - t * s0, t * c0 + s0},
+                            {b.x * c0 - b.y * s0, b.x * s0 + b.y * c0},
+                            {ca * c0 - sa * s0, ca * s0 + sa * c0}};
         point q[3];
-        for (int i = 0; i < 3; i++)
-            q[i] = OUT(co * rx * u[2 * i] - si * ry * u[2 * i + 1], si * rx * u[2 * i] + co * ry * u[2 * i + 1]);
+        for (int i = 0; i < 3; i++) {
+            const float x = u[i].x * rx, y = u[i].y * ry;
+            q[i] = OUT(co * x - si * y + centre.x, si * x + co * y + centre.y);
+        }
+
         if (last)
             q[2] = OUT(e.x, e.y);
+        if (!first) {
+            const float x = c0 * rx, y = s0 * ry;
+            arc_from = OUT(co * x - si * y + centre.x, si * x + co * y + centre.y);
+        }
+
+        arc_again = !first;
+        first = false;
+        from = to;
         of_an_arc = true;
+        arc_goes_on = !last;
         k->cubic(q[0], q[1], q[2]);
-        of_an_arc = false;
-        c0 = c1;
-        s0 = s1;
+        of_an_arc = arc_goes_on = arc_again = false;
     }
 #undef OUT
 }
 
+/* ---- paths that reach out of the range of the GPU */
+/* With large coordinates enabled the original library puts such a path through its matrix and cuts it at a window. This
+   does the same with the same pieces, as they decide about the pixels, but without writing the result to memory: it
+   stands between the path and what draws it. Outside of the window the path runs along its border. */
+#define CUT_DEPTH 10 /* so often is a curve halved */
+#define CUT_BAND  50 /* curves that are completely that close to the border, or behind it, become lines */
+
+static PGX_THREAD_LOCAL struct cutter_s {
+    const float* matrix; /* 0: nothing is cut */
+    const sink* to;
+    bool due;        /* the shape is beyond the range, and that is allowed */
+    float low, high; /* the window, the same in both directions */
+    point at, start; /* not cut */
+} cutter;
+
+/* Without vector unit the original library forgets the matrix for a cut line that only became wider than one pixel by
+   it. */
+PGX_INLINE float cut_width(const float* m, float width) {
+    const float scaled = width * pgx_i_maxf(row_x(m), row_y(m));
+
+    return !pgx_i_dev.vg && !pgx_v.exact_thin && width <= 1 && scaled > 1 ? width : scaled;
+}
+
+/* The matrix of what is drawn: a path that gets cut is already in the coordinates of the target. */
+PGX_INLINE const float* geometry(const float* m) {
+    return cutter.matrix ? identity : m;
+}
+
+static bool nearly(float a, float b) {
+    return fabsf(a - b) <= 1e-5f * pgx_i_minf(fabsf(a), fabsf(b));
+}
+
+static bool nearly_there(point a, point b) {
+    return nearly(a.x, b.x) && nearly(a.y, b.y);
+}
+
+static bool in_window(point p) {
+    return p.x >= cutter.low && p.y >= cutter.low && p.x <= cutter.high && p.y <= cutter.high;
+}
+
+static point into_window(point p) {
+    return (point){pgx_i_minf(pgx_i_maxf(p.x, cutter.low), cutter.high),
+                   pgx_i_minf(pgx_i_maxf(p.y, cutter.low), cutter.high)};
+}
+
+/* Where the line from p to q crosses the sides of the window: top, bottom, left, right. Not more than two points, and
+   those right at the ends do not count. That check looks at the first point for all sides, as in the original library.
+ */
+static int window_sides(point p, point q, point x[2]) {
+    const float lo = cutter.low, hi = cutter.high;
+    const point from[4] = {{lo, lo}, {lo, hi}, {lo, lo}, {hi, lo}}, to[4] = {{hi, lo}, {hi, hi}, {lo, hi}, {hi, hi}};
+    const point d = {q.x - p.x, q.y - p.y};
+    int n = 0;
+
+    for (int i = 0; i < 4 && n < 2; i++) {
+        const point e = {to[i].x - from[i].x, to[i].y - from[i].y}, w = {p.x - from[i].x, p.y - from[i].y};
+        const float det = -(e.x * d.y) + d.x * e.y;
+        const float s = (-(d.y * w.x) + w.y * d.x) / det, t = (w.y * e.x - w.x * e.y) / det;
+        if (!(s >= 0 && s <= 1 && t >= 0 && t <= 1))
+            continue;
+
+        const point c = {d.x * t + p.x, d.y * t + p.y};
+        if (n == 1 && nearly_there(x[0], c))
+            continue;
+
+        x[n] = c;
+        if (!nearly_there(p, x[0]) && !nearly_there(q, x[0]))
+            n++;
+    }
+
+    return n;
+}
+
+typedef enum cut_end_e {
+    CUT_LINE,
+    CUT_CLOSE
+} cut_end_t;
+
+/* a line from p to q: what can be seen of it, and its way along the border */
+static void cut_line(point p, point q, cut_end_t kind) {
+    const sink* k = cutter.to;
+    const bool from = in_window(p), to = in_window(q);
+    point x[2] = {{0, 0}, {0, 0}};
+    const point a = into_window(p), b = into_window(q);
+
+    if (from && !to) {
+        window_sides(p, q, x);
+        k->line(x[0]);
+    } else if (!from && to) {
+        window_sides(p, q, x);
+        k->border(x[0]);
+    } else if (!from && window_sides(q, p, x) == 2) {
+        const bool ahead = nearly(a.x, x[0].x) || nearly(a.y, x[0].y); /* at the side where the line comes from */
+        k->border(x[ahead ? 0 : 1]);
+        k->line(x[ahead ? 1 : 0]);
+    } else if (!from && !nearly(a.x, b.x) && !nearly(a.y, b.y)) { /* around the corner that is closer to the line */
+        const float dx = q.x - p.x, dy = q.y - p.y;
+        const float u = (a.x - p.x) * dy - (b.y - p.y) * dx, v = (b.x - p.x) * dy - (a.y - p.y) * dx;
+        k->border(fabsf(u) < fabsf(v) ? (point){a.x, b.y} : (point){b.x, a.y});
+    }
+
+    if (kind == CUT_CLOSE)
+        (to ? k->close : k->border_close)();
+    else if (to)
+        k->line(q);
+    else
+        k->border(b);
+}
+
+static point halfway(point a, point b) {
+    return (point){(a.x + b.x) * 0.5f, (a.y + b.y) * 0.5f};
+}
+
+/* Are all points of a curve that close to one side, or behind it? */
+static bool beside_window(const point* p, int n) {
+    const float lo = cutter.low + CUT_BAND, hi = cutter.high - CUT_BAND;
+    bool left = true, right = true, above = true, below = true;
+    for (int i = 0; i < n; i++) {
+        left &= p[i].x < lo;
+        right &= p[i].x > hi;
+        above &= p[i].y < lo;
+        below &= p[i].y > hi;
+    }
+
+    return left || right || above || below;
+}
+
+static void cut_quad_piece(point a, point c, point e, point end) {
+    point rest[CUT_DEPTH][3], p[3] = {a, c, e};
+    for (int depth = 0;;) {
+        if (beside_window(p, 3)) {
+            cut_line(p[0], p[2], CUT_LINE);
+        } else if (depth == CUT_DEPTH || (in_window(p[0]) && in_window(p[1]) && in_window(p[2]))) {
+            cutter.to->quad(p[1], p[2]);
+        } else {
+            /* The second half gets the end of the whole curve instead of its own. The original library does that too,
+               and it makes a difference if there is more than one cut. */
+            const point right = halfway(p[1], p[2]), left = halfway(p[0], p[1]), middle = halfway(left, right);
+            rest[depth][0] = middle;
+            rest[depth][1] = right;
+            rest[depth][2] = end;
+            depth++;
+            p[1] = left;
+            p[2] = middle;
+            continue;
+        }
+
+        if (!depth)
+            return;
+
+        depth--;
+        for (int i = 0; i < 3; i++)
+            p[i] = rest[depth][i];
+    }
+}
+
+static void cut_cubic_piece(point a, point b, point c, point e) {
+    point rest[CUT_DEPTH][4], p[4] = {a, b, c, e};
+    for (int depth = 0;;) {
+        if (beside_window(p, 4)) {
+            cut_line(p[0], p[3], CUT_LINE);
+        } else if (depth == CUT_DEPTH || (in_window(p[0]) && in_window(p[1]) && in_window(p[2]) && in_window(p[3]))) {
+            cutter.to->cubic(p[1], p[2], p[3]);
+        } else {
+            const point u = halfway(p[0], p[1]), v = halfway(p[1], p[2]), w = halfway(p[2], p[3]);
+            const point uv = halfway(u, v), vw = halfway(v, w), middle = halfway(uv, vw);
+            rest[depth][0] = middle;
+            rest[depth][1] = vw;
+            rest[depth][2] = w;
+            rest[depth][3] = p[3];
+            depth++;
+            p[1] = u;
+            p[2] = uv;
+            p[3] = middle;
+            continue;
+        }
+
+        if (!depth)
+            return;
+
+        depth--;
+        for (int i = 0; i < 4; i++)
+            p[i] = rest[depth][i];
+    }
+}
+
+static point cut_apply(point p) {
+    return apply(cutter.matrix, p.x, p.y);
+}
+
+static void cut_move(point p) {
+    cutter.at = cutter.start = cut_apply(p);
+    cutter.to->move(into_window(cutter.at));
+}
+
+static void cut_to(point p) {
+    p = cut_apply(p);
+    cut_line(cutter.at, p, CUT_LINE);
+    cutter.at = p;
+}
+
+static void cut_quad(point a, point p) {
+    a = cut_apply(a);
+    p = cut_apply(p);
+    cut_quad_piece(cutter.at, a, p, p);
+    cutter.at = p;
+}
+
+static void cut_cubic(point a, point b, point p) {
+    a = cut_apply(a);
+    b = cut_apply(b);
+    p = cut_apply(p);
+    cut_cubic_piece(cutter.at, a, b, p);
+    cutter.at = p;
+}
+
+/* A polygon ends with a line back to its start. Then it is not closed any more, and a stroke has caps there. */
+static void cut_close(void) {
+    const uint8_t by = closing;
+    closing = CLOSED_BY_CLOSE;
+    if (by != CLOSED_BY_POLYGON)
+        cut_line(cutter.at, cutter.start, CUT_CLOSE);
+    else if (cutter.at.x != cutter.start.x || cutter.at.y != cutter.start.y)
+        cut_line(cutter.at, cutter.start, CUT_LINE);
+    cutter.at = cutter.start;
+}
+
+static void cut_closed_twice(point p) {
+    if (cutter.to->closed_twice)
+        cutter.to->closed_twice(cut_apply(p));
+}
+
+static const sink cut_sink = {cut_move, cut_to, cut_quad, cut_cubic, cut_close, 0, 0, 0, 0, 0, cut_closed_twice};
+
+static bool walk(const pgx_v_shape* s, const sink* k);
+
+/* Is there something after segment i that is no MOVE? The original library takes a relative one for something else,
+   but not after the cutter. */
+PGX_INLINE bool followed(const pgx_v_shape* s, const sink* k, size_t i) {
+    if (i + 1 >= s->ns)
+        return false;
+
+    return (k == &cut_sink ? s->seg[i + 1] & PGX_VG_PRIM_MASK : s->seg[i + 1]) != PGX_VG_PRIM_MOVE;
+}
+
+/* Is there nothing but polygons without points before segment i? */
+static PGX_RARE bool nothing_before(const pgx_v_shape* s, size_t i) {
+    for (size_t j = 0; j < i; j++) {
+        if ((s->seg[j] & PGX_VG_PRIM_MASK) < PGX_VG_PRIM_POLYGON || s->data[j] >= 2)
+            return false;
+    }
+
+    return true;
+}
+
+static PGX_RARE bool walk_cut(const pgx_v_shape* s, const sink* k) {
+    cutter.to = k;
+    return walk(s, &cut_sink);
+}
+
 /* false = the data ends too early or a segment is unknown */
 static bool walk(const pgx_v_shape* s, const sink* k) {
+    if (cutter.matrix && k != &cut_sink)
+        return walk_cut(s, k);
+
     static const uint8_t need[12] = {0, 2, 2, 1, 1, 4, 6, 2, 4, 5, 1, 1};
     const float* d = s->data;
     size_t left = s->nd;
@@ -303,11 +626,17 @@ static bool walk(const pgx_v_shape* s, const sink* k) {
         const int next = i + 1 < s->ns ? s->seg[i + 1] & PGX_VG_PRIM_MASK : PGX_VG_PRIM_MOVE;
         const bool goes_on = next != PGX_VG_PRIM_MOVE && next != PGX_VG_PRIM_CLOSE;
         if (g == PGX_VG_PRIM_CLOSE) {
+            unnoticed = followed(s, k, i);
             if (open && goes_on)
                 k->line(OUT(start));
             else if (open) {
                 more_parts = next == PGX_VG_PRIM_MOVE && i + 1 < s->ns;
+                if (i && (s->seg[i - 1] & PGX_VG_PRIM_MASK) == PGX_VG_PRIM_POLYGON)
+                    closing = CLOSED_BY_BOTH;
                 k->close();
+                closing = CLOSED_BY_CLOSE;
+            } else if (k->closed_twice) {
+                k->closed_twice(OUT(start));
             }
 
             open = open && goes_on;
@@ -318,6 +647,7 @@ static bool walk(const pgx_v_shape* s, const sink* k) {
 
         if (g == PGX_VG_PRIM_MOVE) {
             start = p = PT(0);
+            unnoticed = k != &cut_sink && s->seg[i] & PGX_VG_REL;
             k->move(OUT(p));
             open = true;
             curve = false;
@@ -327,6 +657,7 @@ static bool walk(const pgx_v_shape* s, const sink* k) {
         }
 
         if (!open) {
+            unnoticed = followed(s, k, i);
             start = p;
             k->move(OUT(p));
             open = true;
@@ -393,12 +724,22 @@ static bool walk(const pgx_v_shape* s, const sink* k) {
             p = e;
             break;
         default: {
+            unnoticed = followed(s, k, i);
             /* an odd count leaves out the last number, and a negative one is none, as in the original library */
             const size_t n = d[0] >= 2 ? (size_t)d[0] / 2 : 0;
             if (2 * n > left - 1)
                 return false;
 
             used = 1 + 2 * n;
+            if (n == 0 && k->nowhere && nothing_before(s, i)) {
+                if (next != PGX_VG_PRIM_MOVE)
+                    k->nowhere();
+                break;
+            }
+
+            if (n == 0 && g == PGX_VG_PRIM_POLYLINE && k->blank)
+                k->blank();
+
             for (size_t j = 0; j < n; j++) {
                 p = PT(1 + 2 * j);
                 if (s->seg[i] & PGX_VG_REL)
@@ -407,13 +748,17 @@ static bool walk(const pgx_v_shape* s, const sink* k) {
             }
 
             if (g == PGX_VG_PRIM_POLYGON) {
+                const bool there = p.x == start.x && p.y == start.y;
                 p = start;
                 open = goes_on || next == PGX_VG_PRIM_CLOSE;
-                if (open)
-                    k->line(OUT(p));
-                else {
+                if (open) {
+                    if (!there)
+                        k->line(OUT(p));
+                } else {
                     more_parts = i + 1 < s->ns;
+                    closing = CLOSED_BY_POLYGON;
                     k->close();
+                    closing = CLOSED_BY_CLOSE;
                 }
             }
 
@@ -437,6 +782,13 @@ typedef struct extent_s {
     float bad;  /* not 0 after a coordinate that is infinite or not a number */
     float x, y; /* end of the last segment */
 } extent;
+
+PGX_INLINE void copy_box(float* to, const float* from) {
+    to[0] = from[0];
+    to[1] = from[1];
+    to[2] = from[2];
+    to[3] = from[3];
+}
 
 PGX_INLINE void extend(extent* e, float x, float y) {
     e->bad += x * 0.0f + y * 0.0f;
@@ -497,11 +849,17 @@ PGX_INLINE void extend_cubic(extent* e, const float* d) {
 }
 
 static PGX_THREAD_LOCAL extent bb;
+static PGX_THREAD_LOCAL point part_start; /* where a CLOSE leads back to */
 
 static void box_point(point p) {
     extend(&bb, p.x, p.y);
     bb.x = p.x;
     bb.y = p.y;
+}
+
+static void box_move(point p) {
+    box_point(p);
+    part_start = p;
 }
 
 static void box_quad(point a, point p) {
@@ -519,38 +877,108 @@ static void box_cubic(point a, point b, point p) {
 }
 
 static void box_close(void) {
+    bb.x = part_start.x;
+    bb.y = part_start.y;
+}
+
+/* Relative and short segments for pgx_v_bounds(). Returns the count of values used, 0: none of these. */
+static PGX_RARE size_t extend_other(extent* e, const float* d, size_t left, uint32_t segment, const float* control,
+                                    point* start, point* next_control) {
+    static const uint8_t need[9] = {0, 2, 2, 1, 1, 4, 6, 2, 4};
+    const uint32_t kind = segment & PGX_VG_PRIM_MASK;
+    if (kind == PGX_VG_PRIM_CLOSE || kind >= sizeof need || left < need[kind])
+        return 0;
+
+    const bool relative = (segment & PGX_VG_REL) != 0, smooth = kind >= PGX_VG_PRIM_BEZIER_SQUAD;
+    const float rx = relative ? e->x : 0, ry = relative ? e->y : 0;
+    float q[6];
+    size_t n = 0;
+
+    if (smooth) { /* the first control point mirrors the last one */
+        q[n++] = control ? 2 * e->x - control[0] : e->x;
+        q[n++] = control ? 2 * e->y - control[1] : e->y;
+    }
+
+    if (kind == PGX_VG_PRIM_HLINE) {
+        q[n++] = d[0] + rx;
+        q[n++] = e->y;
+    } else if (kind == PGX_VG_PRIM_VLINE) {
+        q[n++] = e->x;
+        q[n++] = d[0] + ry;
+    } else {
+        for (size_t i = 0; i < need[kind]; i += 2) {
+            q[n++] = d[i] + rx;
+            q[n++] = d[i + 1] + ry;
+        }
+    }
+
+    if (n == 2)
+        extend(e, q[0], q[1]);
+    else if (n == 4)
+        extend_quad(e, q);
+    else
+        extend_cubic(e, q);
+    e->x = q[n - 2];
+    e->y = q[n - 1];
+    if (kind == PGX_VG_PRIM_MOVE)
+        *start = (point){e->x, e->y};
+    if (n > 2)
+        *next_control = (point){q[n - 4], q[n - 3]};
+
+    return need[kind];
 }
 
 bool pgx_v_bounds(const pgx_v_shape* s, float box[4]) {
-    static const sink k = {box_point, box_point, box_quad, box_cubic, box_close, box_point};
+    static const sink k = {box_move, box_point, box_quad, box_cubic, box_close, box_point, box_close, 0, 0, box_point};
     extent e = {{1e30f, 1e30f, -1e30f, -1e30f}, 0, 0, 0};
     bool good = true;
     size_t i = 0;
 
     /* Nearly always all points are in the data as they are. */
-    if (s->ns && s->seg[0] == PGX_VG_PRIM_MOVE && s->sx == 1 && s->sy == 1 && s->ox == 0 && s->oy == 0) {
+    if (!cutter.matrix && s->ns && s->seg[0] == PGX_VG_PRIM_MOVE && s->sx == 1 && s->sy == 1 && s->ox == 0
+        && s->oy == 0) {
         const float* d = s->data;
         const float* const end = d + s->nd;
+        const float *first = d, *control = 0; /* start of this part; last control point, if there was a curve */
+        point start, last;
         for (; i < s->ns; i++) {
             const uint32_t kind = s->seg[i];
+            const size_t left = (size_t)(end - d);
             size_t used = 2;
-            if (kind == PGX_VG_PRIM_CLOSE)
-                continue;
-            if (kind == PGX_VG_PRIM_BEZIER_QUAD)
-                used = 4;
-            else if (kind == PGX_VG_PRIM_BEZIER_CUBIC)
-                used = 6;
-            else if (kind > PGX_VG_PRIM_LINE)
-                break;
-            if ((size_t)(end - d) < used)
-                break;
 
-            if (used == 2)
+            if (kind == PGX_VG_PRIM_CLOSE) {
+                e.x = first[0];
+                e.y = first[1];
+                control = 0;
+                continue;
+            }
+
+            if (kind <= PGX_VG_PRIM_LINE && left >= 2) {
                 extend(&e, d[0], d[1]);
-            else if (used == 4)
+                control = 0;
+                if (kind == PGX_VG_PRIM_MOVE)
+                    first = d;
+            } else if (kind == PGX_VG_PRIM_BEZIER_QUAD && left >= 4) {
                 extend_quad(&e, d);
-            else
+                control = d;
+                used = 4;
+            } else if (kind == PGX_VG_PRIM_BEZIER_CUBIC && left >= 6) {
                 extend_cubic(&e, d);
+                control = d + 2;
+                used = 6;
+            } else {
+                used = extend_other(&e, d, left, kind, control, &start, &last);
+                if (!used)
+                    break;
+
+                const uint32_t plain = kind & PGX_VG_PRIM_MASK;
+                if (plain == PGX_VG_PRIM_MOVE)
+                    first = &start.x;
+                control = plain >= PGX_VG_PRIM_BEZIER_QUAD ? &last.x : 0;
+                d += used;
+                continue;
+            }
+
             d += used;
             e.x = d[-2];
             e.y = d[-1];
@@ -563,7 +991,7 @@ bool pgx_v_bounds(const pgx_v_shape* s, float box[4]) {
         e = bb;
     }
 
-    pgx_i_copy(box, e.box, sizeof e.box);
+    copy_box(box, e.box);
 
     return good && e.bad == 0;
 }
@@ -580,6 +1008,8 @@ static PGX_THREAD_LOCAL struct g_s {
     bool flat;             /* without perspective */
     bool turned;           /* a quad around the shape is much smaller than the box */
     bool framed;           /* paint the quad and nothing else */
+    bool unclipped;        /* ignore the clip rectangle, see clip_ignored() */
+    bool flattened;        /* the matrix makes nearly a line of everything, see pgx_v_box_misses() */
     float quad[8];         /* its corners */
     float side[4];         /* its sides from the middle, one pixel long when seen across: ux, uy, vx, vy */
     float tol;             /* largest distance of a chord, pixels */
@@ -658,7 +1088,8 @@ static bool thin_spoke(point a, point b) {
     const float la = near_length(a.x - g.centre[0], a.y - g.centre[1]);
     const float lb = near_length(b.x - g.centre[0], b.y - g.centre[1]);
 
-    return near_length(dx, dy) - fabsf(la - lb) < 1;
+    /* far away the error is larger than a pixel, and then it is not thin */
+    return fabsf(near_length(dx, dy) - fabsf(la - lb)) < 1;
 }
 
 static void clip_range(bool across, int from, int to) {
@@ -858,6 +1289,13 @@ static void fill_move(point p) {
     g.s = g.first = p;
     g.open = g.begun = g.fresh = true;
     g.odd = false;
+}
+
+/* Then the original library has not put the start through the matrix, and the first line comes from the corner of the
+   target. */
+static void fill_nowhere(void) {
+    if (!g.quick)
+        g.p = (point){0, 0};
 }
 
 static void fill_line(point p) {
@@ -1072,6 +1510,25 @@ static void fan_to_centre(point old, point a, point e) {
     POLY(3, PGX_DRAW_TRIANGLE, g.fan[0], g.fan[1], a.x, a.y, e.x, e.y);
 }
 
+/* The original library sees all pieces of an arc from the start of the arc and adds the triangle between the chord of
+   the whole arc and the centre after the last one. */
+static PGX_RARE void arc_piece(point centre, point a, point e) {
+    static PGX_THREAD_LOCAL point start;
+
+    if (arc_runs)
+        fan_to_centre(start, a, e);
+    else
+        start = a;
+
+    arc_runs = arc_goes_on;
+    if (arc_goes_on) {
+        g.fan[0] = centre.x;
+        g.fan[1] = centre.y;
+    } else {
+        fan_to_centre(centre, start, e);
+    }
+}
+
 /* without vector unit */
 static void plain_cubic(const point* p) {
     if (g.inverting) {
@@ -1083,10 +1540,18 @@ static void plain_cubic(const point* p) {
 
     const point f = fan_to_start(p[0]);
     halve_cubic(p[0], p[1], p[2], p[3], 0);
-    fan_to_centre(f, p[0], p[3]);
+    if (of_an_arc && (arc_goes_on || arc_runs))
+        arc_piece(f, p[0], p[3]);
+    else
+        fan_to_centre(f, p[0], p[3]);
 }
 
 static void fill_cubic(point a, point b, point e) {
+    if (arc_again) {
+        g.s = arc_from;
+        g.p = g.quick ? arc_from : moved(arc_from);
+    }
+
     if (g.quick) {
         const point p[3] = {a, b, e};
         quick_curve(p, 3, PGX_DRAW_FAN_CUBIC);
@@ -1934,8 +2399,7 @@ static void draw_quadrants(const pgx_v_paint* q, void (*part)(void)) {
     const float cx = q->g[0], cy = q->g[1];
     const int w = (pgx_v.w + 3) & ~3, h = (pgx_v.h + 3) & ~3;
     const int x = pgx_i_max(0, (int)cx), y = pgx_i_max(0, (int)cy);
-    const int right = (int)cx + pgx_i_round((float)w - cx), below = (int)cy + pgx_i_round((float)h - cy);
-    const int area[4][4] = {{x, y, right, below}, {0, y, x, below}, {0, 0, x, y}, {x, 0, right, y}};
+    const int area[4][4] = {{x, y, w, h}, {0, y, x, h}, {0, 0, x, y}, {x, 0, w, y}};
 
     for (int i = 0; i < 4; i++) {
         const int *r = area[i], x0 = pgx_i_max(r[0], g.clip[0]), y0 = pgx_i_max(r[1], g.clip[1]);
@@ -2168,11 +2632,24 @@ static float fan_middle(int low, int high, float scale) {
     return (float)(int)((from + to) * 0.5f);
 }
 
+/* The mean of the corners of the box, also a little larger. Calculated like this because here as well the last bit can
+   decide. */
+static point corner_middle(const float* m, int x0, int y0, int x1, int y1) {
+    if (m[1] == 0 && m[3] == 0)
+        return apply(m, 0.5f * (float)(x0 + x1), 0.5f * (float)(y0 + y1));
+
+    const float dx = 1.5f * pixel_along(row_x(m)), dy = 1.5f * pixel_along(row_y(m));
+    const float l = (float)x0 - dx, t = (float)y0 - dy, r = (float)x1 + dx, b = (float)y1 + dy;
+    const point p = apply(m, l, t), q = apply(m, r, t), u = apply(m, r, b), v = apply(m, l, b);
+
+    return (point){(p.x + q.x + u.x + v.x) * 0.25f, (p.y + q.y + u.y + v.y) * 0.25f};
+}
+
 /* The centre of the fan: the middle of the box around the shape, whose sides are at whole numbers. With the vector unit
    all this is in the coordinates of the path. */
 void pgx_v_aim(const float* box, const float* m) {
     const int x0 = pgx_i_floor(box[0]), y0 = pgx_i_floor(box[1]), x1 = pgx_i_ceil(box[2]), y1 = pgx_i_ceil(box[3]);
-    g.quick = pgx_i_dev.vg && !g.cut && affine(m) && x0 > -GUARD && y0 > -GUARD && x1 < GUARD && y1 < GUARD;
+    g.quick = pgx_i_dev.vg && !g.cut && affine(m) && x0 > -REACH && y0 > -REACH && x1 < REACH && y1 < REACH;
 
     if (g.quick) {
         const bool same_size = m[0] == 1 && m[1] == 0 && m[3] == 0 && m[4] == 1;
@@ -2190,8 +2667,7 @@ void pgx_v_aim(const float* box, const float* m) {
 
         fan_between((const float[4]){low.x, low.y, high.x, high.y});
     } else {
-        const float x = 0.5f * (float)(x0 + x1), y = 0.5f * (float)(y0 + y1);
-        const point c = apply(m, x, y);
+        const point c = corner_middle(m, x0, y0, x1, y1);
         g.centre[0] = c.x + 0.5f;
         g.centre[1] = c.y + 0.5f;
         g.fan[0] = (float)(int)g.centre[0];
@@ -2209,11 +2685,17 @@ static bool visible(const float* box, const float* m, float grow) {
         return false;
 
     float r[4]; /* after the matrix */
-    g.turned = g.framed = false;
+    g.turned = g.framed = g.flattened = false;
     if (affine(m)) {
         const float w = 0.5f * (b[2] - b[0]), h = 0.5f * (b[3] - b[1]), x = b[0] + w, y = b[1] + h;
-        if ((m[1] != 0 || m[3] != 0) && !g.lines)
-            turned(m, x, y, w, h);
+        if (m[1] != 0 || m[3] != 0) {
+            g.flattened = pgx_v_box_misses(m);
+            if (!g.lines)
+                turned(m, x, y, w, h);
+        } else {
+            g.flattened = fabsf(m[0]) <= 0.001f || fabsf(m[4]) <= 0.001f;
+        }
+
         const float cx = m[0] * x + m[1] * y + m[2], cy = m[3] * x + m[4] * y + m[5],
                     ex = fabsf(m[0]) * w + fabsf(m[1]) * h, ey = fabsf(m[3]) * w + fabsf(m[4]) * h;
         r[0] = cx - ex;
@@ -2227,7 +2709,7 @@ static bool visible(const float* box, const float* m, float grow) {
             extend(&e, p.x, p.y);
         }
 
-        pgx_i_copy(r, e.box, sizeof r);
+        copy_box(r, e.box);
     }
 
     if (!(r[0] >= -1e9f && r[1] >= -1e9f && r[2] <= 1e9f && r[3] <= 1e9f)) {
@@ -2237,20 +2719,22 @@ static bool visible(const float* box, const float* m, float grow) {
         return false;
     }
 
-    int w = pgx_i_min(pgx_i_min(pgx_i.clip[2], pgx_i.tex[0].w), pgx_v.w),
-        h = pgx_i_min(pgx_i_min(pgx_i.clip[3], pgx_i.tex[0].h), pgx_v.h);
-    g.clip[0] = pgx_i.clip[0];
-    g.clip[1] = pgx_i.clip[1];
+    static const int everything[4] = {0, 0, 32767, 32767};
+    const int* clip = g.unclipped ? everything : pgx_i.clip;
+    int w = pgx_i_min(pgx_i_min(clip[2], pgx_i.tex[0].w), pgx_v.w),
+        h = pgx_i_min(pgx_i_min(clip[3], pgx_i.tex[0].h), pgx_v.h);
+    g.clip[0] = clip[0];
+    g.clip[1] = clip[1];
     g.clip[2] = w;
     g.clip[3] = h;
-    g.box[0] = pgx_i_max(pgx_i.clip[0], pgx_i_floor(r[0]) - 1);
-    g.box[1] = pgx_i_max(pgx_i.clip[1], pgx_i_floor(r[1]) - 1);
+    g.box[0] = pgx_i_max(clip[0], pgx_i_floor(r[0]) - 1);
+    g.box[1] = pgx_i_max(clip[1], pgx_i_floor(r[1]) - 1);
     g.box[2] = pgx_i_min(w, pgx_i_ceil(r[2]) + 1);
     g.box[3] = pgx_i_min(h, pgx_i_ceil(r[3]) + 1);
     if (g.box[0] >= g.box[2] || g.box[1] >= g.box[3])
         return false;
 
-    if (w != pgx_i.clip[2] || h != pgx_i.clip[3]) {
+    if (w != pgx_i.clip[2] || h != pgx_i.clip[3] || g.unclipped) {
         pgx_i_clip(g.clip[0], g.clip[1], w, h);
         g.lost |= PGX_LOST_CLIP;
     }
@@ -2258,7 +2742,7 @@ static bool visible(const float* box, const float* m, float grow) {
     /* The limits of the original library, unless the target is too large for them */
     const bool same = g.box[2] < 1526 && g.box[3] < 1526;
     const float least = same ? -506.5f : -GUARD, most = same ? 1530.5f : GUARD;
-    g.cut = r[0] < least || r[1] < least || r[2] > most || r[3] > most;
+    g.cut = !cutter.matrix && (r[0] < least || r[1] < least || r[2] > most || r[3] > most);
     if (g.lines && !g.cut) /* the GPU does the rest */
         g.inside = g.near = true;
     else {
@@ -2283,8 +2767,7 @@ static bool visible(const float* box, const float* m, float grow) {
     if (g.cut || !g.fanless)
         pgx_v_aim(box, m);
     else
-        g.quick = pgx_i_dev.vg && affine(m) && box[0] >= 1 - GUARD && box[1] >= 1 - GUARD && box[2] <= GUARD - 1
-                  && box[3] <= GUARD - 1;
+        g.quick = pgx_i_dev.vg && affine(m) && box[0] > -REACH && box[1] > -REACH && box[2] < REACH && box[3] < REACH;
     g.aa = pgx_v.quality & PGX_VG_QUALITY_NON_AA ? 0 : PGX_AA_ALL;
     int f = pgx_v.quality & 3;
     g.tol = f == PGX_VG_QUALITY_FASTER ? 0.25f : f == PGX_VG_QUALITY_MAXIMUM ? 0.05f : 0.1f;
@@ -2317,6 +2800,24 @@ static bool ready_paint(const pgx_v_paint* q) {
 }
 
 static const pgx_word stencil_colour = {0x000c0182u, 0x90280011u}; /* TEX3[pixel] = DRAW_COLOR */
+
+static PGX_RARE void frame_like_original(const float* box, const float* m) {
+    const float rest = pgx_i_dev.vg ? 0.5f : 0, part = 1.5f - rest;
+    const float dx = rest + part * pixel_along(row_x(m)), dy = rest + part * pixel_along(row_y(m));
+    const float x0 = (float)pgx_i_floor(box[0]) - dx, y0 = (float)pgx_i_floor(box[1]) - dy,
+                x1 = (float)pgx_i_ceil(box[2]) + dx, y1 = (float)pgx_i_ceil(box[3]) + dy;
+    const point a = apply(m, x0, y0), b = apply(m, x1, y0), c = apply(m, x1, y1), d = apply(m, x0, y1);
+    const float v[8] = {a.x, a.y, b.x, b.y, c.x, c.y, d.x, d.y};
+
+    pgx_i_copy(g.quad, v, sizeof v);
+    g.turned = false;
+    g.framed = true;
+
+    /* The stencil will be cleared nowhere else. */
+    pgx_i_copy(g.clip, g.box, sizeof g.clip);
+    pgx_i_clip(g.clip[0], g.clip[1], g.clip[2], g.clip[3]);
+    g.lost |= PGX_LOST_CLIP;
+}
 
 bool pgx_v_begin(const float* box, const float* m, float grow, const pgx_v_paint* q, uint8_t rule) {
     if (enter())
@@ -2356,6 +2857,8 @@ bool pgx_v_begin(const float* box, const float* m, float grow, const pgx_v_paint
         pgx_i_copy(g.quad, v, sizeof v);
         g.turned = false;
         g.framed = true;
+    } else if (g.flattened && !g.stroking && !g.cut && !cutter.matrix) {
+        frame_like_original(box, m);
     }
 
     g.inverting = !pgx_i_dev.vg && rule == PGX_VG_FILL_EVEN_ODD;
@@ -2477,7 +2980,8 @@ static void vertex_matrix(const float* m) {
 }
 
 void pgx_v_add_fill(const pgx_v_shape* s, const float* m) {
-    static const sink k = {fill_move, fill_line, fill_quad, fill_cubic, fill_close, 0};
+    static const sink k = {fill_move, fill_line,  fill_quad,    fill_cubic, fill_close,
+                           fill_line, fill_close, fill_nowhere, 0,          0};
     take_matrix(m);
 
     if (g.cut) { /* the fan is in the middle of what is left */
@@ -2497,8 +3001,12 @@ void pgx_v_add_fill(const pgx_v_shape* s, const float* m) {
     g.open = false;
     g.linked = g.inverting;
     if (!g.inverting && !g.quick) {
-        g.fan[0] = pgx_i_maxf(0, pgx_i_minf((float)pgx_i.tex[0].w, g.fan[0]));
-        g.fan[1] = pgx_i_maxf(0, pgx_i_minf((float)pgx_i.tex[0].h, g.fan[1]));
+        const float size[2] = {(float)pgx_i.tex[0].w, (float)pgx_i.tex[0].h};
+        for (int i = 0; i < 2; i++) {
+            const float kept_inside = pgx_i_maxf(0, pgx_i_minf(size[i], g.fan[i]));
+            if (kept_inside != g.fan[i])
+                g.centre[i] = g.fan[i] = kept_inside;
+        }
     }
 
     g.fan_moved = false;
@@ -2611,7 +3119,11 @@ typedef struct segment_s_ {
 static PGX_THREAD_LOCAL struct pen_s {
     float h;       /* half the width */
     bool thin;     /* lines of one pixel */
+    float width;   /* as set; the limit of miters refers to it */
     bool drew;     /* there was more than a move */
+    bool open;     /* caps are due: the last part was not closed, or there was none yet */
+    bool cut;      /* some of its lines are at the border */
+    point point;   /* there, if it "stays" */
     bool stays;    /* the last point was the one before again */
     float hx, hy;  /* half the width along x and y; only different for shapes */
     bool placed;   /* points are transformed before curves are divided */
@@ -2690,7 +3202,7 @@ static int where(const float* q, int n) {
     if (x1 < (float)g.box[0] || y1 < (float)g.box[1] || x0 > (float)g.box[2] || y0 > (float)g.box[3])
         return HIDDEN;
 
-    return x0 < -GUARD || y0 < -GUARD || x1 > GUARD || y1 > GUARD ? FAR : SEEN;
+    return g.cut && (x0 < -GUARD || y0 < -GUARD || x1 > GUARD || y1 > GUARD) ? FAR : SEEN;
 }
 
 /* after the matrix; q has room for 12 corners */
@@ -2770,8 +3282,9 @@ PGX_INLINE bool straight(const segment_t* a, const segment_t* b) {
     return fabsf(a->d.x * b->d.y - a->d.y * b->d.x) < 0.05f;
 }
 
+/* Exactly this formula: its rounding decides at flat corners. */
 static int area(point a, point b, point c) {
-    return (int)(0.5f * fabsf((b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)));
+    return (int)(0.5f * fabsf((c.y - a.y) * b.x + (b.y - c.y) * a.x + (a.y - b.y) * c.x));
 }
 
 /* Does the line cover this point? With areas in whole pixels, like the original library. */
@@ -2816,7 +3329,8 @@ static void round_join(const segment_t* a, const segment_t* b) {
 
         const float* m = g.m;
         const bool large = pgx_i_maxf(m[0] * m[0] + m[1] * m[1], m[3] * m[3] + m[4] * m[4]) > 4;
-        pgx_i_disc(p.x, p.y, pen.h, g.aa != 0, large);
+        const float radius = pen.placed ? 0.5f * pen.width : pen.h;
+        pgx_i_disc(p.x, p.y, radius, g.aa != 0, large);
         return;
     }
 
@@ -2838,7 +3352,7 @@ static bool gap_on_right(const segment_t* a, const segment_t* b) {
     /* The lines do not touch, for example because one begins with a gap. */
     const float y = left_of(a->b, a->n).y;
 
-    return (right_of(a->b, a->n).y < y) == (y < left_of(b->a, b->n).y);
+    return (y <= right_of(a->b, a->n).y) != (y <= left_of(b->a, b->n).y);
 }
 
 /* Corners of a miter: the outer sides of both lines meet in its tip. The limit applies to its length from there to
@@ -2853,7 +3367,7 @@ static bool miter(const segment_t* a, const segment_t* b, point* v) {
         return false;
     if (!crossing(right_of(a->a, a->m), ar, br, right_of(b->b, b->n), &r))
         return false;
-    if (near_length(l.x - r.x, l.y - r.y) > pgx_v.miter * 2 * pen.h)
+    if (near_length(l.x - r.x, l.y - r.y) > pgx_v.miter * pen.width)
         return false;
 
     const bool right = gap_on_right(a, b);
@@ -2889,45 +3403,58 @@ static void join(const segment_t* a, const segment_t* b, bool smooth) {
 /* Half a circle on the side from l to r, turned from r. The original library stops one step too early, which is hard to
    see. */
 static void round_cap(point l, point r, bool forward) {
-    const float co = 0.980785191f, si = forward ? 0.195117891f : -0.195117891f;
+    /* Cosine and sine of half a circle divided by 16, 24, ... 48, as the original library calculates them. It takes the
+       number from the width as it was set, whatever the matrix does to it. */
+    static const float turn[5][2] = {{0.980785191f, 0.195117891f},
+                                     {0.991444826f, 0.130556107f},
+                                     {0.995184720f, 0.0980451703f},
+                                     {0.996917307f, 0.0784842968f},
+                                     {0.997858942f, 0.0654256940f}};
+    const int fineness = pgx_i_min((int)(pgx_i_minf(pen.h, 1000) * 0.942477882f + 0.5f), 96),
+              step = pgx_i_max(0, (fineness - 17) / 16);
+    const float h = pen.h, co = turn[step][0], si = forward ? turn[step][1] : -turn[step][1];
+    const int corners = 14 + 8 * step; /* between the ends */
     if (!g.quick) {
         l = in_target(l);
         r = in_target(r);
     }
 
     const point c = {(l.x + r.x) * 0.5f, (l.y + r.y) * 0.5f};
-    float x = (r.x - l.x) * 0.5f, y = (r.y - l.y) * 0.5f;
-    point last = r;
+    float x = (r.x - l.x) / (2 * h), y = (r.y - l.y) / (2 * h); /* a turning direction, in this order of calculation */
+    point last = {h * x + c.x, h * y + c.y};
     uint32_t* w = pgx_i_room(4 * 2 + 7 * 6);
     if (!w)
         return;
 
-    w = pgx_i_corner(w, 0, l.x, l.y);
-    w = pgx_i_corner(w, 1, r.x, r.y);
-    for (int i = 0; i < 14; i++) {
-        if (i == 7) {
+    w = pgx_i_corner(w, 0, c.x - h * x, c.y - h * y);
+    w = pgx_i_corner(w, 1, last.x, last.y);
+    for (int i = 0, left = 7; i < corners; i++, left--) {
+        if (!left) {
             pgx_i_end(w);
             w = pgx_i_room(4 + 7 * 6);
             if (!w)
                 return;
+
+            left = 7;
         }
 
         const float u = x * co - y * si;
-        y = y * co + x * si;
+        y = x * si + y * co;
         x = u;
-        if (i == 13)
+        const bool end = i == corners - 1;
+        if (end)
             w = pgx_i_corner(w, 1, last.x, last.y);
-        last = (point){x + c.x, y + c.y};
-        w = pgx_i_corner(w, i & 1 && i < 13 ? 1 : 2, last.x, last.y);
+        last = (point){h * x + c.x, h * y + c.y};
+        w = pgx_i_corner(w, i & 1 && !end ? 1 : 2, last.x, last.y);
         w[0] = PGX_CMD_HOLD | PGX_REG_DRAW_CMD;
-        w[1] = PGX_DRAW_TRIANGLE | (g.aa & (i < 13 ? PGX_AA_E1 : CAP_SIDES));
+        w[1] = PGX_DRAW_TRIANGLE | (g.aa & (end ? CAP_SIDES : PGX_AA_E1));
         w += 2;
     }
 
     pgx_i_end(w);
 }
 
-static void cap(point p, const segment_t* s, bool end, int kind) {
+static void cap_with(point p, const segment_t* s, bool end, int kind, uint32_t sides) {
     if (kind == PGX_VG_CAP_BUTT)
         return;
 
@@ -2940,7 +3467,23 @@ static void cap(point p, const segment_t* s, bool end, int kind) {
     const float ux = r.x - l.x, uy = r.y - l.y, k = near_length(ux, uy);
     const point e = {pen.h * (ux / k), pen.h * (uy / k)};
     const point v[4] = {l, r, end ? left_of(r, e) : right_of(r, e), end ? left_of(l, e) : right_of(l, e)};
-    piece(v, 4, CAP_SIDES);
+    piece(v, 4, sides);
+}
+
+static void cap(point p, const segment_t* s, bool end, int kind) {
+    cap_with(p, s, end, kind, CAP_SIDES);
+}
+
+/* After a line without length the end has the direction that a point has, as in the original library. */
+static void cap_of_point(point p, float h) {
+    const segment_t s = {p, p, {1, 0}, {h, 0}, {h, 0}};
+    if (pgx_v.cap1 != PGX_VG_CAP_SQUARE) {
+        cap(p, &s, true, pgx_v.cap1);
+        return;
+    }
+
+    const point v[4] = {{p.x, p.y - h}, {p.x + pen.h, p.y - h}, {p.x + pen.h, p.y + h}, {p.x, p.y + h}};
+    piece(v, 4, LONG_SIDES | END_SIDE);
 }
 
 /* ---- the points of one part of the path: x, y, and whether a curve goes on there */
@@ -2977,6 +3520,7 @@ static bool store(point p, bool smooth) {
         if (pen.stays) {
             q[-3] = p.x;
             q[-2] = p.y;
+            pen.point = p;
             return true;
         }
     } else
@@ -2994,8 +3538,14 @@ PGX_INLINE point stored(int i) {
     return (point){pgx_v.pts[3 * i], pgx_v.pts[3 * i + 1]};
 }
 
+#define BORDER 2.0f
+
+PGX_INLINE bool at_border(int i) { /* does the line to this point run along the border? */
+    return pgx_v.pts[3 * i + 2] == BORDER;
+}
+
 PGX_INLINE bool inside_curve(int i) {
-    return pgx_v.pts[3 * i + 2] != 0;
+    return pgx_v.pts[3 * i + 2] == 1;
 }
 
 /* A curve is halved until the middle of a part is close to its chord, and then once more. The size of the stroke does
@@ -3031,6 +3581,9 @@ static void divide_cubic(point a, point b, point c, point e, int depth) {
 }
 
 static void curve_ends(void) {
+    if (arc_goes_on)
+        return;
+
     pgx_v.pts[3 * pgx_v.npts - 1] = 0;
 }
 
@@ -3051,6 +3604,59 @@ static void straight_join(const segment_t* a, const segment_t* b, bool smooth) {
     } else if (smooth || pgx_v.join == PGX_VG_JOIN_BEVEL) {
         join(a, b, smooth);
     }
+}
+
+/* What the original library still has of the lines before, also of those in earlier paths. Parts of a path without a
+   line get the caps and corners of that. */
+typedef enum kept_line_e {
+    KEPT_NOTHING, /* caps have used it up */
+    KEPT_LINE,
+    KEPT_POINT /* a line without length: a and the width */
+} kept_line_t;
+
+static PGX_THREAD_LOCAL struct kept_s {
+    segment_t first, line;           /* the first line and the one that was there last */
+    segment_t first_dash, last_dash; /* lines without dashes leave these alone */
+    uint8_t shape;                   /* of "line" */
+    bool drawn;                      /* there was a line after the last caps */
+} kept;
+
+static PGX_RARE void kept_end(void);
+
+static void keep_line(const segment_t* s) {
+    kept.line = *s;
+    kept.shape = KEPT_LINE;
+}
+
+static void keep_point(point p) {
+    kept.line = (segment_t){p, p, {1, 0}, {pen.hx, 0}, {pen.hx, 0}};
+    kept.shape = KEPT_POINT;
+}
+
+/* of a part that ends without caps */
+static void keep_dashes(const segment_t* first, const segment_t* last) {
+    if (!pen.thin) {
+        kept.first_dash = *first;
+        kept.last_dash = *last;
+    } else
+        kept.first_dash = kept.last_dash;
+
+    kept.first = kept.last_dash;
+    keep_line(&kept.last_dash);
+}
+
+static void keep_nothing(void) {
+    kept.shape = KEPT_NOTHING;
+    kept.drawn = false;
+}
+
+/* If there are just two lines, the original library draws the corner between them once more at the end. */
+static void second_join(const segment_t* a, const segment_t* b, bool smooth, bool closed) {
+    const bool on = straight(a, b);
+    if (on && !(closed && pgx_v.join == PGX_VG_JOIN_MITER))
+        straight_join(a, b, smooth);
+    else if (on || smooth || pgx_v.join == PGX_VG_JOIN_BEVEL || pgx_v.join == PGX_VG_JOIN_ROUND)
+        join(a, b, on || smooth);
 }
 
 static void whole_part(int n, bool closed) /* n points; closed: the last one is the first one */
@@ -3085,22 +3691,25 @@ static void whole_part(int n, bool closed) /* n points; closed: the last one is 
     }
 
     body(&first, start_side | (count == 1 ? end_side : 0));
-    if (count == 2) {
-        const bool on = straight(&first, &before), smooth = inside_curve(1);
-        if (on && !(closed && pgx_v.join == PGX_VG_JOIN_MITER))
-            straight_join(&first, &before, smooth);
-        else if (on || smooth || pgx_v.join == PGX_VG_JOIN_BEVEL || round)
-            join(&first, &before, on || smooth);
+    if (count == 2)
+        second_join(&first, &before, inside_curve(1), closed);
+
+    kept.first = first;
+    if (closed) {
+        if (pen.stays)
+            keep_point(pen.point);
+        else
+            keep_line(&before);
+        kept.drawn = true;
+        return;
     }
 
-    if (closed)
-        return;
-
-    /* After a line without length the end has the direction that a point has, as in the original library. */
+    keep_nothing();
+    cap_with(first.a, &first, false, pgx_v.cap0, pen.stays ? LONG_SIDES | START_SIDE : CAP_SIDES);
     if (pen.stays)
-        before.n = (point){pen.h, 0};
-    cap(first.a, &first, false, pgx_v.cap0);
-    cap(before.b, &before, true, pgx_v.cap1);
+        cap_of_point(before.b, pen.h);
+    else
+        cap(before.b, &before, true, pgx_v.cap1);
 }
 
 /* ---- thin lines */
@@ -3120,10 +3729,20 @@ static void thin_dash(const segment_t* s, uint32_t ends) {
     piece(v, 4, LONG_SIDES | ends);
 }
 
-static void thin_part(int n) {
+static void thin_part(int n, bool closed) {
     for (int i = 0; i + 1 < n; i++) {
+        if (at_border(i + 1))
+            continue;
+
         const segment_t s = segment(stored(i), stored(i + 1));
         body(&s, START_SIDE | END_SIDE);
+    }
+
+    if (closed) {
+        const segment_t s = segment(stored(n - 2), stored(n - 1));
+        keep_line(&s);
+    } else {
+        keep_nothing();
     }
 }
 
@@ -3134,6 +3753,8 @@ static void thin_part(int n) {
 static PGX_THREAD_LOCAL struct dash_s {
     float phase, left, first, total;
     float scale; /* pixels per unit of the pattern, at most */
+    bool ends;   /* a dash or gap ended just where the last part did */
+    bool on;     /* it ended in a dash, not in a gap */
 } dash;
 
 enum dash_limits_e {
@@ -3211,6 +3832,21 @@ static void dashed_part(int n, bool closed) {
     }
 
     for (int i = 0; i + 1 < n; i++) {
+        if (at_border(i + 1)) { /* like a new part */
+            if (pgx_v.dash_reset) {
+                at = -dash.first;
+                left = pgx_v.dash[0];
+            } else if (at == 0) {
+                left = ends ? pgx_v.dash[0] : left;
+            }
+            if (any)
+                keep_dashes(&first, &before);
+            k = 0;
+            on = begins = true;
+            goes_on = any = false;
+            continue;
+        }
+
         segment_t s = segment(stored(i), stored(i + 1));
         const float dx = s.b.x - s.a.x, dy = s.b.y - s.a.y, exact = near_length(dx, dy);
         const bool is_long = !(exact * dash.scale < LONG);
@@ -3238,7 +3874,8 @@ static void dashed_part(int n, bool closed) {
             const bool partly = room < length || after > 0, untouched = to == 0 && room == length;
             ends = left <= room;
             /* A dash that ends just where a closed path does gets no end. */
-            const bool shown = ends && !(closed && i + 2 == n && after <= 0);
+            const bool shown =
+                ends && !(closed && closing == CLOSED_BY_CLOSE && !unnoticed && i + 2 == n && after <= 0);
             const point next = {here.x + d.x * step, here.y + d.y * step};
             if (on && to >= 0) {
                 segment_t part = s;
@@ -3325,15 +3962,41 @@ static void dashed_part(int n, bool closed) {
         dash.left = ends ? 0 : left;
     }
 
-    if (pen.thin || !any)
+    dash.ends = ends;
+    dash.on = on;
+    if (!any) {
+        if (!closed && !ends && !pen.thin && !unnoticed) /* all of it is in a gap */
+            kept_end();
         return;
+    }
+
+    if (pen.thin) { /* not with this dash */
+        kept.first_dash = kept.first = kept.last_dash;
+        keep_line(&kept.last_dash);
+        return;
+    }
+
+    kept.first_dash = first;
+    kept.last_dash = before;
+    if (unnoticed) {
+        keep_dashes(&first, &before);
+        return;
+    }
+
+    kept.first = first;
+    keep_line(&first);
 
     /* The original library joins the first dash of a closed path even if it starts elsewhere, because the path begins
        with a gap. */
     if (closed && reaches) {
-        if (begins && !on)
+        if (begins && !on) {
             cap(first.a, &first, false, pgx_v.cap0);
+        } else {
+            keep_dashes(&first, &before);
+        }
+
         join(&before, &first, false);
+        kept.last_dash = first;
         return;
     }
 
@@ -3342,27 +4005,207 @@ static void dashed_part(int n, bool closed) {
     if ((!ends || pen.loop) && !closed)
         cap(before.b, &before, true, pgx_v.cap1);
     cap(first.a, &first, false, pgx_v.cap0);
-    if (pen.loop && reaches && n > 2)
+    if ((pen.loop || closing == CLOSED_BY_POLYGON) && reaches && n > 2) {
         join(&before, &first, false);
+        kept.last_dash = first;
+    }
+}
+
+/* In place of a point the original library draws the caps of the first dash it has drawn before, where that dash was,
+   and in place of a closed one the corner between the first and the last one. */
+static PGX_RARE void kept_start(bool dashed) {
+    const segment_t* s = &kept.first;
+    if (kept.shape == KEPT_LINE) {
+        cap(s->a, s, false, pgx_v.cap0);
+        return;
+    }
+
+    if (kept.drawn && !dashed) {
+        cap_with(s->a, s, false, pgx_v.cap0, LONG_SIDES | START_SIDE);
+        return;
+    }
+
+    const float h = pen.h;
+    if (kept.shape == KEPT_POINT)
+        cap(kept.line.a, &kept.line, false, pgx_v.cap0);
+    else if (pgx_v.cap0 == PGX_VG_CAP_SQUARE)
+        piece((const point[4]){{-h, 0}, {0, 0}, {0, 0}, {-h, 0}}, 4, LONG_SIDES | START_SIDE);
+}
+
+static PGX_RARE void kept_end(void) {
+    const float h = pen.h;
+    if (kept.shape == KEPT_LINE)
+        cap(kept.line.b, &kept.line, true, pgx_v.cap1);
+    else if (kept.shape == KEPT_POINT)
+        cap_of_point(kept.line.a, kept.line.n.x);
+    else if (pgx_v.cap1 == PGX_VG_CAP_SQUARE)
+        piece((const point[4]){{0, 0}, {h, 0}, {h, 0}, {0, 0}}, 4, LONG_SIDES | END_SIDE);
+}
+
+static PGX_RARE void kept_caps(void) {
+    kept_start(false);
+    kept_end();
+    keep_nothing();
+}
+
+static bool same_line(const segment_t* a, const segment_t* b) {
+    return a->a.x == b->a.x && a->a.y == b->a.y && a->b.x == b->b.x && a->b.y == b->b.y && a->n.x == b->n.x
+           && a->n.y == b->n.y;
+}
+
+static PGX_RARE void dashed_point(bool closed) {
+    if (unnoticed)
+        return;
+
+    if (!closed || closing == CLOSED_BY_POLYGON) {
+        if (!dash.ends)
+            kept_end();
+
+        kept.first = kept.first_dash;
+        keep_line(&kept.first_dash);
+        kept_start(true);
+    }
+
+    if (!closed)
+        return;
+
+    if (!(pgx_v.join == PGX_VG_JOIN_MITER && same_line(&kept.last_dash, &kept.first_dash)))
+        join(&kept.last_dash, &kept.first_dash, false);
+    kept.last_dash = kept.first_dash;
+}
+
+/* The corner from a to b in a path that got cut. A miter is calculated from the lines u and v, which are others there.
+ */
+static void cut_join(const segment_t* a, const segment_t* b, const segment_t* u, const segment_t* v, bool smooth) {
+    point tip[4];
+    if (!smooth && pgx_v.join == PGX_VG_JOIN_MITER) {
+        if (miter(u, v, tip)) {
+            piece(tip, 4, OUTER_SIDES);
+            return;
+        }
+
+        smooth = true;
+    }
+
+    join(a, b, smooth);
+}
+
+/* A path that got cut. At a piece along the border the original library draws the last line before it, but keeps the
+   first one until the part ends. Where a line begins after the border, it treats that as the corner behind the first
+   line, which it draws if that is closer than a pixel. */
+static PGX_RARE void cut_part(int n, bool closed) {
+    const bool corner = closed && (!more_parts || pgx_v.exact_paths);
+    const bool start = pgx_v.cap0 == PGX_VG_CAP_BUTT, end = pgx_v.cap1 == PGX_VG_CAP_BUTT;
+    const uint32_t end_side = start && end ? END_SIDE : 0;
+    segment_t first = {{0, 0}, {0, 0}, {0, 0}, {0, 0}, {0, 0}}, last = first;
+    bool any = false, pending = false; /* a first line, a last one that is not drawn yet */
+    bool smooth = false, more = false;
+    int count = 0;
+
+    for (int i = 1; i < n; i++) {
+        if (at_border(i)) {
+            if (pending)
+                body(&last, end_side);
+            if (count == 2)
+                second_join(&first, &last, smooth, false);
+            pending = false;
+            count = 0;
+            continue;
+        }
+
+        segment_t s = segment(stored(i - 1), stored(i));
+        smooth = inside_curve(i - 1);
+        if (pending) {
+            body(&last, 0);
+            if (straight(&last, &s))
+                s.m = last.n;
+            else
+                cut_join(&last, &s, count == 1 ? &first : &last, &s, smooth);
+        }
+
+        if (!any) {
+            first = s;
+            any = true;
+            count++;
+            continue;
+        }
+
+        if (count == 1) {
+            const float x = s.a.x - first.b.x, y = s.a.y - first.b.y;
+            if (straight(&first, &s)) {
+                s.m = covers(&s, first.a) ? (point){-first.n.x, -first.n.y} : first.n;
+                s.a = first.b; /* even if that is somewhere else */
+            } else if (smooth || x * x + y * y <= 1)
+                join(&first, &s, smooth);
+        }
+
+        last = s;
+        pending = more = true;
+        count++;
+    }
+
+    if (!any) {
+        if (!closed)
+            kept_caps();
+        return;
+    }
+
+    if (corner && pending)
+        cut_join(&last, &first, count == 1 ? &first : &last, count == 1 ? &last : &first, count == 1 && pen.stays);
+    if (pending)
+        body(&last, corner ? 0 : end_side);
+
+    uint32_t sides = 0;
+    if (!corner && count == 1)
+        sides = (start ? START_SIDE : 0) | (end ? END_SIDE : 0);
+    else if (!corner && start && end)
+        sides = START_SIDE;
+    body(&first, sides);
+    if (count == 2)
+        second_join(&first, &last, smooth, closed);
+
+    kept.first = first;
+    if (pen.stays)
+        keep_point(pen.point);
+    else
+        keep_line(more ? &last : &first);
+    kept.drawn = true;
+    if (!closed)
+        kept_caps();
 }
 
 static void stroke_part(bool closed) {
     int n = pgx_v.npts;
-    if (!n || (n == 1 && (closed || !pen.drew))) { /* only a move, or closed right after it */
+    const bool dashed = dash.total > 0 && !pen.thin;
+    if (!n || (n == 1 && !dashed && (closed || !pen.drew)) || (n == 1 && !closed && !pen.drew)) { /* only a move */
         pgx_v.npts = 0;
+        if (!n || dash.total > 0)
+            return;
+
+        if (pen.drew || (closed && closing != CLOSED_BY_POLYGON))
+            keep_point(stored(0));
+        else if (!closed && pen.open && pen.thin)
+            keep_nothing();
+        else if (!closed && pen.open)
+            kept_caps();
         return;
     }
 
     if (n == 1) { /* a point: only its caps */
-        /* With dashes the original library draws one cap in the direction of whatever dash it drew last. */
         pgx_v.npts = 0;
-        if (pen.thin || dash.total > 0)
+        if (pen.thin) {
+            if (!(dash.total > 0))
+                keep_nothing();
             return;
+        }
 
-        const point p = stored(0);
-        const segment_t s = {p, p, {1, 0}, {pen.h, 0}, {pen.h, 0}};
-        cap(p, &s, false, pgx_v.cap0);
-        cap(p, &s, true, pgx_v.cap1);
+        if (dashed) {
+            dashed_point(closed);
+            return;
+        }
+
+        keep_point(stored(0));
+        kept_caps();
         return;
     }
 
@@ -3373,6 +4216,9 @@ static void stroke_part(bool closed) {
                 return;
 
             n = pgx_v.npts; /* not one more if it is almost the same point */
+        } else if (closing != CLOSED_BY_POLYGON) {
+            pen.stays = true; /* closed with a line without length */
+            pen.point = a;
         }
     }
 
@@ -3382,9 +4228,11 @@ static void stroke_part(bool closed) {
             dash.left = 0;
         }
 
-        dashed_part(n, closed);
+        dashed_part(n, closed && closing != CLOSED_BY_POLYGON); /* like there */
     } else if (pen.thin) {
-        thin_part(n);
+        thin_part(n, closed);
+    } else if (pen.cut) {
+        cut_part(n, closed);
     } else {
         whole_part(n, closed && n > 2);
     }
@@ -3400,6 +4248,9 @@ PGX_INLINE point placed(point p) {
 static void stroke_move(point p) {
     p = placed(p);
     stroke_part(false);
+    pen.open |= pen.drew;
+    pen.cut = false;
+    dash.on = true;
     store(p, false);
     pen.drew = false;
 }
@@ -3423,12 +4274,52 @@ static void stroke_cubic(point a, point b, point e) {
         return;
 
     pen.drew = true;
-    divide_cubic(stored(pgx_v.npts - 1), placed(a), placed(b), placed(e), 0);
+    divide_cubic(arc_again ? placed(arc_from) : stored(pgx_v.npts - 1), placed(a), placed(b), placed(e), 0);
     curve_ends();
+}
+
+/* with dashes it counts as a line without length */
+static void stroke_blank(void) {
+    pen.drew |= dash.total > 0;
+    pen.open = true;
 }
 
 static void stroke_close(void) {
     stroke_part(true);
+    pen.drew = pen.open = false;
+}
+
+/* A line without length, which the next caps are drawn at. */
+static void stroke_closed_twice(point p) {
+    if (!(dash.total > 0))
+        keep_point(placed(p));
+    else if (!pen.thin && dash.on)
+        dashed_point(true);
+    else if (!pen.thin && !unnoticed) {
+        kept.first = kept.first_dash;
+        keep_line(&kept.first_dash);
+        kept_start(true);
+        if (dash.ends)
+            dashed_point(true);
+    }
+    pen.open = false;
+}
+
+static void stroke_border(point p) {
+    if (!reserve(1))
+        return;
+
+    float* q = &pgx_v.pts[3 * pgx_v.npts++];
+    p = placed(p);
+    q[0] = p.x;
+    q[1] = p.y;
+    q[2] = BORDER;
+    pen.cut = pen.drew = true;
+}
+
+static void stroke_border_close(void) {
+    stroke_border(stored(0));
+    stroke_close();
 }
 
 float pgx_v_stroke_grow(const float* m, float width) {
@@ -3443,7 +4334,7 @@ float pgx_v_stroke_grow(const float* m, float width) {
 /* The part of the target that a translucent stroke can reach. In the original library this is a little more than the
    lines need, but long miters are cut off. */
 static void stroke_frame(const float* box, const float* m, float width, float* r) {
-    const float kx = 1 / row_x(m), ky = 1 / row_y(m), h = 0.5f * width;
+    const float kx = pixel_along(row_x(m)), ky = pixel_along(row_y(m)), h = 0.5f * width;
     const float caps = pgx_v.cap0 != PGX_VG_CAP_BUTT || pgx_v.cap1 != PGX_VG_CAP_BUTT ? width + 1 : 0;
     const float x = pgx_i_dev.vg ? h + caps + kx : (h + caps + 1) * kx,
                 y = pgx_i_dev.vg ? h + caps + ky : (h + caps + 1) * ky;
@@ -3455,14 +4346,23 @@ static void stroke_frame(const float* box, const float* m, float width, float* r
 }
 
 static void stroke(const pgx_v_shape* s, const float* m, float width) {
-    static const sink k = {stroke_move, stroke_line, stroke_quad, stroke_cubic, stroke_close, 0};
+    static const sink k = {stroke_move,        stroke_line,         stroke_quad, stroke_cubic, stroke_close,
+                           stroke_border,      stroke_border_close, 0,           stroke_blank, 0,
+                           stroke_closed_twice};
     const bool was_placed = pen.placed;
-    take_matrix(m);
+    take_matrix(geometry(m));
+    pen.placed |= cutter.matrix && !pen.thin;
     g.quick = pgx_i_dev.vg && g.flat && !g.cut;
+    pen.width = width;
     pen.h = pen.hx = pen.hy = 0.5f * width;
     if (pen.placed && !pen.thin) {
-        pen.hx *= row_x(m);
-        pen.hy *= row_y(m);
+        if (!cutter.matrix || cut_width(m, width) != width) {
+            pen.hx *= row_x(m);
+            pen.hy *= row_y(m);
+        }
+
+        if (cutter.matrix)
+            pen.h = 0.5f * cut_width(m, width);
     } else if (pgx_v.lettering && !pen.thin) {
         if (g.quick) {
             pen.hx /= row_x(m);
@@ -3473,7 +4373,7 @@ static void stroke(const pgx_v_shape* s, const float* m, float width) {
     }
 
     if (g.quick && !pen.placed)
-        vertex_matrix(m);
+        vertex_matrix(geometry(m));
 
     dash.total = dash.phase = dash.first = dash.left = 0;
     const size_t entries = pgx_v.dashes & ~(size_t)1;
@@ -3486,16 +4386,21 @@ static void stroke(const pgx_v_shape* s, const float* m, float width) {
 
         /* A phase of more than one period is not reduced: the original library walks through it in its steps. */
         dash.phase = pgx_v.dash_phase;
-        if (dash.phase < 0)
-            dash.phase = fmodf(dash.phase, dash.total) + dash.total;
-        else if (dash.phase > MANY * dash.total)
+        if (dash.phase < 0) { /* in this order: the last bit can decide about the place of a corner */
+            const float before = -dash.phase, periods = floorf(before / dash.total);
+            dash.phase = dash.total - (before - dash.total * periods);
+        } else if (dash.phase > MANY * dash.total)
             dash.phase = fmodf(dash.phase, dash.total);
         dash.first = dash.phase;
+        dash.ends = dash.on = true;
     }
 
     pgx_v.npts = 0;
+    pen.open = true;
+    pen.drew = pen.cut = false;
     if (!walk(s, &k))
         pgx_v_error(PGX_VG_ERR_INVALID_VERTEX_DATA);
+    unnoticed = false;
     stroke_part(false);
     matrix_off();
     pen.placed = was_placed;
@@ -3515,14 +4420,22 @@ static PGX_RARE void user_operands(bool lookup) {
     pgx_i.lost = lost;
 }
 
+/* Without vector unit the original library sets clip rectangles of its own for the quadrants of a conical gradient, and
+   for shapes that need no stencil the one of the program does not count, except for rings. */
+PGX_INLINE bool clip_ignored(const pgx_v_paint* q) {
+    return !pgx_i_dev.vg && q && q->type == PGX_VG_PAINT_GRAD_CONICAL && !q->exact;
+}
+
 /* paint a shape without stencil: everything up to the draw commands */
-static bool start_direct(const float* box, const float* m, float grow, const pgx_v_paint* q, float alpha) {
+static bool start_direct(const float* box, const float* m, float grow, const pgx_v_paint* q, float alpha,
+                         bool unclipped) {
     painting p;
     if (enter())
         return false;
     g.fanless = true;
+    g.unclipped = unclipped;
     const bool drawn = visible(box, m, grow);
-    g.fanless = false;
+    g.unclipped = g.fanless = false;
     if (!drawn || !ready_paint(q) || !paint(q, m, alpha, &p)) {
         leave();
         return false;
@@ -3624,17 +4537,26 @@ static void thin_cubic(point a, point b, point e) {
     g.p = e;
 }
 
+static void thin_border(point p) {
+    g.p = thin_place(p);
+}
+
+static void thin_border_close(void) {
+    g.p = g.start;
+}
+
 static void thin_close(void) {
     if (g.p.x != g.start.x || g.p.y != g.start.y)
         thin_to(g.start);
 }
 
 static void add_thin(const pgx_v_shape* s, const float* m) {
-    static const sink k = {thin_move, thin_line, thin_quad, thin_cubic, thin_close, 0};
+    static const sink k = {thin_move,   thin_line,         thin_quad, thin_cubic, thin_close,
+                           thin_border, thin_border_close, 0,         0,          0};
     if (pgx_i_dev.vg && !pgx_v.dashes && !g.cut && affine(m)) {
-        take_matrix(m);
+        take_matrix(geometry(m));
         if (!thin_quads())
-            vertex_matrix(m);
+            vertex_matrix(geometry(m));
         if (!walk(s, &k))
             pgx_v_error(PGX_VG_ERR_INVALID_VERTEX_DATA);
         matrix_off();
@@ -3686,6 +4608,30 @@ static void direct_program(uint32_t mode, bool opaque) {
 
 /* The original library paints one colour without stencil if the lines are thin, or if it does no harm that pieces
    overlap. alpha: of a thin line. False: it needs the stencil. */
+/* Does a rectangle in the coordinates of the path lie beside what can be drawn? */
+static PGX_RARE bool beside(const float* r, const float* m, float margin) {
+    const float w = 0.5f * (r[2] - r[0]), h = 0.5f * (r[3] - r[1]);
+    const point c = apply(m, r[0] + w, r[1] + h);
+    const float x = fabsf(m[0]) * w + fabsf(m[1]) * h + margin, y = fabsf(m[3]) * w + fabsf(m[4]) * h + margin;
+
+    return c.x + x <= (float)pgx_i.clip[0] || c.y + y <= (float)pgx_i.clip[1]
+           || c.x - x >= (float)pgx_i_min(pgx_i.clip[2], pgx_i.tex[0].w)
+           || c.y - y >= (float)pgx_i_min(pgx_i.clip[3], pgx_i.tex[0].h);
+}
+
+/* The original library decides with the frame of the line and a margin of three pixels whether a line is visible, so
+   long miters can be missing at the border. Near it that decides here too. */
+static PGX_RARE bool visible_at_border(const float* box, const float* m, float width, bool found) {
+    float frame[4];
+    stroke_frame(box, m, width, frame);
+    if (beside(frame, m, 3))
+        return false;
+
+    const float pixel = pixel_along(pgx_i_minf(row_x(m), row_y(m)));
+
+    return found || visible(frame, m, 4 * pixel);
+}
+
 static bool stroke_directly(const pgx_v_shape* s, const float* box, const float* m, float width, const pgx_v_paint* q,
                             bool thin_line, float alpha) {
     if (!q || q->type != PGX_VG_PAINT_COLOR || pgx_v.masking)
@@ -3701,7 +4647,13 @@ static bool stroke_directly(const pgx_v_shape* s, const float* box, const float*
 
     g.fanless = thin_line;
     g.lines = thin_line && pgx_i_dev.vg && !pgx_v.dashes;
-    const bool drawn = q->opacity > 0 && visible(box, m, pgx_v_stroke_grow(m, width));
+    bool drawn = q->opacity > 0;
+    if (drawn) {
+        drawn = visible(box, geometry(m), pgx_v_stroke_grow(m, width));
+        if ((!drawn || !g.inside) && !pgx_v.exact_thin && !cutter.matrix && affine(m))
+            drawn = visible_at_border(box, m, thin_line ? width / alpha : width, drawn);
+    }
+
     g.fanless = g.lines = false;
     if (!drawn) {
         leave();
@@ -3755,8 +4707,10 @@ static PGX_THREAD_LOCAL bool far_shape; /* only so far away that it is drawn lik
 static PGX_RARE bool refused(const float* r) {
     if (r[2] <= 0 || r[3] <= 0 || r[0] >= (float)pgx_v.w || r[1] >= (float)pgx_v.h)
         return false; /* not visible, which is no error */
-    if (pgx_v.cut_large && (pgx_v.cut_alloc || pgx_v.cut_buffer))
+    if (pgx_v.cut_large && (pgx_v.cut_alloc || pgx_v.cut_buffer)) {
+        cutter.due = true;
         return false;
+    }
 
     pgx_v_error(pgx_v.cut_large ? PGX_VG_ERR_BAD_BUFFER : PGX_VG_ERR_COORDS_OUT_OF_RANGE);
 
@@ -3780,10 +4734,11 @@ static void screen_box(const float* box, const float* m, uint8_t rule, float wid
     const bool upright = m[1] == 0 && m[3] == 0;
     float grow_y = grow;
     if (!upright || m[0] != 1 || m[4] != 1 || m[2] != 0 || m[5] != 0) {
-        const float kx = 1 / (upright ? fabsf(m[0]) : row_x(m)), ky = 1 / (upright ? fabsf(m[4]) : row_y(m));
+        const float kx = pixel_along(upright ? fabsf(m[0]) : row_x(m)),
+                    ky = pixel_along(upright ? fabsf(m[4]) : row_y(m));
         x = 4 * kx;
         y = 4 * ky;
-        if (!pgx_i_dev.vg && rule == PGX_VG_STROKE) {
+        if (!pgx_i_dev.vg) {
             grow_y = grow * ky;
             grow *= kx;
         }
@@ -3828,24 +4783,19 @@ static bool out_of_range(const float* box, const float* m, uint8_t rule, float w
     return beyond(r) && refused(r);
 }
 
-uint32_t pgx_v_draw(const pgx_v_shape* s, const float* box, const float* m, const pgx_v_paint* q, uint8_t rule) {
-    const bool far_away = far_shape;
-    far_shape = false;
+/* See fill_nowhere(): then something lies outside of the box, which shows in the pixels right at it. */
+PGX_INLINE bool begins_empty(const pgx_v_shape* s) {
+    return !pgx_i_dev.vg && s->ns && (s->seg[0] & PGX_VG_PRIM_MASK) >= PGX_VG_PRIM_POLYGON && !cutter.matrix && s->nd
+           && s->data[0] < 2;
+}
 
-    if (pgx_v.blend & PGX_BLOP_SRC_CKEY && q && q->type == PGX_VG_PAINT_COLOR && q->color == pgx_i.constant[2])
-        return 0;
-
-    uint32_t old = pgx_v.error;
+PGX_INLINE void draw(const pgx_v_shape* s, const float* box, const float* m, const pgx_v_paint* q, uint8_t rule) {
     float width = pgx_v.width;
-    pgx_v.error = 0;
-    if (!pgx_v.lettering && !far_away && out_of_range(box, m, rule, width))
-        return result(old);
-
     if (rule == PGX_VG_STROKE) {
         float alpha = 1;
         bool thin_line = false;
         if (!pgx_v.exact_thin) {
-            thin_line = pgx_v_thin(m, width, &alpha);
+            thin_line = cutter.matrix ? thin_line_width(m, width, &alpha) : pgx_v_thin(m, width, &alpha);
         } else {
             const float k = (pgx_v.lettering ? 1 : pgx_v_scale(m)) * width;
             if (k <= 1 && k > 0) { /* as wide as a pixel, with less alpha */
@@ -3858,9 +4808,10 @@ uint32_t pgx_v_draw(const pgx_v_shape* s, const float* box, const float* m, cons
             const bool cut_off = !pgx_v.exact_thin && affine(m);
             float frame[4];
             if (cut_off)
-                stroke_frame(box, m, width, frame);
+                stroke_frame(box, geometry(m), cutter.matrix ? cut_width(m, width) : width, frame);
 
-            if (pgx_v_begin(cut_off ? frame : box, m, cut_off ? 0 : pgx_v_stroke_grow(m, width), q, PGX_VG_STROKE)) {
+            if (pgx_v_begin(cut_off ? frame : box, geometry(m), cut_off ? 0 : pgx_v_stroke_grow(m, width), q,
+                            PGX_VG_STROKE)) {
                 start_adding();
                 if (thin_line)
                     add_thin(s, m);
@@ -3869,10 +4820,44 @@ uint32_t pgx_v_draw(const pgx_v_shape* s, const float* box, const float* m, cons
                 pgx_v_end(PGX_VG_STROKE, q, m, pgx_v.exact_thin || (thin_line && q->plain) ? alpha : 1);
             }
         }
-    } else if (pgx_v_begin(box, m, 0, q, rule)) {
-        pgx_v_add_fill(s, m);
+    } else if (pgx_v_begin(box, geometry(m), begins_empty(s) ? 1 / pgx_v_scale(m) : 0, q, rule)) {
+        pgx_v_add_fill(s, geometry(m));
         pgx_v_end(rule, q, m, 1);
     }
+}
+
+/* A path beyond the range of the GPU, see the cutter */
+static PGX_RARE void draw_cut(const pgx_v_shape* s, const float* m, const pgx_v_paint* q, uint8_t rule) {
+    const float half = 0.5f * pgx_v.width;
+    float box[4];
+
+    cutter.matrix = m;
+    cutter.low = half - 507;
+    cutter.high = 1531 - half;
+    if (pgx_v_bounds(s, box))
+        draw(s, box, m, q, rule);
+    else
+        pgx_v_error(PGX_VG_ERR_INVALID_VERTEX_DATA);
+    cutter.matrix = 0;
+}
+
+uint32_t pgx_v_draw(const pgx_v_shape* s, const float* box, const float* m, const pgx_v_paint* q, uint8_t rule) {
+    const bool far_away = far_shape;
+    far_shape = false;
+
+    if (pgx_v.blend & PGX_BLOP_SRC_CKEY && q && q->type == PGX_VG_PAINT_COLOR && q->color == pgx_i.constant[2])
+        return 0;
+
+    uint32_t old = pgx_v.error;
+    pgx_v.error = 0;
+    cutter.due = false;
+    if (!pgx_v.lettering && !far_away && out_of_range(box, m, rule, pgx_v.width))
+        return result(old);
+
+    if (cutter.due && !pgx_v.exact_paths)
+        draw_cut(s, m, q, rule);
+    else
+        draw(s, box, m, q, rule);
 
     return result(old);
 }
@@ -3910,12 +4895,28 @@ static PGX_THREAD_LOCAL struct shape_s {
 static void quarter(point o, point a, point c, point e) {
     const float k = ROUND;
     const point b = {a.x + k * (c.x - a.x), a.y + k * (c.y - a.y)}, d = {e.x + k * (c.x - e.x), e.y + k * (c.y - e.y)};
-    const point m = moved(o), p0 = moved(a), p1 = moved(b), p2 = moved(d), p3 = moved(e);
+    point m = moved(o);
+    const point p0 = moved(a), p1 = moved(b), p2 = moved(d), p3 = moved(e);
 
     if (pgx_i_dev.vg) {
-        pgx_i_set(PGX_REG_FAN_X, (uint32_t)pgx_i_fx(m.x));
-        pgx_i_set(PGX_REG_FAN_Y, (uint32_t)pgx_i_fx(m.y));
-        POLY(4, PGX_DRAW_FAN_CUBIC | (g.aa & PGX_AA_E0), p0.x, p0.y, p1.x, p1.y, p2.x, p2.y, p3.x, p3.y);
+        uint32_t* w = pgx_i_room(22);
+        if (!w)
+            return;
+
+        if (shape.kind == SHAPE_ELLIPSE) /* the original library cuts the centre to whole numbers only here */
+            m = (point){(float)(int)m.x, (float)(int)m.y};
+
+        w[0] = PGX_REG_FAN_X + 0x21cu; /* the same as a float */
+        w[1] = pgx_i_bits(m.x);
+        w[2] = PGX_REG_FAN_Y + 0x204u;
+        w[3] = pgx_i_bits(m.y);
+        w = float_vertex(w + 4, 0, p0);
+        w = float_vertex(w, 1, p1);
+        w = float_vertex(w, 2, p2);
+        w = float_vertex(w, 3, p3);
+        w[0] = PGX_CMD_HOLD | PGX_REG_DRAW_CMD;
+        w[1] = PGX_DRAW_FAN_CUBIC | (g.aa & PGX_AA_E0);
+        pgx_i_end(w + 2);
         return;
     }
 
@@ -3971,6 +4972,7 @@ static void ring_cap(float angle, int kind, bool end) {
     const point p = {shape.x + shape.rx * co, shape.y + shape.rx * si};
     const segment_t s = {.a = p, .b = p, .d = {-si, co}, .n = {-si * h, co * h}};
     pen.h = h;
+    pen.width = 2 * h;
     pen.placed = true; /* the middle already is */
     cap(p, &s, end, kind);
     pen.placed = false;
@@ -4071,7 +5073,7 @@ static void shape_pieces(void) {
 static uint32_t draw_shape(const float* box, const float* m, float grow, const pgx_v_paint* q, float alpha) {
     const uint32_t old = pgx_v.error;
     pgx_v.error = 0;
-    if (!start_direct(box, m, grow, q, alpha))
+    if (!start_direct(box, m, grow, q, alpha, shape.kind != SHAPE_RING && clip_ignored(q)))
         return result(old);
 
     g.direct = true;
@@ -4422,6 +5424,25 @@ static bool ring_closed(float r, float width, float span) {
     return span >= 360 || (span > 180 && 2 * r * pgx_sin(0.5f * (360 - span)) <= pgx_i_maxf(width, 1));
 }
 
+/* The original library reports an arc whose ends are the same point, but only if it takes that point for visible. */
+static PGX_RARE uint32_t arc_without_length(const float* t, point p, int cap0, int cap1) {
+    const float around[4] = {p.x, p.y, p.x, p.y};
+    float frame[4];
+    if (out_of_range(around, t, PGX_VG_STROKE, pgx_v.width))
+        return pgx_v.error;
+
+    const uint8_t old0 = pgx_v.cap0, old1 = pgx_v.cap1;
+    pgx_v.cap0 = (uint8_t)cap0;
+    pgx_v.cap1 = (uint8_t)cap1;
+    stroke_frame(around, t, pgx_i_maxf(pgx_v.width, 1), frame);
+    pgx_v.cap0 = old0;
+    pgx_v.cap1 = old1;
+    if (beside(frame, t, 0))
+        return 0;
+
+    return pgx_v_error(PGX_VG_ERR_INVALID_ARC_DATA);
+}
+
 static uint32_t ring_on(const float* t, float cx, float cy, float r, float a0, float a1, const pgx_v_paint* q, int cap0,
                         int cap1) {
     float alpha;
@@ -4438,8 +5459,8 @@ static uint32_t ring_on(const float* t, float cx, float cy, float r, float a0, f
     a1 = a1 < a0 ? from : a1 > from ? from + 360 : a1 + 360;
     a0 = from;
     const float span = a1 - a0;
-    const bool simple =
-        !(pgx_v.quality & PGX_VG_QUALITY_MAXIMUM) && cap0 != PGX_VG_CAP_SQUARE && cap1 != PGX_VG_CAP_SQUARE;
+    const bool simple = !(pgx_v.quality & PGX_VG_QUALITY_MAXIMUM) && cap0 != PGX_VG_CAP_SQUARE
+                        && cap1 != PGX_VG_CAP_SQUARE && pgx_v.dashes < 2;
 
     shape.closed = ring_closed(r, width, span);
 
@@ -4458,10 +5479,8 @@ static uint32_t ring_on(const float* t, float cx, float cy, float r, float a0, f
 
     if (!(a1 > a0)) {
         far_shape = false;
-        const float x = cx + r * pgx_cos(a0), y = cy + r * pgx_sin(a0);
-        const float end[4] = {x, y, x, y};
 
-        return visible(end, t, 0.5f * pgx_i_maxf(width, 1)) ? pgx_v_error(PGX_VG_ERR_INVALID_ARC_DATA) : 0;
+        return arc_without_length(t, (point){cx + r * pgx_cos(a0), cy + r * pgx_sin(a0)}, cap0, cap1);
     }
 
     /* An arc is given by its ends. If they are almost the same point, it needs another one in between. */
@@ -4472,18 +5491,20 @@ static uint32_t ring_on(const float* t, float cx, float cy, float r, float a0, f
     const float d[12] = {cx + r * pgx_cos(a0),     cy + r * pgx_sin(a0),     r, r, 0,
                          cx + r * pgx_cos(middle), cy + r * pgx_sin(middle), r, r, 0,
                          cx + r * pgx_cos(a1),     cy + r * pgx_sin(a1)};
+    if (d[0] == d[5] && d[1] == d[6]) /* so short that it got lost in the last digits */
+        return arc_without_length(t, (point){d[0], d[1]}, cap0, cap1);
+
     const size_t parts = span >= 360 ? 4 : whole ? 3 : 2;
     const pgx_v_shape s = {seg, parts, d, whole ? 12 : 7, 1, 1, 0, 0};
 
     const uint8_t old0 = pgx_v.cap0, old1 = pgx_v.cap1;
-    const size_t dashes = pgx_v.dashes;
+    float around[4];
+    pgx_v_bounds(&s, around);
     pgx_v.cap0 = (uint8_t)cap0;
     pgx_v.cap1 = (uint8_t)cap1;
-    pgx_v.dashes = 0;
-    const uint32_t e = pgx_v_draw(&s, box, t, q, PGX_VG_STROKE);
+    const uint32_t e = pgx_v_draw(&s, around, t, q, PGX_VG_STROKE);
     pgx_v.cap0 = old0;
     pgx_v.cap1 = old1;
-    pgx_v.dashes = dashes;
 
     return e;
 }

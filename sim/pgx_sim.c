@@ -959,6 +959,11 @@ const uint32_t* pgx_sim_seen(void) {
     return seen[0];
 }
 
+/* Float vertex as 16.16: cut off, not rounded (measured) */
+static int32_t from_float(uint32_t v) {
+    return (int32_t)fmaxf(-2147483648.0f, fminf(f32(v) * 65536, 2147483520.0f));
+}
+
 static void write_reg(uint32_t r, uint32_t v) {
     uint32_t* const record = seen[(r & 0xfffu) / 4];
     record[0] |= v;
@@ -1031,7 +1036,7 @@ static void write_reg(uint32_t r, uint32_t v) {
     }
 
     if (chip == PGX_SIM_U5G9 && r >= 0x320 && r < 0x360 && (r & 12) != 12) {
-        int32_t q = (int32_t)lrintf(f32(v) * 65536);
+        int32_t q = from_float(v);
         if ((r & 15) == 8) {
             reg[0x10c / 4] = (uint32_t)q;
             return;
@@ -1042,7 +1047,7 @@ static void write_reg(uint32_t r, uint32_t v) {
     }
 
     if (chip == PGX_SIM_U5G9 && (r == 0x32c)) {
-        reg[0x128 / 4] = (uint32_t)(int32_t)lrintf(f32(v) * 65536);
+        reg[0x128 / 4] = (uint32_t)from_float(v);
         return;
     }
 

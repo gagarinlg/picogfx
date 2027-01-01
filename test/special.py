@@ -6,10 +6,11 @@ broken UTF-8, fonts with kerning and with gaps, conical gradients whose centre l
 
     python test/special.py ELF_PICOGFX ELF_VENDOR h7s7|u5g9 [FIRST COUNT [KIND,KIND...]]
 
-Arguments are random. Up to 20 pixels may differ, and about one of 400 polygons has a dash more or less at a corner. The kind
-large, paths with large coordinates, runs only if it is named: there about every fourth path differs in more pixels. Left out is
-what the original draws from leftovers of the drawing before: strokes of a single point, and what lies in memory behind the
-stops of an accurate gradient."""
+The kind wide draws shapes far larger than the picture, wide lines and strong scaling, the kind large paths with large coordinates.
+
+Arguments are random. Up to PIXELS may differ. The test fails if more than 1 % of the pictures of a kind differ in more, 5 % of
+the kinds in LIMITS. Left out is what the original draws from leftovers of the drawing before: strokes of a single point, and
+what lies in memory behind the stops of an accurate gradient."""
 import random, struct, sys
 from compare import arguments
 from direct import OUT, Direct
@@ -26,16 +27,16 @@ def start(p, rule, colour=0xff40c0ff):
     p.call('vg_paint_set_paint_color', (p.paint, colour))
 
 def path(p, R, kind):
-    far = 3000. if kind == 'large' else 0.; seg, values, lines = [], [], False
+    far = 3000. if kind == 'large' else 0.; seg, values = [], []
     if kind == 'large' or kind != 'unstarted' and R.random() < .8: seg.append(1); values += [number(R, 0, 120), number(R, 0, 120)]
     for _ in range(R.randrange(1, 4)):
         k = R.choice([2, 3, 4, 5, 6, 7, 8, 2] if kind == 'unstarted' else [10, 11, 10, 11, 2, 0, 1]); relative = R.choice([0, 16]) if k else 0
         seg.append(k | relative); low, high = (-50, 50) if relative else (-far - 10 if far else 5, 123 + far); n = NUMBERS.get(k)
         if n is None:
             n = 2 * R.randrange(1, 6); values.append(float(R.choice([n - 1, 0, 1, -3]) if kind == 'odd' else n)); n = int(max(0, values[-1])) // 2 * 2
-        values += [number(R, low, high) for _ in range(n)]; lines |= k > 1 and n > 0
+        values += [number(R, low, high) for _ in range(n)]
         if k == 2 and R.random() < .2: seg.append(2); values += [0., 0.] if relative else values[-2:]; seg[-1] |= relative
-    style = R.randrange(5) if lines else R.randrange(2); dashed = style == 4 and kind != 'odd'
+    style = R.randrange(5); dashed = style == 4
     start(p, [1, 2, 0, 0, 0][style], R.choice([0xff40c0ff, 0x8040c0ff]))
     p.put(SEGMENTS, '%dB' % len(seg), *seg); p.put(VALUES, '%df' % max(1, len(values)), *(values or [0.]))
     p.call('vg_handle_large_coords', (int(far > 0), 1)); p.call('vg_set_quality', (R.randrange(3),))
@@ -124,11 +125,37 @@ def outline_text(p, R):
     p.call('vg_stroke_set_width', (40.,))                           # here in the units of the font
     p.call('vg_print_char', (p.paint, R.choice(b'AB $'), 60., 100., p.data + MATRIX, R.randrange(4)))
 
-KINDS = [polygons, odd, unstarted, stops, radii, conical, bitmap_text, outline_text]
+def wide(p, R):
+    """sizes far beyond the picture, wide lines and strong scaling"""
+    far = lambda a, b: number(R, a, b) if R.random() < .5 else number(R, a, b * 6); scale = R.choice([1, 1, .1, .3, 3, 7]); turn = R.choice([0, 0, .4])
+    p.put(MATRIX, '9f', scale, -turn * scale, number(R, 0, 60), turn * scale, scale, number(R, 0, 60), 0, 0, 1); m = p.data + MATRIX; style = R.randrange(4)
+    start(p, [1, 2, 0, 0][style], R.choice([0xff40c0ff, 0x8040c0ff])); p.call('vg_set_quality', (R.randrange(3),))
+    p.call('vg_stroke_set_width', (far(10, 40) / R.choice([1, scale]),)); p.call('vg_stroke_set_cap_style', (R.randrange(3), R.randrange(3)))
+    p.call('vg_stroke_set_join_style', (R.randrange(3),)); p.call('vg_stroke_set_miter_limit', (float(R.choice([1, 4, 30])),))
+    if style == 3: p.put(0x3800, '2f', number(R, 5, 60), number(R, 5, 90)); p.call('vg_stroke_set_dash_pattern', (p.data + 0x3800, 2))
+    size = lambda a, b: far(a, b) / scale; x, y = size(-20, 90), size(-20, 90)
+    kind, args = R.choice([('ellipse', (x, y, size(5, 90), size(5, 90), m)), ('circle', (x, y, size(5, 90), m)), ('line', (x, y, size(0, 120), size(0, 120), m)),
+                           ('rounded_rect', (x, y, size(20, 90), size(20, 90), size(0, 50), size(0, 50), m)), ('rect', (x, y, size(5, 90), size(5, 90), m)),
+                           ('ring', (x, y, size(5, 90), number(R, 0, 360), number(R, 0, 360))), ('path', ())])
+    if style == 1 and kind not in ('path', 'rect', 'ring', 'line'): p.call('vg_set_fill_rule', (1,))   # undefined there in the original on the STM32H7S7
+    if kind != 'path': p.add('vg_draw_' + kind, *args, p.paint)
+    else:
+        seg, values = [1], [x, y]
+        for _ in range(R.randrange(1, 4)): 
+            k = R.choice([2, 2, 5, 6, 9]); seg.append(k | (R.choice([0, 32, 64, 96]) if k == 9 else 0))
+            values += [size(5, 90), size(5, 90), number(R, 0, 90)] if k == 9 else []; values += [size(-20, 140) for _ in range(NUMBERS.get(k, 2))]
+        if R.random() < .4: seg.append(0)
+        p.put(SEGMENTS, '%dB' % len(seg), *seg); p.put(VALUES, '%df' % len(values), *values)
+        p.call('vg_path_set_shape', (p.path, len(seg), p.data + SEGMENTS, len(values), p.data + VALUES))
+        p.call('vg_path_set_matrix', (p.path, m)); p.add('vg_draw_path', p.path, p.paint)
+    p.call('vg_stroke_set_dash_pattern', (0, 0)); p.call('vg_stroke_set_miter_limit', (4.,))
+
+KINDS = [polygons, odd, unstarted, wide, large, stops, radii, conical, bitmap_text, outline_text]
+PIXELS, LIMITS = 2, {'large': .05, 'outline_text': .05, 'conical': .05}
 
 def main():
     args = arguments(__doc__, 3); first, count = (int(x) for x in args[3:5]) if len(args) > 4 else (0, 40)
-    kinds = [{k.__name__: k for k in KINDS + [large]}[name] for name in args[5].split(',')] if len(args) > 5 else KINDS
+    kinds = [{k.__name__: k for k in KINDS}[name] for name in args[5].split(',')] if len(args) > 5 else KINDS
     programs = Direct(args[0], args[2], True), Direct(args[1], args[2], False); bad, few = {}, 0
     for kind in kinds:
         for seed in range(first, first + count):
@@ -137,10 +164,10 @@ def main():
             a, b = r
             if a == b: continue
             pixels = sum(a[0][i:i + 4] != b[0][i:i + 4] for i in range(0, 65536, 4))
-            if pixels <= 20 and a[1:] == b[1:]: few += 1; continue
+            if pixels <= PIXELS and a[1:] == b[1:]: few += 1; continue
             bad.setdefault(kind.__name__, []).append((seed, pixels, *(n for n, x, y in zip(('results', 'memory', 'vg error', 'error'), a[1:], b[1:]) if x != y)))
     for name, l in bad.items(): print('%s: %d of %d different, first' % (name, len(l), count), l[:5])
-    print('%s: %d comparisons, %d different, %d more in up to 20 pixels' % (args[2], count * len(kinds), sum(map(len, bad.values())), few))
-    sys.exit(bool(bad))
+    print('%s: %d comparisons, %d different, %d more in up to %d pixels' % (args[2], count * len(kinds), sum(map(len, bad.values())), few, PIXELS))
+    sys.exit(any(len(l) > LIMITS.get(name, .01) * count for name, l in bad.items()))
 
 if __name__ == '__main__': main()

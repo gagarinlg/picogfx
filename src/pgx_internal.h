@@ -377,7 +377,7 @@ PGX_INLINE uint32_t* pgx_i_rect_words(uint32_t* p, int x0, int y0, int x1, int y
 void pgx_i_copy(void* to, const void* from, size_t bytes);
 void pgx_i_clear(void* to, size_t bytes);
 
-void pgx_i_disc(float x, float y, float r, bool smooth, bool fine); /* fine: with small steps even if it is small */
+void pgx_i_disc(float x, float y, float r, bool smooth, bool fine); /* fine: also strips of less than half a pixel */
 void pgx_i_plain_disc(float x, float y, float r, bool smooth);
 void pgx_i_ring(float x, float y, float r, float w, bool smooth);
 /* first, last: these ends are smooth */

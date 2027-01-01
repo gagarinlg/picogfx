@@ -98,8 +98,23 @@ typedef struct pgx_v_context_s {
 extern PGX_THREAD_LOCAL pgx_v_context pgx_v;
 
 uint32_t pgx_v_error(uint32_t e); /* note and return it */
+
 /* Several shapes with one paint: begin (box in the coordinates of m), add as often as needed, end. m may differ from
    shape to shape. false = nothing visible or an error; then neither add nor end. */
+/* The original library paints fills in the box around the path, made 1.5 pixels larger along the axes of the path. With
+   a matrix that makes nearly a line of everything these are less than a pixel across the line, and the quad misses
+   pixels that the shape touches. */
+PGX_INLINE bool pgx_v_box_misses(const float* m) {
+    if (m[1] == 0 && m[3] == 0)
+        return fabsf(m[0]) <= 0.001f || fabsf(m[4]) <= 0.001f;
+
+    const float area = m[0] * m[4] - m[1] * m[3], limit = 4.4f * area * area; /* margin of 0.71 pixels */
+    const float row_x2 = m[0] * m[0] + m[1] * m[1], row_y2 = m[3] * m[3] + m[4] * m[4];
+    const float column_x2 = m[0] * m[0] + m[3] * m[3], column_y2 = m[1] * m[1] + m[4] * m[4];
+
+    return limit < row_x2 * column_y2 || limit < row_y2 * column_x2 || row_x2 <= 1e-6f || row_y2 <= 1e-6f;
+}
+
 bool pgx_v_begin(const float* box, const float* m, float grow, const pgx_v_paint* q, uint8_t rule);
 void pgx_v_aim(const float* box, const float* m); /* before each of several shapes with own matrices */
 void pgx_v_add_fill(const pgx_v_shape* s, const float* m);

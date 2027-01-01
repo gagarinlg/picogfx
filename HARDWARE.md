@@ -3,7 +3,7 @@
 | | |
 |---|---|
 | Document type | Unofficial reference manual, written from measurements |
-| Revision | 2.12, 1 January 2027 |
+| Revision | 2.13, 1 January 2027 |
 | Reference device | STM32H7S7 on an STM32H7S78-DK board |
 | Second device | STM32U5G9 on an STM32U5G9J-DK2 board, core variant with vector unit, section 11 |
 | Core identification | IDREG `0x86362000`, CONFIG `0xf4010104`, CONFIGH `0x00000023` |
@@ -963,7 +963,7 @@ Measured on the STM32U5G9 at `0x4002f000`; clock enable RCC_AHB1ENR (`0x46020c88
 
 | Offset | Content | Src |
 |---|---|---|
-| 0x320/324, 0x330/334, 0x340/344, 0x350/354 | Vertices 0..3 as 32-bit floats. The values are converted to 16.16 and stored in `0x120`..`0x154`; the last write wins. Read as 0 | M5 |
+| 0x320/324, 0x330/334, 0x340/344, 0x350/354 | Vertices 0..3 as 32-bit floats. The values are converted to 16.16, cut off towards 0 and not rounded, and stored in `0x120`..`0x154`; the last write wins. Read as 0 | M5 |
 | 0x328/32c | Fan point as 32-bit floats, stored in `0x10c`/`0x128`. Read as 0 | M5 |
 | 0x10c, 0x128 | Fan point x, y in 16.16 | M5 |
 | 0x360 .. 0x380 | 3 x 3 vertex matrix, row by row, 32-bit floats: X = a x + b y + c, Y and W likewise; the vertex is (X / W, Y / W). Perspective is therefore possible. 1, 0, 0, 0, 1, 0, 0, 0, 1 after a reset | M5 |
@@ -1327,8 +1327,10 @@ The library contains 24 image filters (`nema_blit_*`) that were found in none of
 - **Filled ellipses, circles and rounded rectangles of the build without vector unit** lack parts with the non-zero rule (M).
 - **Accurate gradients:** the entries between two colour stops that the GPU does not fill keep what was in the memory (L). If the first stop is not 0 or the last one not 1, the library reads beyond the end of both arrays (S).
 - **Gradients with unordered stops**, or without any stop in 0..1, become a grey ramp from black to white (S).
-- **Conical gradients:** the borders of the quadrants are cut to whole pixels, the centre is not. A centre between two pixels shows seams (S).
-- **Dashed strokes of a single point** draw a cap in the direction that the last dashed line has left (S).
+- **Conical gradients:** the borders of the quadrants are cut to whole pixels, the centre is not. A centre between two pixels shows seams (S). The build without vector unit ignores the clip rectangle of the program for shapes that it draws without stencil, except rings (S).
+- **Dashed strokes of a single point** draw a cap in the direction that the last dashed line has left (S). A part of a path that lies in a gap as a whole gets the end cap of an earlier dash (S).
+- **Nearly flat fills.** Fills are painted in the box around the path, 1.5 pixels larger along the axes of the path. If the matrix makes nearly a line of the shape, or a row of it is not longer than 0.001, that box contains hardly any pixel centres and the shape is missing in part or as a whole (S).
+- **Even-odd fills that begin with a CLOSE**, build without vector unit: a triangle goes to a corner that the drawing before has left in the GPU (S).
 - **Text:** a UTF-8 sequence that is cut off at the end of a string makes the library read beyond that end. Kerning in vector fonts is 0.5 pixels too narrow for each pair (S).
 - **Failed initialisation.** If the ID check fails, the library treats all capability bits as 0 (L).
 
@@ -1390,6 +1392,7 @@ The scripts expect STM32CubeIDE 1.14 in `C:/ST` and a board connected through it
 ## Appendix D. Revision history
 | Revision | Date | Changes |
 |---|---|---|
+| 2.13 | 1 January 2027 | Float vertices are cut off, not rounded (11.3). Nearly flat fills, dashes in gaps, fills that begin with CLOSE, conical gradients and the clip rectangle (B.2) |
 | 2.12 | 1 January 2027 | Defects with unusual gradients, dashes, text and conical gradients (B.2). Share of the library that was executed corrected (B.5) |
 | 2.11 | 1 January 2027 | Radial mode belongs to the texture that is read; the statement on strokes under a mask after a radial gradient was wrong and is gone (11.3, B.2). Writing A8 on the STM32H7S7 confirmed (M). Groups of counters (4.7). Defects of raster fonts, dashes and the contrast filter (B.2) |
 | 2.10 | 1 January 2027 | ROP bit 26: when the library writes it, and comparison with and without it (8.2). Published together with picogfx (12.1, 12.3, appendix C) |

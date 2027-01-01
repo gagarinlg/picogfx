@@ -12,8 +12,8 @@ import os, sys
 from compare import HERE, W, Machine, arguments, distance, rgb
 
 KINDS = 'fill stroke dash shape ring paint text'.split()
-PIXELS, SHARE = 20, {'text': .08}                                    # a seam in some turned letters
-DEFAULT = .03
+PIXELS, SHARE = 5, {'text': .02}                                     # a seam in some turned letters
+DEFAULT = .01
 
 def draw(m, seed, kind):
     cl = m.sym['CL']; prefix = 'pgx_' if 'pgx_cl_rewind' in m.sym else 'nema_'

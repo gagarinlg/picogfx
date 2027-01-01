@@ -126,13 +126,14 @@ typedef struct line_s {
 } line_t;
 
 /* A line ends before the first word that does not fit. Where several spaces follow each other there are empty words
-   between them. The first word is never too long. Like in the original library, a character that the font does not have
+   between them. The first word is never too long, nor is
+   one behind spaces without width. Like in the original library, a character that the font does not have
    counts here with the width of the font. */
 static line_t measure(const char* s, float max_w, bool wrap) {
     line_t l = {s, 0, 0, *s == ' ', false};
     float x = 0;
 
-    for (bool first = true;; first = false) {
+    for (;;) {
         int c, last = 0;
         float word = 0; /* on its own, so that the sum rounds like in the original library */
         while (c = pgx_i_utf8(&s), c && c != '\n' && c != ' ') {
@@ -140,9 +141,10 @@ static line_t measure(const char* s, float max_w, bool wrap) {
             last = c;
         }
 
+        const float before = x;
         x += word;
 
-        if (wrap && !first && x > max_w) {
+        if (wrap && before > 0 && x > max_w) {
             l.next = *l.end ? l.end : 0;
             l.gaps--;
             return l;
@@ -278,7 +280,11 @@ static void draw_line(const line_t* l, const char* s, int before, float x, float
     const float widest = area * height > 1e-6f ? GAP / (area * height) : 1e30f;
     const float narrowest = area > 1e-6f ? 1.5f * pgx_i_sqrt(m[1] * m[1] + m[4] * m[4]) / area : 1e30f;
     const bool lines = pgx_v.rule == PGX_VG_STROKE;
-    const bool single = lines || (q->locked && q->type != PGX_VG_PAINT_COLOR); /* the paint moves with every letter */
+    /* letters that are nearly flat are painted in a box of their own */
+    const float units[6] = {m[0] * k, m[1] * k, 0, m[3] * k, m[4] * k, 0};
+    const bool flat = !lines && !(m[6] != 0 || m[7] != 0) && pgx_v_box_misses(units);
+    const bool single =
+        lines || flat || (q->locked && q->type != PGX_VG_PAINT_COLOR); /* the paint moves with every letter */
 
     cursor_t at = {s, x, before};
     const pgx_vg_glyph_t* g = next_glyph(&at, l->end, space, limit, &x);
@@ -316,8 +322,8 @@ static void draw_line(const line_t* l, const char* s, int before, float x, float
 
         letter_t one;
         float at_x = start;
-        const bool open = !lines && pgx_v_begin(box, m, 0, q, pgx_v.rule);
-        for (const pgx_vg_glyph_t* n = first; count && (open || lines);
+        const bool open = !lines && !flat && pgx_v_begin(box, m, 0, q, pgx_v.rule);
+        for (const pgx_vg_glyph_t* n = first; count && (open || lines || flat);
              n = next_glyph(&from, l->end, space, limit, &at_x)) {
             if (!glyph_box(n, 1, 0, 0, b))
                 continue;
@@ -340,6 +346,10 @@ static void draw_line(const line_t* l, const char* s, int before, float x, float
                 pgx_v_draw(&one.shape, one.box, one.m, q, PGX_VG_STROKE);
                 pgx_v.lettering = false;
                 pgx_v.join = join;
+            } else if (flat) {
+                pgx_v.lettering = true;
+                pgx_v_draw(&one.shape, one.box, one.m, q, pgx_v.rule);
+                pgx_v.lettering = false;
             } else {
                 pgx_v_aim(one.box, one.m);
                 pgx_v_add_fill(&one.shape, one.m);

@@ -114,13 +114,12 @@ Known differences in the pictures, all others are mistakes of this library:
 - A path that reaches out of the box given with `pgx_vg_path_set_shape_and_bbox()` is cut about one pixel earlier. Paths inside their box are the same.
 - Accurate gradients: where the original reads beyond the end of the array of stops, which it does if the first stop is not 0 or the last one not 1, or leaves entries of the table as they were in memory, the entries are transparent black.
 - Nothing is written outside the target. `pgx_blit_median()`, `pgx_blit_sharpen_laplace()` and `pgx_blit_debayer()` of the original write to rows above it. On the STM32U5G9 the original's `debayer` leaves most pixels untouched, and here it does too, with other pixels in a few places.
-- Single pixels at the edges of rings, ellipses, arcs, rounded rectangles, dashes and very large shapes, in about one of 200 random drawings: corners may differ by 1/65536 of a pixel. Rings whose line reaches their centre differ most often. In some turned letters this is a whole edge, and on the STM32U5G9 the faint seams that the original leaves in filled paths can lie elsewhere.
-- Large coordinates, if `pgx_vg_handle_large_coords()` is on: most shapes are the same, but about one of four random paths differs in more than 20 pixels where it is cut. The original sometimes draws wedges there that do not belong to the path.
+- Single pixels at the edges of shapes, in about one of 200 random drawings, because a corner differs by 1/65536 of a pixel. In some letters of the STM32U5G9 it is up to about 10 pixels.
+- Shapes many times larger than the target, or with lines that wide: in about one of 2000 random drawings more than a few pixels differ.
+- Large coordinates, if `pgx_vg_handle_large_coords()` is on: in about one of 100 random paths a few pixels differ where the path is cut.
+- Conical gradients on the STM32H7S7, with a clip rectangle and the non-zero fill rule, for paths and text: the original tints the box around the path outside the clip rectangle with what an earlier drawing has left in the stencil. Nothing is drawn there here.
 - Large coordinates: with a clip buffer that is too small for a shape it is drawn; the original draws nothing. The outline of a rectangle that reaches beyond 1536 is drawn as an outline; the original fills it. Circles and rounded rectangles that reach far outside differ along their edge, and beyond +-32767 altogether.
-- Parts of a path that have only a start and no line: the original sometimes draws caps there, from what the line before has left. Nothing is drawn here.
-- A polygon without any points at the start of a path that has no start of its own, with a matrix that turns, on the STM32H7S7.
-- Lines with a square cap at the start whose last point is given twice: a few pixels at the start.
-- Dashed polygons: in about one of 400 random ones a dash at a corner is missing or too much.
+- Even-odd fills whose path begins with a CLOSE, on the STM32H7S7: the original draws a triangle to a corner that the drawing before has left in the GPU. Nothing is drawn here.
 - Broken UTF-8 is read like in the original, but never beyond the end of the text.
 - Drawing functions that follow vector graphics without setting the blend mode, colour and texture anew find the same state as with the original in most cases, but not after thin lines and opaque strokes of paths, and not after `pgx_blit_sharpen_gauss()` and the conversions from and to YCbCr and from Bayer patterns.
 - A colour key of the source (`PGX_BLOP_SRC_CKEY`) in vector graphics, with translucent colours or thin lines: smooth edges differ, mostly by 1 or 2 of 255 levels, for thin translucent lines by up to 58. The original headers do not allow this key there. 31 of 54,000 pictures of `test/vg_blend.py`, all with this key.
@@ -139,19 +138,29 @@ Peculiar, but the same as in the original, so that programs look the same with b
 
 - Text from outlines: each pair of letters with kerning is half a pixel closer than the font says, and a space always has the default width of the font.
 - Gradients: with a stop that is smaller than the one before it, or without any stop in 0..1, `pgx_vg_grad_set()` makes a grey ramp from black to white. A single stop at 0 sets only the two ends of the table.
-- Conical gradients: the quadrants meet at whole pixels, so a centre between two pixels shows seams.
+- Conical gradients: the quadrants meet at whole pixels, so a centre between two pixels shows seams. On the STM32H7S7 rectangles, circles, ellipses, rounded rectangles and lines without caps ignore the clip rectangle with such a gradient. `pgx_vg_paint_set_grad_conical_exact()` has neither.
+- Strokes: whether a line is visible is decided with a margin of three pixels around it, so long miters can be missing at the border.
 
 ## Speed
 CPU and GPU time of the 185 comparable test pictures, sums in cycles. The library is measured against the original with the same test program, on the STM32U5G9J-DK2 and the STM32H7S78-DK:
 
 | | CPU | GPU |
 |---|---|---|
-| STM32U5G9 | 79 % of the original | 92 % |
-| STM32H7S7 | 39 % | 68 % |
+| STM32U5G9 | 80 % of the original | 92 % |
+| STM32H7S7 | 40 % | 68 % |
 
-No single picture takes longer, up to 1 % that depends on where the linker puts things. On the STM32U5G9 this place in the flash can change the CPU time of a short function by about 10 %: one picture with a textured triangle needed 2325 cycles in one build and 2065 in another, the original 2091. The exception is the clip-buffer case above, in which the original draws nothing.
+No single picture takes longer, up to 1 % that depends on where the linker puts things. On the STM32U5G9 this place in the flash can change the CPU time of a short function by about 10 %: one picture with a textured triangle needed between 2065 and 2325 cycles in different builds, the original 2091. The exception is the clip-buffer case above, in which the original draws nothing.
 
-Every source file asks GCC for `-O3` by pragma, so the optimisation level of the project does not matter. To save flash, remove the pragma. The whole library is about 200 KB on a Cortex-M7. Compile with `-ffunction-sections -fdata-sections` and link with `-Wl,--gc-sections`, then only what is used counts: 13 KB for a single rectangle, about 120 KB for `examples/hello.c` with its vector graphics and text.
+Every source file asks GCC for `-O3` by pragma, so the optimisation level of the project does not matter. To save flash, change or remove the pragma. Size of the whole library, CPU time in percent of the original, and how many of the 185 pictures take the CPU longer than the original by more than 0.5 %:
+
+| | Cortex-M7 (STM32H7S7) | Cortex-M33 (STM32U5G9) |
+|---|---|---|
+| `-O3` | 220 KB, 40 %, none | 222 KB, 80 %, 1 |
+| `-O2` | 163 KB, 41 %, none | 164 KB, 84 %, 11 |
+| `-Os` | 130 KB, 45 %, none | 130 KB, 90 %, 30 |
+| Original | 155 KB | 145 KB |
+
+Compile with `-ffunction-sections -fdata-sections` and link with `-Wl,--gc-sections`, then only what is used counts: 13 KB for a single rectangle, about 120 KB for `examples/hello.c` with its vector graphics and text.
 
 ## Limits
 - No depth buffer: neither variant has one. The functions exist and do nothing.

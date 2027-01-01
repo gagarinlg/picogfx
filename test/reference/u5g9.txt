@@ -102,7 +102,7 @@ e_exact_conical 2803bf24 0 0
 e_exact_lines a8b71537 0 0
 e_exact_paths 2630044b 0 0
 e_exact_stops ac8bb2a5 0 0
-e_extremes 4653a793 0 10000
+e_extremes d562cd1c 0 10000
 e_filters 9fc58b58 0 0
 e_grad 66edc9ca 0 0
 e_isolated 51db5901 0 0
@@ -159,7 +159,7 @@ v_clip e9894c8a 0 0
 v_conical bd804cec 0 0
 v_curves a70b36ac 0 0
 v_dash 069822ee 0 0
-v_dash_closed 15937dec 0 0
+v_dash_closed b26a187e 0 0
 v_fill 3843e6fe 0 0
 v_grad_start e82f134f 0 0
 v_large 390556a4 0 0

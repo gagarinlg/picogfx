@@ -585,7 +585,7 @@ static void disc(float x, float y, float r, bool smooth, bool fine) {
     if (!(fabsf(r) > 0))
         return;
 
-    const int q = fine ? 8 : steps(r);
+    const int q = steps(r);
     const step_t step = step_of(q);
     float dx[24], dy[24];
     int last = 0;
