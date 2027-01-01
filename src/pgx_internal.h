@@ -31,17 +31,18 @@ typedef struct pgx_i_tex_s {
     int w, h, stride;
 } pgx_i_tex;
 
-#define PGX_SHADOW          0x210u /* registers below are remembered, if pgx_i_filtered() says so */
-#define PGX_LOST_BLEND      1u     /* the library has overwritten state that belongs to the user */
-#define PGX_LOST_TEX(n)     (2u << (n))
-#define PGX_LOST_CONST      32u
-#define PGX_LOST_CLIP       64u
-#define PGX_LOST_COLOR      128u
-#define PGX_LOST_GRAD_START 256u
-#define PGX_LOST_GRAD       768u /* and the steps */
-#define PGX_LOST_ALL        1023u
-#define PGX_LOST_ROW        1024u /* last row of the matrix; only if no other matrix has been set since */
-#define PGX_RAW_CODE        4u    /* in prog_const0: the program was chosen with a raw command, it is not prog[] */
+#define PGX_SHADOW           0x210u /* registers below are remembered, if pgx_i_filtered() says so */
+#define PGX_LOST_BLEND       1u     /* the library has overwritten state that belongs to the user */
+#define PGX_LOST_TEX(n)      (2u << (n))
+#define PGX_LOST_CONST       32u
+#define PGX_LOST_CLIP        64u
+#define PGX_LOST_COLOR       128u
+#define PGX_LOST_GRAD_START  256u
+#define PGX_LOST_GRAD        768u /* and the steps */
+#define PGX_LOST_ALL         1023u
+#define PGX_LOST_ROW         1024u /* last row of the matrix; only if no other matrix has been set since */
+#define PGX_LOST_VERTEX_MODE 2048u /* the matrix of the vertices is still on */
+#define PGX_RAW_CODE         4u    /* in prog_const0: the program was chosen with a raw command, it is not prog[] */
 
 typedef struct pgx_i_context_s {
     pgx_cmdlist_t *root, *cl; /* bound list; the piece of it that is being written */
@@ -335,7 +336,7 @@ PGX_INLINE uint32_t* pgx_i_rect_words(uint32_t* p, int x0, int y0, int x1, int y
 void pgx_i_copy(void* to, const void* from, size_t bytes);
 void pgx_i_clear(void* to, size_t bytes);
 
-void pgx_i_disc(float x, float y, float r, bool fine); /* smooth circle; fine: with small steps even if it is small */
+void pgx_i_disc(float x, float y, float r, bool smooth, bool fine); /* fine: with small steps even if it is small */
 void pgx_i_plain_disc(float x, float y, float r, bool smooth);
 void pgx_i_ring(float x, float y, float r, float w, bool smooth);
 /* first, last: these ends are smooth */

@@ -148,6 +148,8 @@ typedef struct sink_s {
 } sink;
 
 static PGX_THREAD_LOCAL bool of_an_arc; /* the curve that is drawn */
+static PGX_THREAD_LOCAL const float* path_matrix;
+static PGX_THREAD_LOCAL bool more_parts; /* another part of the path follows the one that is being closed */
 
 /* The outermost points of an ellipse that lie on the arc from angle a0 over da. The curves that replace the arc reach a
    little further. */
@@ -185,7 +187,12 @@ static PGX_RARE void arc(const sink* k, const pgx_v_shape* s, point p, const flo
         (X) * s->sx + s->ox, (Y) * s->sy + s->oy                                                                       \
     }
 
-    const float turned = d[2] * (PGX_PI / 180);
+    /* The original library turns the ellipse further if the matrix turns or mirrors: by the angle of the matrix, but
+       with its radians taken for degrees. */
+    float degrees = d[2];
+    if (!k->extreme && !pgx_v.exact_paths)
+        degrees += atan2f(path_matrix[3], path_matrix[0]);
+    const float turned = degrees * (PGX_PI / 180);
     /* not exact at 90 degrees, on purpose */
     float rx = fabsf(d[0]), ry = fabsf(d[1]), co = cosf(turned), si = sinf(turned);
     if (rx < 1e-6f || ry < 1e-6f || (p.x == e.x && p.y == e.y)) {
@@ -218,6 +225,11 @@ static PGX_RARE void arc(const sink* k, const pgx_v_shape* s, point p, const flo
         da += 2 * PGX_PI;
     if (!sweep && da > 0)
         da -= 2 * PGX_PI;
+    if (!(fabsf(da) < 1e3f)) { /* not a number */
+        k->line(OUT(e.x, e.y));
+        return;
+    }
+
     if (k->extreme) {
         const point centre = {co * rx * middle.x - si * ry * middle.y, si * rx * middle.x + co * ry * middle.y};
         arc_extremes(k, s, centre, rx, ry, co, si, a0, da);
@@ -278,15 +290,17 @@ static bool walk(const pgx_v_shape* s, const sink* k) {
         if (s->seg[i] & PGX_VG_REL)
             r = p;
         size_t used = need[g];
-        /* Like in the original a new part begins only with a MOVE that is not the last segment. Without one,
-           closing is just a line back to the start. */
+        /* Like in the original closing is just a line back to the start if the path goes on without a MOVE. */
         const int next = i + 1 < s->ns ? s->seg[i + 1] & PGX_VG_PRIM_MASK : PGX_VG_PRIM_MOVE;
-        const bool goes_on = next == PGX_VG_PRIM_MOVE ? i + 2 == s->ns : next != PGX_VG_PRIM_CLOSE;
+        const bool goes_on = next != PGX_VG_PRIM_MOVE && next != PGX_VG_PRIM_CLOSE;
         if (g == PGX_VG_PRIM_CLOSE) {
             if (open && goes_on)
                 k->line(OUT(start));
-            else if (open)
+            else if (open) {
+                more_parts = next == PGX_VG_PRIM_MOVE && i + 1 < s->ns;
                 k->close();
+            }
+
             open = open && goes_on;
             p = start;
             curve = false;
@@ -578,6 +592,7 @@ static PGX_THREAD_LOCAL struct g_s {
 
 static void take_matrix(const float* m) {
     pgx_i_copy9(g.m, m);
+    path_matrix = g.m;
     g.flat = affine(m);
 }
 
@@ -1188,8 +1203,13 @@ static void accurate_parts(const pgx_v_grad* q) {
     static const float none[4] = {0, 0, 0, 0};
     float c[4], slope[4];
 
-    one_colour(0, 1, &q->col[0].r);
+    if (q->exact)
+        x = pgx_i_max(1, pgx_i_min(last, pgx_i_ceil(q->pos[0] * (float)last)));
+    one_colour(0, x, &q->col[0].r);
     for (int i = 0; i + 1 < q->n; i++) {
+        if (q->exact && !(q->pos[i + 1] > q->pos[i]))
+            continue;
+
         const float to = q->pos[i + 1] * (float)last;
         const int end = pgx_i_min((int)to, last);
         if (end < x)
@@ -1218,7 +1238,7 @@ static void accurate_parts(const pgx_v_grad* q) {
     if (holes) {
         if (x <= last)
             one_colour(x, last + 1, none);
-        one_colour(0, 1, &q->col[q->n - 1].r);
+        one_colour(0, 1, &q->col[q->pos[q->n - 1] > 0 ? q->n - 1 : 0].r);
     } else
         one_colour(pgx_i_min(x, last), last + 1, &q->col[q->n - 1].r);
 }
@@ -1247,7 +1267,8 @@ static void quick_parts(const pgx_v_grad* q) {
         x = end;
     }
 
-    one_colour(0, 1, &q->col[0].r);
+    /* The original library leaves everything before the start transparent if the second stop is at 0, too. */
+    one_colour(0, 1, q->n > 1 && q->pos[1] == 0 ? none : &q->col[0].r);
     one_colour(q->size - 1, q->size, &q->col[q->n - 1].r);
 }
 
@@ -2069,10 +2090,8 @@ static bool visible(const float* box, const float* m, float grow) {
     g.box[1] = pgx_i_max(pgx_i.clip[1], pgx_i_floor(r[1]) - 1);
     g.box[2] = pgx_i_min(w, pgx_i_ceil(r[2]) + 1);
     g.box[3] = pgx_i_min(h, pgx_i_ceil(r[3]) + 1);
-    if (g.box[0] >= g.box[2] || g.box[1] >= g.box[3]) {
-        pgx_v_error(PGX_VG_ERR_DRAW_OUT_OF_BOUNDS);
+    if (g.box[0] >= g.box[2] || g.box[1] >= g.box[3])
         return false;
-    }
 
     if (w != pgx_i.clip[2] || h != pgx_i.clip[3]) {
         pgx_i_clip(g.clip[0], g.clip[1], w, h);
@@ -2215,14 +2234,16 @@ bool pgx_v_begin(const float* box, const float* m, float grow, const pgx_v_paint
 }
 
 /* The matrix of the vertices is always off except while a shape is drawn, as pgx_init() leaves it. It stays on only
-   after a list was full, until the next shape. */
+   after a list was full, until something is drawn with the next one. */
 static void matrix_off(void) {
     if (!g.matrix_on)
         return;
 
     uint32_t* w = pgx_i_room(2);
-    if (!w)
+    if (!w) {
+        pgx_i.lost |= PGX_LOST_VERTEX_MODE;
         return;
+    }
 
     pgx_i_put(&w, PGX_REG_VERTEX_MODE, 1);
     pgx_i_end(w);
@@ -2579,7 +2600,7 @@ static void round_join(const segment_t* a, const segment_t* b) {
 
         const float* m = g.m;
         const bool large = pgx_i_maxf(m[0] * m[0] + m[1] * m[1], m[3] * m[3] + m[4] * m[4]) > 4;
-        pgx_i_disc(p.x, p.y, pen.h, large);
+        pgx_i_disc(p.x, p.y, pen.h, g.aa != 0, large);
         return;
     }
 
@@ -2587,7 +2608,7 @@ static void round_join(const segment_t* a, const segment_t* b) {
     if (!crossing(in_target(left_of(a->b, a->n)), in_target(right_of(a->b, a->n)), l, r, &p))
         return;
 
-    pgx_i_disc(p.x, p.y, 0.5f * near_length(l.x - r.x, l.y - r.y), false);
+    pgx_i_disc(p.x, p.y, 0.5f * near_length(l.x - r.x, l.y - r.y), g.aa != 0, false);
 }
 
 /* On which side do the lines leave a gap? Not on that side whose corners the other line covers. As areas are cut to
@@ -2805,7 +2826,9 @@ static void whole_part(int n, bool closed) /* n points; closed: the last one is 
 {
     const int count = n - 1; /* segments */
     /* With more than one segment the original library smoothes the ends only if neither has a cap. */
-    const bool start = !closed && pgx_v.cap0 == PGX_VG_CAP_BUTT, end = !closed && pgx_v.cap1 == PGX_VG_CAP_BUTT;
+    /* The original library leaves out the corner at the start of a closed part, except in the last part of a path. */
+    const bool corner = closed && (!more_parts || pgx_v.exact_paths);
+    const bool start = !corner && pgx_v.cap0 == PGX_VG_CAP_BUTT, end = !corner && pgx_v.cap1 == PGX_VG_CAP_BUTT;
     const uint32_t start_side = start && (end || count == 1) ? START_SIDE : 0,
                    end_side = end && (start || count == 1) ? END_SIDE : 0;
     const bool round = pgx_v.join == PGX_VG_JOIN_ROUND;
@@ -2824,7 +2847,7 @@ static void whole_part(int n, bool closed) /* n points; closed: the last one is 
             s.m = back ? (point){-before.n.x, -before.n.y} : before.n;
         }
 
-        if (closed && last && !(round && count == 2 && straight(&s, &first)))
+        if (corner && last && !(round && count == 2 && straight(&s, &first)))
             join(&s, &first, pen.seamless);
         body(&s, last ? end_side : 0);
         before = s;
@@ -2882,10 +2905,56 @@ static void thin_part(int n) {
 }
 
 /* ---- dashes */
-/* position in the pattern at the start of the next part */
+/* Where the next part of the path begins in the pattern: at "phase" if "left" is 0, otherwise with a dash of the length
+   "left". This is how the original library goes on: whatever the last part ended with, its rest becomes a dash, and the
+   second entry of the pattern follows. */
 static PGX_THREAD_LOCAL struct dash_s {
-    float phase, first, total;
+    float phase, left, first, total;
+    float scale; /* pixels per unit of the pattern, at most */
 } dash;
+
+enum dash_limits_e {
+    LONG = 16384, /* pixels: of a longer line only the visible part is divided */
+    MANY = 1000,  /* periods of the phase that are walked through */
+    FINEST = 64   /* 1 / pixels: a shorter pattern looks like a solid line */
+};
+
+/* The visible part of a line: whole periods are left out at its start. rest: what is missing at its end. False: there
+   is nothing to divide. */
+static PGX_RARE bool shorten(segment_t* s, float* length, float* rest) {
+    if (!(*length * dash.scale < 1e30f))
+        return false;
+
+    float from = 0, to = 1;
+    if (g.flat || pen.placed) {
+        const point a = pen.placed ? s->a : moved(s->a), b = pen.placed ? s->b : moved(s->b);
+        const float start[2] = {a.x, a.y}, way[2] = {b.x - a.x, b.y - a.y};
+        for (int i = 0; i < 2; i++) {
+            if (way[i] == 0) {
+                if (fabsf(start[i]) > GUARD)
+                    to = from;
+                continue;
+            }
+
+            const float t = (-GUARD - start[i]) / way[i], u = (GUARD - start[i]) / way[i];
+            from = pgx_i_maxf(from, pgx_i_minf(t, u));
+            to = pgx_i_minf(to, pgx_i_maxf(t, u));
+        }
+    } else {
+        to = LONG / (*length * dash.scale);
+    }
+
+    if (!(to > from))
+        from = to = 0;
+
+    const float whole = *length, skip = pgx_i_maxf(0, floorf(from * whole / dash.total) - 1) * dash.total;
+    const float end = pgx_i_minf(whole, to * whole + dash.total), x = s->b.x - s->a.x, y = s->b.y - s->a.y;
+    s->a = (point){s->a.x + x * (skip / whole), s->a.y + y * (skip / whole)};
+    *length = end - skip;
+    *rest = whole - end;
+
+    return true;
+}
 
 /* Within a dash the original library joins only the chords of curves, except at the last corner. */
 static void dash_join(const segment_t* a, const segment_t* b, bool smooth, bool last) {
@@ -2900,16 +2969,28 @@ static void dashed_part(int n, bool closed) {
                    end_side = pgx_v.cap1 == PGX_VG_CAP_BUTT ? END_SIDE : 0;
     segment_t first, before;
     size_t k = 0;
-    float at = -dash.phase, left = pgx_v.dash[0]; /* position on the line, rest of the entry k */
+    /* position on the line, rest of the entry k */
+    float at = dash.left > 0 ? 0 : -dash.phase, left = dash.left > 0 ? dash.left : pgx_v.dash[0];
     bool on = true, begins = true, goes_on = false, any = false, ends = false, reaches = false;
 
     for (int i = 0; i + 1 < n; i++) {
         segment_t s = segment(stored(i), stored(i + 1));
-        const float dx = s.b.x - s.a.x, dy = s.b.y - s.a.y, length = (float)(int)(near_length(dx, dy) + 0.5f);
-        if (length == 0)
-            continue;
+        const float dx = s.b.x - s.a.x, dy = s.b.y - s.a.y, exact = near_length(dx, dy);
+        const bool is_long = !(exact * dash.scale < LONG);
+        float length = exact, rest = 0;
+        point d = {dx / exact, dy / exact};
+        if (is_long) {
+            if (!shorten(&s, &length, &rest))
+                continue;
+            goes_on = false;
+        } else {
+            length = (float)(int)(exact + 0.5f);
+            if (length == 0)
+                continue;
 
-        const point d = {dx / length, dy / length};
+            d = (point){dx / length, dy / length};
+        }
+
         point here = s.a; /* the end of the last step; added up like in the original library */
         while (at < length) {
             const float room = at < 0 ? length : length - at, to = at + pgx_i_minf(left, room);
@@ -2981,6 +3062,23 @@ static void dashed_part(int n, bool closed) {
         }
 
         at = 0;
+        if (!is_long)
+            continue;
+
+        for (rest = fmodf(rest, dash.total); rest >= left; begins = true) {
+            rest -= left;
+            k = (k + 1) % pgx_v.dashes;
+            left = pgx_v.dash[k];
+            on = !on;
+        }
+
+        left -= rest;
+        goes_on = ends = false;
+    }
+
+    if (at == 0) { /* there was a line */
+        dash.phase = 0;
+        dash.left = ends ? 0 : left;
     }
 
     if (pen.thin || !any)
@@ -3006,7 +3104,7 @@ static void dashed_part(int n, bool closed) {
 
 static void stroke_part(bool closed) {
     int n = pgx_v.npts;
-    if (!n || (n == 1 && !closed && !pen.drew)) { /* only a move */
+    if (!n || (n == 1 && (closed || !pen.drew))) { /* only a move, or closed right after it */
         pgx_v.npts = 0;
         return;
     }
@@ -3034,8 +3132,11 @@ static void stroke_part(bool closed) {
     }
 
     if (dash.total > 0) {
-        if (pgx_v.dash_reset)
+        if (pgx_v.dash_reset) {
             dash.phase = dash.first;
+            dash.left = 0;
+        }
+
         dashed_part(n, closed);
     } else if (pen.thin) {
         thin_part(n);
@@ -3129,15 +3230,21 @@ static void stroke(const pgx_v_shape* s, const float* m, float width) {
     if (g.quick && !pen.placed)
         vertex_matrix(m);
 
-    dash.total = dash.phase = dash.first = 0;
+    dash.total = dash.phase = dash.first = dash.left = 0;
     const size_t entries = pgx_v.dashes & ~(size_t)1;
     for (size_t i = 0; i < entries; i++)
         dash.total += pgx_v.dash[i];
     if (dash.total > 0) {
-        /* A phase of more than one period must not be reduced: the original library walks through it in its steps. */
+        dash.scale = pen.placed || (pen.thin && !g.quick) ? 1 : pgx_i_maxf(row_x(m), row_y(m));
+        if (!(dash.total * dash.scale * FINEST > 1))
+            dash.total = 0;
+
+        /* A phase of more than one period is not reduced: the original library walks through it in its steps. */
         dash.phase = pgx_v.dash_phase;
         if (dash.phase < 0)
             dash.phase = fmodf(dash.phase, dash.total) + dash.total;
+        else if (dash.phase > MANY * dash.total)
+            dash.phase = fmodf(dash.phase, dash.total);
         dash.first = dash.phase;
     }
 
@@ -3349,14 +3456,14 @@ uint32_t pgx_v_draw(const pgx_v_shape* s, const float* box, const float* m, cons
         if (!pgx_v.exact_thin) {
             thin_line = pgx_v_thin(m, width, &alpha);
         } else {
-            const float k = pgx_v_scale(m) * width;
+            const float k = (pgx_v.lettering ? 1 : pgx_v_scale(m)) * width;
             if (k <= 1 && k > 0) { /* as wide as a pixel, with less alpha */
                 alpha = k;
                 width /= k;
             }
         }
 
-        if (!stroke_directly(s, box, m, width, q, thin_line, alpha)) {
+        if ((alpha < 1 && !thin_line) || !stroke_directly(s, box, m, width, q, thin_line, alpha)) {
             const bool cut_off = !pgx_v.exact_thin && affine(m);
             float frame[4];
             if (cut_off)
@@ -3473,7 +3580,9 @@ static void ring_cap(float angle, int kind, bool end) {
     const point p = {shape.x + shape.rx * co, shape.y + shape.rx * si};
     const segment_t s = {.a = p, .b = p, .d = {-si, co}, .n = {-si * h, co * h}};
     pen.h = h;
+    pen.placed = true; /* the middle already is */
     cap(p, &s, end, kind);
+    pen.placed = false;
 }
 
 /* Where there is a cap, the end of the ring is not smooth. */
@@ -3551,7 +3660,7 @@ static void shape_pieces(void) {
         else {
             pen.placed = !only_moves(shape.matrix);
             /* an ellipse; a rounded rectangle has a line there */
-            pen.seamless = shape.path->seg[2] == PGX_VG_PRIM_BEZIER_CUBIC;
+            pen.seamless = shape.path->ns > 2 && shape.path->seg[2] == PGX_VG_PRIM_BEZIER_CUBIC;
             stroke(shape.path, shape.matrix, shape.width);
             pen.placed = pen.seamless = false;
         }
@@ -3628,6 +3737,12 @@ uint32_t pgx_vg_draw_path(PGX_VG_PATH_HANDLE path, PGX_VG_PAINT_HANDLE paint_) {
         return 0;
 
     pgx_v_total(p->m, m);
+    if (pgx_v.perspective && m[8] > 0 && m[8] != 1) {
+        const float k = 1 / m[8]; /* the same picture; the width of lines is taken from the first two rows */
+        for (int i = 0; i < 9; i++)
+            m[i] *= k;
+        m[8] = 1;
+    }
 
     return pgx_v_draw(&p->s, p->box, m, paint_, pgx_v.rule);
 }
@@ -3750,7 +3865,15 @@ uint32_t pgx_vg_draw_rect(float x, float y, float w, float h, pgx_matrix3x3_t m,
         return error;
     }
 
-    return pgx_v_draw(&s, box, t, q, pgx_v.rule);
+    const uint8_t join = pgx_v.join;
+    const float miter = pgx_v.miter;
+    pgx_v.join = PGX_VG_JOIN_MITER;
+    pgx_v.miter = 2;
+    const uint32_t error = pgx_v_draw(&s, box, t, q, pgx_v.rule);
+    pgx_v.join = join;
+    pgx_v.miter = miter;
+
+    return error;
 }
 
 uint32_t pgx_vg_draw_rounded_rect(float x, float y, float w, float h, float rx, float ry, pgx_matrix3x3_t m,
@@ -3909,10 +4032,16 @@ static uint32_t ring_on(const float* t, float cx, float cy, float r, float a0, f
     if (!(a1 > a0))
         return 0;
 
-    const uint8_t seg[2] = {PGX_VG_PRIM_MOVE, span > 180 ? PGX_VG_PRIM_LCWARC : PGX_VG_PRIM_SCWARC};
-    const float d[7] = {cx + r * pgx_cos(a0), cy + r * pgx_sin(a0), r, r, 0,
-                        cx + r * pgx_cos(a1), cy + r * pgx_sin(a1)};
-    const pgx_v_shape s = {seg, 2, d, 7, 1, 1, 0, 0};
+    /* An arc is given by its ends. If they are almost the same point, it needs another one in between. */
+    const bool whole = span > 359;
+    const float middle = whole ? a0 + 180 : a1;
+    const uint8_t kind = span > 180 && !whole ? PGX_VG_PRIM_LCWARC : PGX_VG_PRIM_SCWARC;
+    const uint8_t seg[4] = {PGX_VG_PRIM_MOVE, kind, PGX_VG_PRIM_SCWARC, PGX_VG_PRIM_CLOSE};
+    const float d[12] = {cx + r * pgx_cos(a0),     cy + r * pgx_sin(a0),     r, r, 0,
+                         cx + r * pgx_cos(middle), cy + r * pgx_sin(middle), r, r, 0,
+                         cx + r * pgx_cos(a1),     cy + r * pgx_sin(a1)};
+    const size_t parts = span >= 360 ? 4 : whole ? 3 : 2;
+    const pgx_v_shape s = {seg, parts, d, whole ? 12 : 7, 1, 1, 0, 0};
 
     const uint8_t old0 = pgx_v.cap0, old1 = pgx_v.cap1;
     const size_t dashes = pgx_v.dashes;
@@ -3933,6 +4062,11 @@ static uint32_t ring(float cx, float cy, float r, float a0, float a1, const pgx_
     const bool global = pgx_v.has_global;
     pgx_v.has_global = false;
     ring_paint = pgx_v.last;
+
+    /* The original library brings only the start into the range of one turn: from 370 to 380 degrees is all but 10. */
+    if (fabsf(a0) >= 360)
+        a0 = fmodf(a0, 360);
+
     const uint32_t e = ring_on(identity, cx, cy, r, a0, a1, q, cap0, cap1);
     ring_paint = 0;
     pgx_v.has_global = global;
@@ -4111,6 +4245,10 @@ void pgx_vg_set_exact_thin_lines(int enable) {
     pgx_v.exact_thin = enable != 0;
 }
 
+void pgx_vg_set_exact_paths(int enable) {
+    pgx_v.exact_paths = enable != 0;
+}
+
 void pgx_vg_stroke_set_miter_limit(float l) {
     pgx_v.miter = l;
 }
@@ -4121,7 +4259,7 @@ void pgx_vg_stroke_set_dash_pattern(const float* pattern, size_t n) {
         return;
 
     for (size_t i = 0; i < n; i++)
-        if (!(pattern[i] >= 0)) {
+        if (!(pattern[i] >= 0 && pattern[i] < 1e30f)) {
             pgx_v_error(PGX_VG_ERR_INVALID_ARGUMENTS);
             return;
         }
@@ -4137,7 +4275,10 @@ void pgx_vg_stroke_set_dash_pattern(const float* pattern, size_t n) {
 }
 
 void pgx_vg_stroke_set_dash_phase(float phase) {
-    pgx_v.dash_phase = phase;
+    if (fabsf(phase) < 1e30f)
+        pgx_v.dash_phase = phase;
+    else
+        pgx_v_error(PGX_VG_ERR_INVALID_ARGUMENTS);
 }
 
 void pgx_vg_stroke_reset_dash_phase(uint8_t enable) {

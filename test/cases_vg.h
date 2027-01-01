@@ -219,6 +219,76 @@ static void v_dash_closed(void) {
     draw();
 }
 
+/* closed and open parts in one path, with and without dashes */
+static void v_parts(void) {
+    static const uint8_t s[] = {1, 2, 2, 0, 1, 2, 5, 0, 1, 2, 1, 2};
+    static const float d[] = {20, 20, 60, 20, 40, 50,  80, 20, 115, 20,  115,
+                              60, 80, 50, 15, 65, 110, 65, 15, 75,  110, 75};
+    static const float p[] = {20, 8};
+    for (int i = 0; i < 3; i++) {
+        vstart();
+        nema_vg_set_fill_rule(NEMA_VG_STROKE);
+        nema_vg_stroke_set_width(i ? 5 : 9);
+        nema_vg_stroke_set_join_style(NEMA_VG_JOIN_MITER);
+        nema_mat3x3_scale(vm, i ? 0.5f : 1, i ? 0.6f : 0.9f);
+        nema_mat3x3_translate(vm, i == 2 ? 62.0f : 0, i ? 75.0f : 0);
+        nema_vg_path_set_matrix(vp, vm);
+        nema_vg_stroke_set_dash_pattern(i ? p : 0, i ? 2 : 0);
+        nema_vg_stroke_reset_dash_phase(i == 2);
+        SHAPE(s, d);
+        draw();
+    }
+
+    nema_vg_stroke_reset_dash_phase(0);
+}
+
+/* angles of more than one turn */
+static void v_ring_turns(void) {
+    static const float angles[] = {360,  450, 400, 500, 720, 721,  -400, 10,   -360,
+                                   -300, 400, 390, 350, 370, 1000, 1100, -720, 0};
+    vstart();
+    nema_vg_stroke_set_width(6);
+    nema_vg_stroke_set_cap_style(NEMA_VG_CAP_ROUND, NEMA_VG_CAP_BUTT);
+
+    for (int i = 0; i < 9; i++) {
+        nema_vg_draw_ring((float)(22 + 42 * (i % 3)), (float)(22 + 42 * (i / 3)), 15, angles[2 * i], angles[2 * i + 1],
+                          vq);
+        DONE;
+    }
+}
+
+static void v_arcs_turned(void) {
+    static const uint8_t s[] = {1, 0x49, 0};
+    static const float d[] = {20, 60, 45, 20, 20, 100, 50};
+    for (int i = 0; i < 4; i++) {
+        vstart();
+        nema_vg_set_fill_rule(i & 1 ? NEMA_VG_STROKE : NEMA_VG_FILL_EVEN_ODD);
+        nema_vg_stroke_set_width(4);
+        nema_vg_paint_set_paint_color(vq, 0xff4040c0u << i | 0xff000000u);
+        nema_mat3x3_translate(vm, -60, -55);
+        if (i < 2)
+            nema_mat3x3_rotate(vm, 180);
+        else
+            nema_mat3x3_mirror(vm, 1, 0);
+        nema_mat3x3_scale(vm, 1.1f, 1);
+        nema_mat3x3_translate(vm, 64, i < 2 ? 40.0f : 95.0f);
+        nema_vg_path_set_matrix(vp, vm);
+        SHAPE(s, d);
+        draw();
+    }
+}
+
+/* the second stop is at 0, too */
+static void v_grad_start(void) {
+    static float stops[3] = {0, 0, 1};
+    static color_var_t colors[3] = {{255, 0, 0, 255}, {0, 255, 0, 255}, {20, 20, 255, 255}};
+    quad();
+    nema_vg_grad_set(vg, 3, stops, colors);
+    nema_vg_paint_set_type(vq, NEMA_VG_PAINT_GRAD_LINEAR);
+    nema_vg_paint_set_grad_linear(vq, vg, 40, 30, 80, 40, NEMA_TEX_CLAMP);
+    draw();
+}
+
 static void v_stroke_curve(void) {
     static const uint8_t s[] = {1, 6, 8};
     static const float d[] = {15, 60, 20, 0, 60, 0, 64, 60, 110, 120, 113, 60};

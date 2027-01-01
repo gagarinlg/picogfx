@@ -10,4 +10,4 @@ T(v_fill, 0), T(v_matrix, 0), T(v_persp, 0), T(v_polygon, 0), T(v_polyrel, 0), T
     T(v_mask_none, 0), T(v_ring, 0), T(v_ring_full, 0), T(v_shapes, -1), T(v_shapes_rot, -1), T(v_shapes_stroke, 0),
     T(v_alpha, 0), T(v_bl_src, 0), T(v_bl_simple, 0), T(v_bl_add, 0), T(v_bl_dst_in, 0), T(v_bl_src_in, 0),
     T(v_clip, 0), T(v_text, 0), T(v_text_right, 0), T(v_text_wrap, 0), T(v_text_justify, 0), T(v_chars, 0),
-    T(v_raster_font, -2), T(v_tsvg, -1),
+    T(v_raster_font, -2), T(v_tsvg, -1), T(v_parts, 0), T(v_ring_turns, 0), T(v_arcs_turned, 0), T(v_grad_start, 0),

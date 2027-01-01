@@ -666,6 +666,8 @@ void pgx_i_restore(uint32_t what) {
 
     if (what & PGX_LOST_ROW)
         restore_row();
+    if (what & PGX_LOST_VERTEX_MODE)
+        pgx_i_set(PGX_REG_VERTEX_MODE, 1);
 
     if (what & PGX_LOST_BLEND) {
         pgx_i.prog_const0 &= ~PGX_RAW_CODE;
@@ -771,7 +773,8 @@ void pgx_set_gradient(float r_init, float g_init, float b_init, float a_init, fl
     START(2, b_init)
     VALUE(1, 2, PGX_REG_GRAD_DX, b_dx)
     VALUE(2, 2, PGX_REG_GRAD_DY, b_dy)
-    START(3, a_init) VALUE(1, 3, PGX_REG_GRAD_DX, a_dx) VALUE(2, 3, PGX_REG_GRAD_DY, a_dy)
+    START(3, a_init)
+    VALUE(1, 3, PGX_REG_GRAD_DX, a_dx) VALUE(2, 3, PGX_REG_GRAD_DY, a_dy)
 #undef START
 #undef VALUE
 

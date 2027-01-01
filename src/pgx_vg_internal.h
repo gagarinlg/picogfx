@@ -56,6 +56,7 @@ typedef struct pgx_v_context_s {
     pgx_buffer_t dist;       /* 128 x 128, distance from the centre, for radial gradients without radial unit */
     pgx_buffer_t cover;      /* 256 x 1, coverage for each stencil value, without vector unit */
     bool exact_thin;
+    bool exact_paths;
     bool has_global;
     bool perspective; /* use the last row of the matrices */
     float last[9];    /* of the last one from pgx_v_total(), for paints that are locked to the path */

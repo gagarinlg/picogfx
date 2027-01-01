@@ -605,8 +605,8 @@ static void disc(float x, float y, float r, bool smooth, bool fine) {
     triangle(top, tip);
 }
 
-void pgx_i_disc(float x, float y, float r, bool fine) {
-    disc(x, y, r, true, fine);
+void pgx_i_disc(float x, float y, float r, bool smooth, bool fine) {
+    disc(x, y, r, smooth, fine);
 }
 
 void pgx_i_plain_disc(float x, float y, float r, bool smooth) {

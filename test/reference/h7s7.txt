@@ -100,7 +100,9 @@ e_copy 9e5b6d90 0 0
 e_debayer 3c0a2726 0 0
 e_exact_conical 2803bf24 0 0
 e_exact_lines 8dde7b48 0 0
+e_exact_paths 6f6363a9 0 0
 e_exact_stops ac8bb2a5 0 0
+e_extremes cbba5be6 0 10000
 e_filters 9fc58b58 0 0
 e_grad 66edc9ca 0 0
 e_isolated b8048e47 0 0
@@ -108,6 +110,7 @@ e_mesh 5618039d 0 0
 e_palette ed96ba67 0 0
 e_patch 0f1d5409 0 0
 e_persp bbfb92a0 0 0
+e_rings b6efc820 0 0
 e_second 75c8890d 0 0
 e_second_vg bbef6ae9 0 0
 e_shader e6b5be93 0 0
@@ -143,6 +146,7 @@ t_sv a11e1685 0 0
 t_zoom fadb9892 0 0
 v_alpha 57640b9b 0 0
 v_arcs 4a52297f 0 0
+v_arcs_turned d4858768 0 0
 v_bl_add 9dd1395f 0 0
 v_bl_dst_in 6f6e88cf 0 0
 v_bl_simple 25220a1a 0 0
@@ -155,6 +159,7 @@ v_curves f0167a88 0 0
 v_dash 47b2dba4 0 0
 v_dash_closed c4db53a8 0 0
 v_fill 19513113 0 0
+v_grad_start 63d67ade 0 0
 v_large 390556a4 0 0
 v_large_curve 30dbbc85 0 0
 v_linear 17257773 0 0
@@ -170,6 +175,7 @@ v_mask_text c0a5c326 0 0
 v_mask_tsvg 7697cced 0 0
 v_matrix f7f74d81 0 0
 v_palette bf68fbbb 0 0
+v_parts f52b67f1 0 0
 v_persp 19513113 0 0
 v_polygon 19513113 0 0
 v_polyrel 19513113 0 0
@@ -179,6 +185,7 @@ v_radial2 161e066b 0 0
 v_raster_font 1fb827ab 0 0
 v_ring 01160c83 0 0
 v_ring_full 16c55887 0 0
+v_ring_turns 1ec0015a 0 0
 v_shapes 4dc7dc66 0 0
 v_shapes_rot 6bf4c65d 0 0
 v_shapes_stroke afe02d21 0 0

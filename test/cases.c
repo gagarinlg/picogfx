@@ -9,6 +9,7 @@
 #include "nema_raster.h"
 #include "nema_interpolators.h"
 #include "test.h"
+#include <math.h>
 #include <string.h>
 
 uint8_t test_mem[TESTMEM] __attribute__((aligned(1024)));
@@ -557,6 +558,7 @@ static void c_text_align(void) {
 #define T(f, t) {#f, f, t}
 #ifdef TEST_VG
 #include "cases_vg.h"
+#include "random_vg.h"
 #endif
 #include "cases_ext.h"
 #include "cases_api.h"
@@ -706,5 +708,8 @@ const test_case test_cases[] = {T(c_clear, 0),
                                 T(e_isolated, -3),
                                 T(e_second, -3),
                                 T(e_second_vg, -3),
+                                T(e_rings, -3),
+                                T(e_exact_paths, -3),
+                                T(e_extremes, -3),
 #endif
                                 {0, 0, 0}};

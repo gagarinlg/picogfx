@@ -220,7 +220,9 @@ static void draw(bytes s, const float* outer, pgx_v_paint* q, bool apart) {
         pgx_v.has_global = global;
     }
 
-    if (x && target(x, 3)) {
+    if (x && target(x, 3) && !pgx_v.font) {
+        pgx_v_error(PGX_VG_ERR_NO_BOUND_FONT);
+    } else if (x && target(x, 3)) {
         matrix(x, 4, outer, m);
         pgx_vg_set_font_size(number(x, 2, 12));
         const char* string = (const char*)target(x, 3) + 4;
@@ -298,6 +300,8 @@ void pgx_vg_draw_tsvg_isolated(const void* buffer) {
     pgx_v.join = old.join;
     pgx_v.miter = old.miter;
     pgx_v.dash = old.dash;
+    pgx_v.dash_pair[0] = old.dash_pair[0];
+    pgx_v.dash_pair[1] = old.dash_pair[1];
     pgx_v.dashes = old.dashes;
     pgx_v.dash_phase = old.dash_phase;
     pgx_v.font_size = old.font_size;

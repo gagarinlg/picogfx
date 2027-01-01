@@ -434,6 +434,99 @@ static void e_second_vg(void) {
     DONE;
 }
 
+/* Rings that are closed, scaled, masked or only moved; the caps belong to their ends. */
+static void e_rings(void) {
+    vstart();
+    pgx_vg_stroke_set_width(8);
+    pgx_vg_stroke_set_cap_style(PGX_VG_CAP_ROUND, PGX_VG_CAP_ROUND);
+
+    for (int i = 0; i < 6; i++) {
+        pgx_mat3x3_load_identity(vm);
+        if (i & 1)
+            pgx_mat3x3_scale(vm, 1.2f, 0.9f);
+        pgx_mat3x3_translate(vm, (float)(22 + 40 * (i % 3)), (float)(22 + 44 * (i / 3)));
+        pgx_vg_draw_ring_transformed(0, 0, 14, i < 2 ? 0 : 370, i < 2 ? 200 : i < 4 ? 730 : 500, vm, vq);
+        DONE;
+    }
+
+    mask_on(0);
+    pgx_vg_set_mask_translation(0, 88);
+    pgx_vg_masking_all(1);
+    pgx_vg_draw_ring(40, 108, 14, 0, 360, vq);
+    pgx_vg_masking_all(0);
+    DONE;
+}
+
+static void e_exact_paths(void) {
+    pgx_vg_set_exact_paths(1);
+    v_arcs_turned();
+    vstart();
+    pgx_vg_set_fill_rule(PGX_VG_STROKE);
+    static const uint8_t s[] = {1, 2, 2, 0, 1, 2, 2, 0};
+    static const float d[] = {10, 60, 30, 60, 20, 80, 90, 60, 115, 60, 100, 80};
+    pgx_vg_stroke_set_width(6);
+    pgx_vg_stroke_set_join_style(PGX_VG_JOIN_MITER);
+    SHAPE(s, d);
+    draw();
+    pgx_vg_set_exact_paths(0);
+}
+
+/* Input that once did not come to an end or drew nonsense: numbers that are too large, dashes that are too short, a
+   file with text but no font, thin lines and text with the exact lines, a pattern of one length around a file. */
+static void e_extremes(void) {
+    static const uint8_t line[] = {1, 2}, arc[] = {1, 0x29};
+    static const float far[] = {5, 10, 1e8f, 10}, flat[] = {10, 20, 1e25f, 1e25f, 0, 60, 20};
+    static const float normal[] = {5, 30, 120, 30}, thin[] = {5, 40.5f, 120, 40.5f};
+    static const float pattern[] = {10, 5}, fine[] = {1e-6f, 1e-6f}, one[] = {20};
+
+    vstart();
+    pgx_vg_set_fill_rule(PGX_VG_STROKE);
+    pgx_vg_stroke_set_width(4);
+    pgx_vg_stroke_set_dash_pattern(pattern, 2);
+    SHAPE(line, far);
+    draw();
+    SHAPE(arc, flat);
+    draw();
+    pgx_vg_stroke_set_dash_phase(5e7f);
+    SHAPE(line, normal);
+    draw();
+    pgx_vg_stroke_set_dash_phase(0);
+
+    pgx_mat3x3_translate(vm, 0, 20);
+    pgx_vg_path_set_matrix(vp, vm);
+    pgx_vg_stroke_set_dash_pattern(fine, 2);
+    draw();
+
+    pgx_mat3x3_load_identity(vm);
+    pgx_vg_path_set_matrix(vp, vm);
+    pgx_vg_stroke_set_dash_pattern(one, 1);
+    pgx_vg_bind_font(0);
+    pgx_vg_get_error();
+    pgx_vg_draw_tsvg_isolated(tsvg_data);
+    if (!(pgx_vg_get_error() & PGX_VG_ERR_NO_BOUND_FONT))
+        test_vg_error |= PGX_VG_ERR_NO_BOUND_FONT;
+
+    pgx_vg_set_fill_rule(PGX_VG_STROKE);
+    pgx_mat3x3_translate(vm, 0, 80);
+    pgx_vg_path_set_matrix(vp, vm);
+    draw();
+    pgx_vg_stroke_set_dash_pattern(0, 0);
+    pgx_mat3x3_load_identity(vm);
+    pgx_vg_path_set_matrix(vp, vm);
+
+    pgx_vg_set_exact_thin_lines(1);
+    pgx_vg_paint_set_paint_color(vq, 0xffffffffu);
+    pgx_vg_stroke_set_width(0.3f);
+    SHAPE(line, thin);
+    draw();
+    pgx_vg_bind_font(&vfont);
+    pgx_vg_set_font_size(24);
+    pgx_vg_stroke_set_width(1);
+    pgx_vg_print(vq, "AB", 60, 90, 60, 40, 0, 0);
+    DONE;
+    pgx_vg_set_exact_thin_lines(0);
+}
+
 static void e_exact_lines(void) {
     static const uint8_t s[] = {1, 2, 2, 2};
     static const float d[] = {10, 10, 60, 100, 110, 10, 20, 70};
@@ -460,6 +553,9 @@ static void e_isolated(void) {
 #define e_exact_conical e_none
 #define e_exact_lines   e_none
 #define e_second        e_none
+#define e_rings         e_none
+#define e_exact_paths   e_none
+#define e_extremes      e_none
 #define e_second_vg     e_none
 #define e_isolated      e_none
 #define e_warp          e_none

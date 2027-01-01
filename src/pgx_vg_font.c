@@ -232,8 +232,6 @@ static void draw_line(const line_t* l, const char* s, float x, float y, float sp
     const float narrowest = area > 1e-6f ? 1.5f * pgx_i_sqrt(m[1] * m[1] + m[4] * m[4]) / area : 1e30f;
     const bool lines = pgx_v.rule == PGX_VG_STROKE;
     const bool single = lines || (q->locked && q->type != PGX_VG_PAINT_COLOR); /* the paint moves with every letter */
-    const uint32_t old = pgx_v.error;
-    bool any = false;
 
     cursor_t at = {s, x, 0};
     const pgx_vg_glyph_t* g = next_glyph(&at, l->end, space, &x);
@@ -299,12 +297,10 @@ static void draw_line(const line_t* l, const char* s, float x, float y, float sp
 
         if (open)
             pgx_v_end(pgx_v.rule, q, single ? one.m : m, 1);
-        any |= open;
     }
 
-    /* only a part of the line */
-    if (any && !(old & PGX_VG_ERR_DRAW_OUT_OF_BOUNDS))
-        pgx_v.error &= ~(uint32_t)PGX_VG_ERR_DRAW_OUT_OF_BOUNDS;
+    if (pgx_i.cl && pgx_i.cl->flags & PGX_CL_FULL)
+        pgx_v.error |= PGX_VG_ERR_CL_FULL;
 }
 
 void pgx_v_text(const pgx_v_paint* q, const char* str, float x, float y, const float* m) {
@@ -556,6 +552,11 @@ pgx_font_t* pgx_vg_generate_raster_font(int size, int pool) {
     pgx_i.tex[0] = target;
     pgx_i_copy(pgx_i.clip, clip, sizeof clip);
     pgx_i.lost |= PGX_LOST_TEX(0) | PGX_LOST_CLIP;
+    if (pgx_i.cl->flags & PGX_CL_FULL) {
+        pgx_v_error(PGX_VG_ERR_CL_FULL); /* the GPU never gets this list, so it does not need the bitmaps */
+        pgx_vg_destroy_raster_font(n);
+        return 0;
+    }
 
     return n;
 }

@@ -34,17 +34,17 @@ typedef float pgx_vg_float_t;
 #define PGX_VG_ERR_BAD_BUFFER             0x00000002U
 #define PGX_VG_ERR_INVALID_FILL_RULE      0x00000004U
 #define PGX_VG_ERR_INVALID_PAINT_TYPE     0x00000008U
-#define PGX_VG_ERR_INVALID_VERTEX_DATA    0x00000010U
+#define PGX_VG_ERR_INVALID_VERTEX_DATA    0x00000010U /* also a coordinate that is not a number or infinite */
 #define PGX_VG_ERR_NO_RADIAL_ENABLED      0x00000020U /* not used: radial gradients work on every core */
 #define PGX_VG_ERR_NO_BOUND_CL            0x00000040U
 #define PGX_VG_ERR_INVALID_ARGUMENTS      0x00000080U
-#define PGX_VG_ERR_INVALID_ARC_DATA       0x00000100U
+#define PGX_VG_ERR_INVALID_ARC_DATA       0x00000100U /* not used: such an arc becomes a line */
 #define PGX_VG_ERR_CL_FULL                0x00000200U
-#define PGX_VG_ERR_DRAW_OUT_OF_BOUNDS     0x00000400U /* nothing of the shape is visible */
+#define PGX_VG_ERR_DRAW_OUT_OF_BOUNDS     0x00000400U /* not used: an invisible shape is no error */
 #define PGX_VG_ERR_INVALID_MASKING_OBJ    0x00000800U
 #define PGX_VG_ERR_INVALID_MASKING_FORMAT 0x00001000U
 #define PGX_VG_ERR_INVALID_LUT_IDX_FORMAT 0x00002000U
-#define PGX_VG_ERR_COORDS_OUT_OF_RANGE    0x00004000U /* not a number, or infinite */
+#define PGX_VG_ERR_COORDS_OUT_OF_RANGE    0x00004000U /* not used: large coordinates are cut */
 #define PGX_VG_ERR_EMPTY_TSVG             0x00008000U
 #define PGX_VG_ERR_NO_BOUND_FONT          0x00010000U
 #define PGX_VG_ERR_UNSUPPORTED_FONT       0x00020000U
@@ -62,7 +62,8 @@ uint32_t pgx_vg_get_error(void); /* all errors since the last call; clears them 
 /* =============================================================== start */
 void pgx_vg_init(int width, int height);
 void pgx_vg_init_stencil_pool(int width, int height, int pool);
-void pgx_vg_init_stencil_prealloc(int width, int height, pgx_buffer_t stencil_bo); /* stencil of the application */
+/* stencil of the application: width * height bytes, both rounded up to multiples of 4 */
+void pgx_vg_init_stencil_prealloc(int width, int height, pgx_buffer_t stencil_bo);
 void pgx_vg_reinit(void);                                                          /* after the GPU was without power */
 void pgx_vg_deinit(void);                                                          /* only after the GPU has finished */
 /* in every further thread, if PGX_THREAD_LOCAL is used; followed by a stencil of its own */
@@ -105,10 +106,16 @@ void pgx_vg_stroke_set_miter_limit(float miter_limit);
 /* Strokes thinner than a pixel are drawn straight to the target, so where translucent pieces meet or cross, pixels are
    mixed twice. With 1 they go through the stencil: every pixel is mixed once, at about ten times the cost. */
 void pgx_vg_set_exact_thin_lines(int enable);
+/* The original library draws two things in paths wrongly, and so does this one: an ellipse is turned by up to 3 degrees
+   too far if the matrix turns or mirrors, and with strokes the corner at the start of a closed part is missing if
+   another part follows. With 1 both are right. Circles and paths of one part are right anyway. */
+void pgx_vg_set_exact_paths(int enable);
 /* Lengths of dash, gap, dash, gap ... The array must stay valid. Size 0 = solid. */
 void pgx_vg_stroke_set_dash_pattern(const float* dash_pattern, size_t dash_pattern_size);
 void pgx_vg_stroke_set_dash_phase(float dash_phase);
-void pgx_vg_stroke_reset_dash_phase(uint8_t enable); /* 1: every part of a path begins with the phase again */
+/* 1: every part of a path begins with the phase again. 0 (default): it begins with the rest of the dash or gap in which
+   the part before it ended, as a dash. */
+void pgx_vg_stroke_reset_dash_phase(uint8_t enable);
 
 /* A mask (A1, A2, A4, A8 and their LE forms) multiplies the coverage of paths and text; outside of it nothing is drawn.
    Its pixels are never interpolated. Like in the original library pgx_vg_masking() has no effect on shapes that are
@@ -243,11 +250,12 @@ uint32_t pgx_vg_draw_rounded_rect(float x, float y, float width, float height, f
                                   PGX_VG_PAINT_HANDLE paint);
 uint32_t pgx_vg_draw_ellipse(float cx, float cy, float rx, float ry, pgx_matrix3x3_t m, PGX_VG_PAINT_HANDLE paint);
 uint32_t pgx_vg_draw_circle(float cx, float cy, float r, pgx_matrix3x3_t m, PGX_VG_PAINT_HANDLE paint);
-/* Arc from angle_start to the larger angle_end, as wide as the stroke width, with its caps */
+/* Arc from angle_start to the larger angle_end, as wide as the stroke width, with its caps. Keep the start between -360
+   and 360: like the original library this function takes full turns from it, but not from the end. */
 uint32_t pgx_vg_draw_ring(float cx, float cy, float ring_radius, float angle_start, float angle_end,
                           PGX_VG_PAINT_HANDLE paint);
 /* The ring above ignores the global matrix, like in the original library. This one follows it, and a matrix of its own
-   (or 0) */
+   (or 0), and the start can be any angle */
 uint32_t pgx_vg_draw_ring_transformed(float cx, float cy, float ring_radius, float angle_start, float angle_end,
                                       pgx_matrix3x3_t m, PGX_VG_PAINT_HANDLE paint);
 uint32_t pgx_vg_draw_ring_generic(float cx, float cy, float ring_radius, float angle_start, float angle_end,
@@ -338,8 +346,8 @@ int pgx_vg_get_ascender_pt(void);
 /* returns the advance */
 float pgx_vg_print_char(PGX_VG_PAINT_HANDLE paint, char ch, float x, float y, pgx_matrix3x3_t m, uint32_t orientation);
 /* Bitmap font with 8 bits per pixel. The bitmaps are drawn by the bound command list: the font can be used in this list
-   or later ones, by the CPU after the list has been run. 0 = no memory, or a glyph is larger than the stencil or 255
-   pixels wide. */
+   or later ones, by the CPU after the list has been run. 0 = no memory, the list is full, a glyph is larger than the stencil
+   or 255 pixels wide, begins more than 128 pixels away from its place, or a height or advance is more than 255. */
 pgx_font_t* pgx_vg_generate_raster_font(int size, int pool);
 void pgx_vg_destroy_raster_font(pgx_font_t* font);
 
