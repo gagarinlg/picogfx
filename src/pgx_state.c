@@ -428,12 +428,13 @@ static PGX_RARE void general_blend(uint32_t mode, pgx_tex_t dst_tex, pgx_tex_t f
 
 PGX_INLINE void set_blend(uint32_t mode, pgx_tex_t dst_tex, pgx_tex_t fg, pgx_tex_t bg, bool complete) {
     const bool operations = mode & ~(0xf0fu | PGX_BLOP_DST_CKEY | PGX_BLOP_DST_CKEY_NEG);
-    const bool background = bg > PGX_TEX0 && (mode >> 8 != PGX_BF_ZERO || of_target(mode & 15u));
+    const pgx_tex_t target = dst_tex > 0 ? dst_tex : PGX_TEX0;
+    const bool background = bg != PGX_NOTEX && bg != target && (mode >> 8 != PGX_BF_ZERO || of_target(mode & 15u));
 
     if (operations || pgx_i.overdraw || background)
         general_blend(mode, dst_tex, fg, bg, complete);
     else
-        plain_blend(mode, LO_OUT | (uint32_t)(dst_tex > 0 ? dst_tex : 0) << 7, fg);
+        plain_blend(mode, LO_OUT | (uint32_t)target << 7, fg);
 }
 
 void pgx_set_blend(uint32_t mode, pgx_tex_t dst_tex, pgx_tex_t fg, pgx_tex_t bg) {
@@ -460,7 +461,7 @@ static uint32_t like_original(uint32_t mode, bool in_program) {
 static void general_blend(uint32_t mode, pgx_tex_t dst_tex, pgx_tex_t fg, pgx_tex_t bg, bool complete) {
     /* The original takes the palette from the background texture. */
     const pgx_tex_t palette = bg != PGX_NOTEX && !complete ? bg : PGX_TEX2;
-    if (bg == PGX_TEX0)
+    if (bg == (dst_tex > 0 ? dst_tex : PGX_TEX0))
         bg = PGX_NOTEX; /* the target itself */
 
     builder b;

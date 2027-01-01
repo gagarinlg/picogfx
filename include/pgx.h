@@ -372,7 +372,7 @@ void pgx_set_blend(uint32_t blending_mode, pgx_tex_t dst_tex, pgx_tex_t fg_tex, 
 /* pgx_set_blend() treats some combinations of operations like the original library:
    - SRC_PREMULT has no effect together with RECOLOR or MODULATE_RGB. With MODULATE_A or FORCE_A it multiplies by the
      alpha before these.
-   - With NO_USE_ROPBL or a background texture RECOLOR has no effect; PGX_TEX0, the target itself, does not count as
+   - With NO_USE_ROPBL or a background texture RECOLOR has no effect; the target itself does not count as
      one. A fill with a stencil then mixes with the texture coordinates instead of the background.
    - The stencils have no effect together with FORCE_A.
    - LUT takes the palette from the background texture if there is one, else from texture 2.

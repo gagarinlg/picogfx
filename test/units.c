@@ -152,6 +152,43 @@ static int without_list(void) {
     return 0;
 }
 
+/* A program that the user has loaded stays, although the blend mode, a program as well, has to come back. */
+static int own_program(void) {
+    static const uint32_t times_c1[2] = {0x000c0002u, 0x80000000u | 1 | 1 << 2 | 1 << 14 | 4 << 16 | 4 << 11};
+    volatile uint32_t *const picture = (volatile uint32_t*)FB, *const image = (volatile uint32_t*)SRCA;
+
+    for (int i = 0; i < 64 * 64; i++)
+        image[i] = 0xffffffffu;
+
+    for (int i = 0; i < 2; i++) {
+        pgx_cmdlist_t cl = pgx_cl_create_sized(2048);
+        pgx_cl_bind(&cl);
+        pgx_bind_dst_tex(FB, FBW, FBH, PGX_RGBA8888, -1);
+        pgx_bind_src_tex(SRCA, 64, 64, PGX_RGBA8888, -1, PGX_FILTER_PS);
+        pgx_set_clip(0, 0, FBW, FBH);
+        pgx_set_blend_blit(PGX_BL_SIMPLE | PGX_BLOP_MODULATE_A);
+        pgx_set_const_color(0xff4080ffu);
+
+        if (i)
+            pgx_clear(0xff00ff00u);
+        pgx_load_frag_shader(times_c1, 1, 0);
+        if (!i)
+            pgx_clear(0xff00ff00u);
+        pgx_set_rop_blend_mode(PGX_BL_SRC);
+        pgx_set_frag_ptr(0x141f8000u);
+        pgx_raster_rect(0, 0, 64, 64);
+
+        pgx_cl_submit(&cl);
+        pgx_cl_wait(&cl);
+        CHECK((picture[20 * FBW + 20] & 0xffffffu) == 0x4080ffu);
+        CHECK(picture[100 * FBW + 100] == 0xff00ff00u);
+        pgx_cl_unbind();
+        pgx_cl_destroy(&cl);
+    }
+
+    return 0;
+}
+
 /* Another list is submitted while commands wait in a circular list that change what every list finds at its beginning.
  */
 static int circular(void) {
@@ -235,6 +272,8 @@ int test_units(void) {
         line = clips();
     if (!line)
         line = without_list();
+    if (!line)
+        line = own_program();
     if (!line)
         line = circular();
     if (!line)

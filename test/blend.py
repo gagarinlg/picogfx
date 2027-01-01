@@ -2,9 +2,11 @@
 # Copyright (c) 2026 Malte Langermann
 """Compares the pictures of picogfx and of the vendor library for all combinations of up to DEPTH additional blend operations.
 
-    python test/blend.py ELF_PICOGFX ELF_VENDOR h7s7|u5g9 fill|blit|compose|fill_compose|blit_same|fill_same DEPTH [PART PARTS]
+    python test/blend.py ELF_PICOGFX ELF_VENDOR h7s7|u5g9 fill|blit|compose|fill_compose|blit_same|fill_same|
+                              blit_to2|blit_to2_under|blit_to2_same DEPTH [PART PARTS]
 
-compose: with a background in texture 2, same: with the target as the background. The programs are those of test/build.sh. Prints the smallest combinations with a difference."""
+compose: with a background in texture 2, same: with the target as the background,
+to2: the target is texture 2, under: with texture 0 as the background. The programs are those of test/build.sh. Prints the smallest combinations with a difference."""
 import itertools, os, random, struct, sys
 from compare import W, arguments
 from fuzz import Program
@@ -33,7 +35,11 @@ def picture(p, kind, mode):
     if compose: p.call('bind_src2_tex', (p.second, 32, 32, 1, -1, 0))
     elif lut: p.call('bind_lut_tex', (p.index, 32, 32, 9, -1, 0, p.palette, 1))
     if not (lut and not compose): p.call('bind_src_tex', (p.src, 32, 32, 1, -1, 0))
-    p.call('set_blend', (mode, 0, -1 if kind.startswith('fill') else 1, 2 if compose else 0 if 'same' in kind else -1))
+    target = 2 if 'to2' in kind else 0
+    bg = 2 if compose else target if 'same' in kind else 0 if 'under' in kind else -1
+    if target:
+        p.call('bind_tex', (0, p.second, 32, 32, 1, -1, 0)); p.call('bind_tex', (2, p.dst, 32, 32, 1, -1, 0))
+    p.call('set_blend', (mode, target, -1 if kind.startswith('fill') else 1, bg))
     if kind.startswith('fill'):
         p.call('fill_rect', (0, 0, 32, 16, 0x9040c0f0)); p.call('fill_rect', (0, 16, 32, 16, 0xffff00ff))
     else: p.call('blit', (0, 0))
@@ -43,7 +49,7 @@ def picture(p, kind, mode):
 def main():
     own, vendor, chip, kind, depth = arguments(__doc__, 5)[:5]
     part, parts = (int(x) for x in sys.argv[6:8]) if len(sys.argv) > 7 else (0, 1)
-    if kind not in ('fill', 'blit', 'compose', 'fill_compose', 'blit_same', 'fill_same'): sys.exit('unknown kind: ' + kind)
+    if kind not in ('fill', 'blit', 'compose', 'fill_compose', 'blit_same', 'fill_same', 'blit_to2', 'blit_to2_under', 'blit_to2_same'): sys.exit('unknown kind: ' + kind)
     if not depth.isdigit() or not 0 <= part < parts: sys.exit(__doc__)
     a, b = Program(own, chip, True), Program(vendor, chip, False)
     setup(a); setup(b)

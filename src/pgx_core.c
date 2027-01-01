@@ -647,12 +647,9 @@ static PGX_RARE void observe(uint32_t reg, uint32_t value) {
         pgx_i.matrix_off = true; /* the next blend mode with a texture switches it on */
     if (r == PGX_REG_ROP)
         pgx_i.rop = value;
-    if (r == PGX_REG_CODEPTR) { /* a program of the user is active; the library must not put its own there again */
-        if (pgx_i.lost & PGX_LOST_BLEND)
-            pgx_i_set(PGX_REG_ROP, pgx_i.rop);
-        pgx_i.lost &= ~PGX_LOST_BLEND;
-        pgx_i.prog_const0 |= PGX_RAW_CODE;
-    }
+    if (r == PGX_REG_CODEPTR)
+        pgx_i.prog_const0 |=
+            PGX_RAW_CODE; /* a program of the user is active; the library must not load its own again */
 
     if (r < PGX_SHADOW && pgx_i_filtered(r))
         pgx_i_note(r, value);
@@ -661,10 +658,20 @@ static PGX_RARE void observe(uint32_t reg, uint32_t value) {
 /* What is still to be restored would undo a command from outside later. */
 static PGX_RARE void restore_before(uint32_t reg) {
     reg &= 0xffffffu;
-    if (reg >= PGX_REG_GRAD_START(0) && reg <= PGX_REG_GRAD_DY(3) && !pgx_i.gradient)
+    if (reg >= PGX_REG_GRAD_DX(0) && reg <= PGX_REG_GRAD_START(3) && !pgx_i.gradient)
         pgx_i_gradient_regs();
-    /* whoever selects a program does not need the one before it */
-    pgx_i_restore(~(PGX_LOST_GRAD | (reg == PGX_REG_CODEPTR ? PGX_LOST_BLEND : 0)));
+
+    if (reg == PGX_REG_CODEPTR && pgx_i.lost & PGX_LOST_BLEND) { /* instead of the blend mode comes another program */
+        pgx_i_set(PGX_REG_ROP, pgx_i.rop);
+        pgx_i.lost &= ~PGX_LOST_BLEND;
+    }
+
+    /* The blend mode can wait until something is drawn or loaded. Before that the user may choose a program that is in
+       the memory already, and that the one of the blend mode would overwrite. */
+    const bool needs_blend = reg == PGX_REG_DRAW_CMD || (reg >= PGX_REG_IMEM_ADDR && reg <= PGX_REG_IMEM_HIGH)
+                             || reg == PGX_REG_CODEPTR2 || reg == PGX_REG_CMDADDR || reg == PGX_REG_CMDSIZE
+                             || reg >= PGX_SHADOW;
+    pgx_i_restore(~(PGX_LOST_GRAD | (needs_blend ? 0 : PGX_LOST_BLEND)));
 }
 
 /* Most registers only have to be remembered: those of pgx_i_filtered() without matrix, programs and ROP. Drawing and
