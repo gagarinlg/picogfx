@@ -20,10 +20,10 @@ T = os.path.join(os.environ['ARM_GCC'], 'arm-none-eabi-'); elf = os.path.join(TO
 inc = ['-I' + os.path.join(TOP, d) for d in ('compat', 'include', 'test', 'port')]
 src = sum((glob.glob(os.path.join(TOP, g)) for g in ('src/*.c', 'port/*.c', 'test/cases.c')), []) + [os.path.join(HERE, 'main.c')]
 CPU = {'u5g9': ['-mcpu=cortex-m33', '-mfpu=fpv5-sp-d16', '-DPGX_PORT_STM32U5G9', '-DPGX_HEAP_SIZE=1000000'],
-       'h7s7': ['-mcpu=cortex-m7', '-mfpu=fpv5-d16', '-DPGX_PORT_STM32H7S7', '-DPGX_HEAP_SIZE=120000', '-DLIST_BYTES=20000', '-DTESTMEM=0x20000', '-DNO_EXAMPLE']}[chip]
+       'h7s7': ['-mcpu=cortex-m7', '-mfpu=fpv5-d16', '-DPGX_PORT_STM32H7S7', '-DPGX_HEAP_SIZE=136000', '-DLIST_BYTES=20000', '-DTESTMEM=0x20000', '-DNO_EXAMPLE']}[chip]
 build = subprocess.run([T + 'gcc', *CPU, '-mthumb', '-mfloat-abi=hard', '-std=gnu11', '-Os', '-w', '-DTEST_VG', *['-DSHOW'] * show, '-DPGX_TIMEOUT=30000000',
                 '-ffunction-sections', *inc, *src, '-nostartfiles', '-Wl,--gc-sections', '-T', os.path.join(HERE, chip + '.ld'), '-lm', '--specs=nosys.specs', '-o', elf], stderr=subprocess.PIPE, text=True)
-if build.returncode: sys.exit('build failed:\n' + build.stderr)
+if build.returncode: sys.exit('build failed:\n' + '\n'.join(l for l in build.stderr.splitlines() if 'garbage collection' not in l and 'not implemented' not in l))
 f = ELFFile(open(elf, 'rb')); sym = {s.name: s['st_value'] & ~1 for s in f.get_section_by_name('.symtab').iter_symbols() if s.name}
 sim = Machine(os.path.join(TOP, 'build', 'own_%s.elf' % chip), chip, os.path.join(TOP, 'build', 'pgx_sim.dll')); sim.call('t_init')
 b = Board(chip)
