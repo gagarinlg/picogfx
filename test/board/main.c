@@ -98,8 +98,16 @@ static void run(void) {
 #endif
             if (r == 0x3000) {
             memset(bench, 0, sizeof bench); /* not in the .bss on every board */
-            for (int i = 0; i < BENCH_MAX && test_cases[i].name; i++) {
+            for (int n = 0; n < 2 * BENCH_MAX; n++) {
+                const int i = n % BENCH_MAX;
+                if (!test_cases[i].name) {
+                    n += BENCH_MAX - 1 - i;
+                    continue;
+                }
+
                 const char* q = test_cases[i].name;
+                if ((q[0] == 'e') != (n >= BENCH_MAX)) /* those keep memory, which the others would lack */
+                    continue;
                 /* not in the original, or crashes there */
                 if (BENCH_SKIP && (q[0] == 'e' || (q[0] == 'v' && q[2] == 'r' && q[3] == 'a' && q[4] == 's')))
                     continue;
@@ -112,7 +120,7 @@ static void run(void) {
                     uint32_t a = CYC;
                     test_cases[i].run();
                     a = CYC - a;
-                    int n = CL.offset - o;
+                    int words = CL.offset - o;
                     uint32_t b = CYC;
                     pgx_cl_submit(&CL);
                     uint32_t c = CYC - b;
@@ -124,7 +132,7 @@ static void run(void) {
                         bench[i][1] = b;
                     if (!k || c < bench[i][3])
                         bench[i][3] = c;
-                    bench[i][2] = e ? 0xffffffffu : (uint32_t)n;
+                    bench[i][2] = e ? 0xffffffffu : (uint32_t)words;
                 }
             }
         } else {

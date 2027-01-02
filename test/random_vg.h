@@ -8,7 +8,8 @@ enum random_kind_e {
     RANDOM_SHAPE,
     RANDOM_RING,
     RANDOM_PAINT,
-    RANDOM_TEXT
+    RANDOM_TEXT,
+    RANDOM_LARGE
 };
 
 static uint32_t random_state;
@@ -117,6 +118,12 @@ static void random_paint(void) {
     }
 }
 
+static float random_large_size(void) {
+    static const float most[4] = {600, 2000, 6000, 15000};
+
+    return random_float(300, most[random_int(0, 3)]);
+}
+
 static void random_shape(void) {
     const float x = random_float(10, 90), y = random_float(10, 90), w = random_float(3, 70), h = random_float(3, 70);
 
@@ -135,6 +142,34 @@ static void random_shape(void) {
         break;
     default:
         nema_vg_draw_line(x, y, w, h, vm, vq);
+        break;
+    }
+}
+
+/* up to the limit of 16 bits, with one corner near the target */
+static void random_large(void) {
+    const float x = random_float(-30, 120), y = random_float(-30, 120), w = random_large_size(),
+                h = random_large_size(), sx = random_int(0, 2) ? 1 : -1, sy = random_int(0, 2) ? 1 : -1;
+
+    switch (random_int(0, 5)) {
+    case 0:
+        nema_vg_draw_rect(sx < 0 ? x - w : x, sy < 0 ? y - h : y, w, h, vm, vq);
+        break;
+    case 1:
+        nema_vg_draw_rounded_rect(sx < 0 ? x - w : x, sy < 0 ? y - h : y, w, h, random_float(0, w / 2),
+                                  random_float(0, h / 2), vm, vq);
+        break;
+    case 2:
+        nema_vg_draw_ellipse(x + sx * w / 2, random_int(0, 1) ? y : y + sy * h / 2, w / 2, h / 2, vm, vq);
+        break;
+    case 3:
+        nema_vg_draw_circle(x + sx * w / 2, y, w / 2, vm, vq);
+        break;
+    case 4:
+        nema_vg_draw_line(x, y, x + sx * w, y + sy * h, vm, vq);
+        break;
+    default:
+        nema_vg_draw_ring(x + sx * w / 2, y, w / 2, random_float(0, 360), random_float(0, 700), vq);
         break;
     }
 }
@@ -161,7 +196,7 @@ void random_vg(uint32_t seed, int kind) {
     nema_vg_get_error();
     const int rule = kind == RANDOM_STROKE || kind == RANDOM_DASH ? 0 : random_int(kind == RANDOM_FILL ? 1 : 0, 2);
     /* Shapes with the rule NON_ZERO are another thing without vector unit, see "Differences" in the README. */
-    const bool shapes = kind == RANDOM_SHAPE || kind == RANDOM_PAINT;
+    const bool shapes = kind == RANDOM_SHAPE || kind == RANDOM_PAINT || kind == RANDOM_LARGE;
     nema_vg_set_fill_rule((uint8_t)(shapes && rule == NEMA_VG_FILL_NON_ZERO ? NEMA_VG_FILL_EVEN_ODD : rule));
     nema_vg_paint_set_paint_color(vq, random_int(0, 1) ? 0xff20c0ffu : 0x9020c0ffu);
     if (random_int(0, 3) == 0)
@@ -200,6 +235,19 @@ void random_vg(uint32_t seed, int kind) {
         nema_vg_draw_ring(x, y, r, from, from + random_float(0, 400), vq);
         break;
     }
+    case RANDOM_LARGE:
+        if (random_int(0, 3) == 0)
+            random_paint();
+        if (random_int(0, 3) == 0) {
+            dashes[0] = random_float(100, 400);
+            dashes[1] = random_float(20, 400);
+            nema_vg_stroke_set_dash_pattern(dashes, 2);
+        }
+
+        nema_vg_handle_large_coords((uint8_t)random_int(0, 1), 1);
+        random_large();
+        nema_vg_handle_large_coords(0, 0);
+        break;
     case RANDOM_PAINT:
         random_paint();
         random_shape();

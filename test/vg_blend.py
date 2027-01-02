@@ -46,6 +46,7 @@ class Vector(Program):
         self.call('vg_path_set_shape', (self.path, 5, d, 8, d + 16)); self.call('vg_grad_set', (self.grad, 2, d + 64, d + 80))
         self.call('vg_set_blend', (mode,)); self.call('vg_set_fill_rule', (rule,)); self.call('vg_stroke_set_width', (0.6 if style.startswith('thin') else 6.,))
         self.call('vg_set_quality', (0,))
+        self.put(256, '9f', 1, 0, 0, 0, 1, 0, 0, 0, 1); self.call('set_matrix', (d + 256,)) # STENCIL_TXTY uses whatever the last list has left
         kind = PAINTS.index(paint)
         self.call('vg_paint_set_type', (q, kind)); self.call('vg_paint_set_paint_color', (q, color)); self.call('vg_paint_set_opacity', (q, opacity))
         if paint == 'linear': self.call('vg_paint_set_grad_linear', (q, self.grad, 10., 30., 90., 70., 0))

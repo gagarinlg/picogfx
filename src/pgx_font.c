@@ -40,10 +40,8 @@ int pgx_i_utf8(const char** s) {
 
 void pgx_bind_font(pgx_font_t* f) {
     font = f;
-    if (!f) {
-        pgx_i_error(PGX_ERR_NO_BOUND_FONT);
+    if (!f)
         return;
-    }
 
     if (!f->bo.base_virt && f->bitmap) { /* read the bitmaps where they are */
         f->bo.size = f->bitmap_size;
@@ -53,7 +51,12 @@ void pgx_bind_font(pgx_font_t* f) {
 }
 
 int pgx_font_get_x_advance(void) {
-    return font ? font->xAdvance : 0;
+    if (!font) {
+        pgx_i_error(PGX_ERR_NO_BOUND_FONT);
+        return 0;
+    }
+
+    return font->xAdvance;
 }
 
 /* ------------------------------------------------------------------ glyphs */
@@ -284,6 +287,12 @@ void pgx_print_to_position(const char* str, int* pos_x, int* pos_y, int x, int y
         return;
     }
 
+    int from_x = 0, from_y = 0;
+    if (!pos_x)
+        pos_x = &from_x;
+    if (!pos_y)
+        pos_y = &from_y;
+
     if (!str || *pos_y >= h)
         return;
 
@@ -357,7 +366,7 @@ void pgx_print_to_position(const char* str, int* pos_x, int* pos_y, int x, int y
 
             const int a = kerned(g, left_of);
             if (g->width) {
-                const int left = (int)px + a - g->xAdvance + g->xOffset;
+                const int left = (int)(px + (float)(a - g->xAdvance)) + g->xOffset;
                 draw(g->bitmapOffset, bitmap_end(r, g), g->width, left, baseline + g->yOffset, &box);
             }
 
@@ -419,6 +428,9 @@ static int draw_indexed(int id, int x, int y) {
 
 void pgx_print_indexed(const int* ids, int id_count, int x, int y, uint32_t fg_col) {
     if (!font) {
+        if (id_count <= 0)
+            return;
+
         pgx_i_error(PGX_ERR_NO_BOUND_FONT);
         return;
     }

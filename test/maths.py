@@ -5,7 +5,7 @@
     python test/maths.py ELF_PICOGFX ELF_VENDOR h7s7|u5g9 COUNT
 
 The programs are those of test/build.sh."""
-import random, struct, sys
+import os, random, re, struct, sys
 from compare import arguments
 from fuzz import Program
 
@@ -30,12 +30,24 @@ MATRIX = {
     'mat4x4_load_ortho_2d': [u(-90, 0), u(1, 90), u(-90, 0), u(1, 90)], 'mat4x4_look_at_rh': [side] * 9, 'mat4x4_load_perspective_rh': [u(20, 120), size, u(0.1, 2), u(10, 200)],
 }
 
+SPECIAL = [0., 1., -1., .5, 1e-3, -1e-3, 1e-5, 1e-20, 360., 90.]
+RETURNS = re.compile('invert|quad|win_coords')                 # the others return nothing
+
+def unusual(values):
+    """every other time very small, or with zeros and equal numbers, or what is no number"""
+    kind = R.randrange(12 if 'HUGE' in os.environ else 11)
+    if 'HUGE' not in os.environ: kind += kind > 4
+    if kind > 5: return values
+    if kind < 3: k = 10 ** R.uniform(-7, 0); values = [f32(v * k) for v in values]
+    if kind != 2: values = [f32(R.choice(SPECIAL + values)) if R.random() < .4 else v for v in values]
+    return [R.choice([float('nan'), float('inf'), -float('inf'), 1e30]) if R.random() < .1 else v for v in values] if kind == 5 else values
+
 def main():
     own, vendor, chip, count = arguments(__doc__, 4)[:4]
     if not count.isdigit() or int(count) < 1: sys.exit('COUNT must be at least 1')
     libraries = [Program(own, chip, True), Program(vendor, chip, False)]
     place = [p.m.sym['test_mem'] for p in libraries]
-    bits = lambda v: struct.pack('<%df' % len(v), *v)
+    bits = lambda v: struct.pack('<%df' % len(v), *[float('nan') if x != x else x + 0. for x in v])       # the sign of 0 and of what is no number does not matter
     bad = 0
 
     def compare(name, make):
@@ -46,13 +58,13 @@ def main():
             return
         different, worst, first = 0, 0.0, ''
         for _ in range(int(count)):
-            args, matrix, both, extra = make()
+            args, matrix, both, extra = make(); args, matrix, both = unusual(args), unusual(matrix), unusual(both)
             results = []
             for n, p, at in zip(names, libraries, place):
                 p.m.u.mem_write(at, bits(matrix) + bits(both))
                 r = p.m.call(n, *[at + x[0] if isinstance(x, tuple) else x for x in extra], fl=args)
                 out = struct.unpack('<%df' % (len(matrix) + len(both)), p.m.u.mem_read(at, 4 * (len(matrix) + len(both)))) if matrix else (p.m.fret(),)
-                results.append((bits(out), out, r if matrix and 'invert' in name else 0))
+                results.append((bits(out), out, r if RETURNS.search(name) else 0))
             if results[0][0] == results[1][0] and results[0][2] == results[1][2]: continue
             different += 1
             worst = max([worst] + [abs(a - b) for a, b in zip(results[0][1], results[1][1]) if a == a and b == b])

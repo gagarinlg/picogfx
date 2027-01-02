@@ -564,6 +564,7 @@ static void c_text_align(void) {
 #include "cases_ext.h"
 #include "cases_api.h"
 #include "cases_raw.h"
+#include "random_calls.h"
 const test_case test_cases[] = {T(c_clear, 0),
                                 T(c_clear_clip, 0),
                                 T(c_rects, 0),

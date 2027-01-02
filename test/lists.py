@@ -30,6 +30,7 @@ def main(elf, chip, names):
             for i, name in cases:
                 picture, counts, text = m.picture(i)
                 found = errors(m, prefix)
+                if name == 'a_raw_commands' and kind != GROWING: continue   # it shows whether the list is almost full
                 different = sum(picture[k:k + 4] != expected[name][0][k:k + 4] for k in range(0, len(picture), 4))
                 if different or counts[0] or found != expected[name][1]:
                     bad += 1

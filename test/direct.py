@@ -7,7 +7,7 @@ generated fonts, registers, the depth buffer.
     python test/direct.py ELF_PICOGFX ELF_VENDOR h7s7|u5g9 [FIRST COUNT]
 
 Arguments are random. The last bit of a coordinate can differ, which shows in a few pixels about once in 200 comparisons. Otherwise picture, results, error codes and everything written through pointers have to be the same."""
-import ctypes, random, struct, sys
+import ctypes, os, random, struct, sys
 from compare import arguments
 from vg_blend import Vector
 
@@ -175,12 +175,17 @@ def main():
     bad, few = {}, 0
     for kind in KINDS:
         for seed in range(first, first + count):
+            if seed % 50 == 0 and seed > first: # the vendor library does not free everything
+                programs = Direct(args[0], args[2], True), Direct(args[1], args[2], False)
             r = []
             for p in programs: p.begin(); kind(p, random.Random(seed)); r.append(p.end())
             a, b = r
             if a != b:
                 pixels = sum(a[0][i:i + 4] != b[0][i:i + 4] for i in range(0, 65536, 4))
-                if pixels <= 20 and a[1:] == b[1:]: few += 1; continue
+                if pixels <= 20 and a[1:] == b[1:]:
+                    few += 1
+                    if 'SHOW' in os.environ: print(kind.__name__, seed, pixels, 'pixels')
+                    continue
                 bad.setdefault(kind.__name__, []).append((seed, pixels, *(n for n, x, y in zip(('results', 'memory', 'vg error', 'error'), a[1:], b[1:]) if x != y)))
     for name, l in bad.items(): print('%s: %d of %d different, first' % (name, len(l), count), l[:5])
     print('%s: %d comparisons, %d different, %d more in up to 20 pixels' % (args[2], count * len(KINDS), sum(map(len, bad.values())), few))

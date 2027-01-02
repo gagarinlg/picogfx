@@ -13,8 +13,9 @@
 
 #include "pgx_internal.h"
 
+/* The size of an image is always that of this slot, like in the original library, even if another one is drawn. */
 static const pgx_i_tex* source(void) {
-    return &pgx_i.tex[pgx_i.fg >= 0 ? pgx_i.fg : 1];
+    return &pgx_i.tex[PGX_TEX1];
 }
 
 /* u = a x + b y + c, v = d x + e y + f */
@@ -43,11 +44,11 @@ void pgx_blit_rounded(int x, int y, int r) {
 
 PGX_INLINE void fit(int dst_x, int dst_y, int dst_w, int dst_h, int src_x, int src_y, int src_w, int src_h) {
     const float a = (float)src_w / (float)dst_w, e = (float)src_h / (float)dst_h;
-    pgx_i_scaling(a, (float)src_x - a * (float)dst_x, e, (float)src_y - e * (float)dst_y);
+    const float c = (float)src_x - a * (float)dst_x, f = (float)src_y - e * (float)dst_y;
     if (dst_w <= 0 || dst_h <= 0)
-        return; /* the matrix stays, like in the original library */
-
-    pgx_i_rect(dst_x, dst_y, pgx_i_end_of(dst_x, dst_w), pgx_i_end_of(dst_y, dst_h));
+        pgx_i_scaling(a, c, e, f); /* the matrix stays, like in the original library */
+    else
+        pgx_i_scaled_rect(a, c, e, f, dst_x, dst_y, pgx_i_end_of(dst_x, dst_w), pgx_i_end_of(dst_y, dst_h));
 }
 
 void pgx_blit_subrect_fit(int dst_x, int dst_y, int dst_w, int dst_h, int src_x, int src_y, int src_w, int src_h) {
@@ -60,6 +61,9 @@ void pgx_blit_rect_fit(int x, int y, int w, int h) {
 }
 
 void pgx_blit_rotate_partial(int sx, int sy, int sw, int sh, int x, int y, uint32_t rotation) {
+    if (rotation > (PGX_ROT_270_CCW | PGX_MIR_HOR | PGX_MIR_VERT))
+        rotation = PGX_ROT_000_CCW;
+
     bool turned = rotation & 1u;
     int w = turned ? sh : sw, h = turned ? sw : sh;
     /* position in the target rectangle (p, q), mirrored if requested; then the turn */
@@ -144,38 +148,75 @@ PGX_INLINE void linear(const plane* p, float f0, float f1, float f2, float* m) {
     m[2] = f0 - a * p->x0 - b * p->y0;
 }
 
-/* One row of the matrix for a triangle, by the cofactors of its corners. Divided by the determinant it would be a
-   function of the position, but as all rows lack that alike, it cancels out. */
-PGX_INLINE void cofactor_row(const float cofactor[3][3], float f0, float f1, float f2, float* row) {
-    for (int i = 0; i < 3; i++)
-        row[i] = f0 * cofactor[i][0] + f1 * cofactor[i][1] + f2 * cofactor[i][2];
+/* The matrix for a triangle, by the cofactors of its corners. Divided by the determinant each row would be a function
+   of the position, but as all rows lack that alike, it cancels out. The order of the operations is that of the original
+   library, as the last bits decide about the pixels. */
+PGX_INLINE bool triangle_matrix(const float* v, const float* w, const float* t, float m[9]) {
+    const float x0 = v[0], y0 = v[1], x1 = v[2], y1 = v[3], x2 = v[4], y2 = v[5];
+    const uint32_t one = 0x3f800000u, w0 = pgx_i_bits(w[0]), w1 = pgx_i_bits(w[1]), w2 = pgx_i_bits(w[2]);
+    float k0 = 1, k1 = 1, k2 = 1;
+    if ((w0 ^ one) | (w1 ^ one) | (w2 ^ one)) {
+        /* Almost no weight, up to 1e-5, leaves the matrix as it is, like in the original library; what is not a number
+           counts as weight. */
+        const uint32_t least = 0x3727c5acu << 1;
+        if (w0 << 1 <= least || w1 << 1 <= least || w2 << 1 <= least)
+            return false;
+
+        k0 /= w[0];
+        k1 /= w[1];
+        k2 /= w[2];
+    }
+
+    const float u0 = t[0] * k0, u1 = t[2] * k1, u2 = t[4] * k2;
+    const float v0 = t[1] * k0, v1 = t[3] * k1, v2 = t[5] * k2;
+
+    const float a0 = y1 - y2, a1 = x2 - x1, a2 = x1 * y2 - x2 * y1;
+    m[0] = u0 * a0;
+    m[3] = v0 * a0;
+    m[6] = k0 * a0;
+    m[1] = u0 * a1;
+    m[4] = v0 * a1;
+    m[7] = k0 * a1;
+    m[2] = u0 * a2;
+    m[5] = v0 * a2;
+    m[8] = k0 * a2;
+
+    const float b0 = y2 - y0, b1 = x0 - x2, b2 = x2 * y0 - x0 * y2;
+    m[0] += u1 * b0;
+    m[3] += v1 * b0;
+    m[6] += k1 * b0;
+    m[1] += u1 * b1;
+    m[4] += v1 * b1;
+    m[7] += k1 * b1;
+    m[2] += u1 * b2;
+    m[5] += v1 * b2;
+    m[8] += k1 * b2;
+
+    const float c0 = y0 - y1, c1 = x1 - x0, c2 = x0 * y1 - x1 * y0;
+    m[0] += u2 * c0;
+    m[3] += v2 * c0;
+    m[6] += k2 * c0;
+    m[1] += u2 * c1;
+    m[4] += v2 * c1;
+    m[7] += k2 * c1;
+    m[2] += u2 * c2;
+    m[5] += v2 * c2;
+    m[8] += k2 * c2;
+
+    return true;
 }
 
-/* The order of the operations is that of the original library, as the last bits decide about the pixels. */
-static void triangle_matrix(const float* v, const float* w, const float* t, float m[9]) {
-    const float x0 = v[0], y0 = v[1], x1 = v[2], y1 = v[3], x2 = v[4], y2 = v[5];
-    const float cofactor[3][3] = {
-        {y1 - y2, y2 - y0, y0 - y1},
-        {x2 - x1, x0 - x2, x1 - x0},
-        {x1 * y2 - x2 * y1, x2 * y0 - x0 * y2, x0 * y1 - x1 * y0},
-    };
-    const float k0 = 1.0f / w[0], k1 = 1.0f / w[1], k2 = 1.0f / w[2];
-
-    cofactor_row(cofactor, t[0] * k0, t[2] * k1, t[4] * k2, m);
-    cofactor_row(cofactor, t[1] * k0, t[3] * k1, t[5] * k2, m + 3);
-    cofactor_row(cofactor, k0, k1, k2, m + 6);
+PGX_INLINE void map_triangle(const float* v, const float* w, const float* t) {
+    float m[9];
+    if (triangle_matrix(v, w, t, m))
+        pgx_i_matrix(m);
 }
 
 void pgx_blit_tri_uv(float dx0, float dy0, float dw0, float dx1, float dy1, float dw1, float dx2, float dy2, float dw2,
                      float sx0, float sy0, float sx1, float sy1, float sx2, float sy2) {
     const float v[6] = {dx0, dy0, dx1, dy1, dx2, dy2}, t[6] = {sx0, sy0, sx1, sy1, sx2, sy2}, w[3] = {dw0, dw1, dw2};
 
-    if (dw0 != 0 && dw1 != 0 && dw2 != 0) { /* else the matrix stays as it is, like in the original library */
-        float m[9];
-        triangle_matrix(v, w, t, m);
-        pgx_i_matrix(m);
-    }
-
+    map_triangle(v, w, t);
     pgx_raster_triangle_f(dx0, dy0, dx1, dy1, dx2, dy2);
 }
 
@@ -275,31 +316,13 @@ void pgx_interpolate_tri_depth(float x0, float y0, float z0, float x1, float y1,
     pgx_set_depth(m[0] * x0 + m[1] * y0 + m[2], m[0], m[1]);
 }
 
-/* The third row belongs to 1/w. The common factor of all nine values does not matter, so nothing is divided. */
-static void texture_matrix(const float* x, const float* y, const float* w, const float* u, const float* v) {
-    float m[9] = {0};
-    for (int i = 0; i < 3; i++) {
-        const int j = i == 2 ? 0 : i + 1, k = 3 - i - j;
-        const float a = y[j] - y[k], b = x[k] - x[j], c = x[j] * y[k] - x[k] * y[j], q = 1 / w[i],
-                    value[3] = {u[i] * q, v[i] * q, q};
-        for (int row = 0; row < 3; row++) {
-            m[3 * row] += a * value[row];
-            m[3 * row + 1] += b * value[row];
-            m[3 * row + 2] += c * value[row];
-        }
-    }
-
-    pgx_i_matrix(m);
-}
-
 void pgx_interpolate_tx_ty(float x0, float y0, float w0, float tx0, float ty0, float x1, float y1, float w1, float tx1,
                            float ty1, float x2, float y2, float w2, float tx2, float ty2, int tex_width,
                            int tex_height) {
     (void)tex_width;
     (void)tex_height;
-    const float x[3] = {x0, x1, x2}, y[3] = {y0, y1, y2}, w[3] = {w0, w1, w2}, u[3] = {tx0, tx1, tx2},
-                v[3] = {ty0, ty1, ty2};
-    texture_matrix(x, y, w, u, v);
+    const float v[6] = {x0, y0, x1, y1, x2, y2}, t[6] = {tx0, ty0, tx1, ty1, tx2, ty2}, w[3] = {w0, w1, w2};
+    map_triangle(v, w, t);
 }
 
 void pgx_interpolate_texture(float x0, float y0, float w0, float tx0, float ty0, float x1, float y1, float w1,
@@ -408,28 +431,37 @@ static uint32_t opacity(float step) {
     return step <= 0 ? 0 : step >= 1 ? 255u : (uint32_t)(255.0f * step);
 }
 
-/* Image t, scaled by k around the centre of the area and mixed with what is there. */
-static void faded(pgx_tex_t t, float k, uint32_t alpha, int width, int height) {
-    const float w = (float)width * k, h = (float)height * k;
+/* Image t, scaled by k around the centre of the area and mixed with what is there. The part that stays free is not
+   exactly 1 - k. */
+static void faded_within(pgx_tex_t t, float k, float free, uint32_t alpha, int width, int height) {
+    const float w = (float)width, h = (float)height;
 
     pgx_set_const_color(alpha << 24);
     show(t, PGX_BL_SIMPLE | PGX_BLOP_MODULATE_A);
-    pgx_blit_rect_fit((int)(0.5f * ((float)width - w)), (int)(0.5f * ((float)height - h)), (int)w, (int)h);
+    pgx_blit_rect_fit((int)(w * free * 0.5f), (int)(h * free * 0.5f), (int)(w * k), (int)(h * k));
 }
 
 /* The first image slides in and appears, the second one shrinks to one half and disappears. */
 static void stack(pgx_tex_t first, pgx_tex_t second, float step, int width, int height, bool vertical) {
+    const float left = 1.0f - step; /* and not step itself, as the last bit decides about the pixels */
     clear_area(width, height);
-    faded(second, 1.0f - 0.5f * step, 255u - opacity(step), width, height);
-    if (step <= 0)
+    pgx_set_const_color((255u - opacity(step)) << 24);
+    show(second, PGX_BL_SIMPLE | PGX_BLOP_MODULATE_A);
+    if (left > 0) {
+        const float w = (float)width, h = (float)height;
+        const float smaller_w = (w * left + w) * 0.5f, smaller_h = (h * left + h) * 0.5f;
+        pgx_blit_rect_fit((int)((w - smaller_w) * 0.5f), (int)((h - smaller_h) * 0.5f), (int)smaller_w, (int)smaller_h);
+    }
+
+    if (!(left < 1))
         return; /* the first image is not visible yet */
 
     pgx_set_const_color(opacity(step) << 24);
     show(first, PGX_BL_SIMPLE | PGX_BLOP_MODULATE_A);
     if (vertical)
-        pgx_blit(0, (int)(step * (float)height) - height);
+        pgx_blit(0, (int)((1.0f - left) * (float)height) - height);
     else
-        pgx_blit((int)(step * (float)width) - width, 0);
+        pgx_blit((int)((1.0f - left) * (float)width) - width, 0);
 }
 
 void pgx_transition_stack_hor(pgx_tex_t l, pgx_tex_t r, float step, int w, int h) {
@@ -442,7 +474,11 @@ void pgx_transition_stack_ver(pgx_tex_t u, pgx_tex_t d, float step, int w, int h
 
 /* Both images are mixed in the program, which writes every pixel; the blend mode has no influence. */
 void pgx_transition_fade(pgx_tex_t initial, pgx_tex_t final, uint32_t mode, float step, int w, int h) {
-    (void)mode;
+    if (initial == PGX_TEX0 || final == PGX_TEX0) { /* otherwise nothing of the target remains anyway */
+        pgx_set_blend_fill(mode);
+        pgx_fill_rect(0, 0, w, h, 0);
+    }
+
     pgx_set_raster_color(0); /* the original leaves it like this */
     pgx_set_const_color(opacity(step) << 24);
     pgx_set_blend(PGX_BL_SIMPLE | PGX_BLOP_MODULATE_A, PGX_TEX0, initial, final);
@@ -452,17 +488,15 @@ void pgx_transition_fade(pgx_tex_t initial, pgx_tex_t final, uint32_t mode, floa
 /* The first image grows from the middle and appears, the second one shrinks to nothing and disappears. */
 void pgx_transition_fade_zoom(pgx_tex_t initial, pgx_tex_t final, uint32_t mode, float step, int w, int h) {
     (void)mode;
+    const float second = 1.0f - step, first = 1.0f - second;
     clear_area(w, h);
-    faded(initial, step, opacity(step), w, h);
-    faded(final, 1.0f - step, 255u - opacity(step), w, h);
+    faded_within(initial, first, second, opacity(step), w, h);
+    faded_within(final, second, first, 255u - opacity(step), w, h);
 }
 
 void pgx_transition(pgx_transition_t effect, pgx_tex_t initial, pgx_tex_t final, uint32_t mode, float step, int w,
                     int h) {
     switch (effect) {
-    case PGX_TRANS_LINEAR_H:
-        pgx_transition_linear_hor(initial, final, mode, step, w);
-        break;
     case PGX_TRANS_CUBE_H:
         pgx_transition_cube_hor(initial, final, mode, step, w, h);
         break;
@@ -490,7 +524,12 @@ void pgx_transition(pgx_transition_t effect, pgx_tex_t initial, pgx_tex_t final,
     case PGX_TRANS_FADE_ZOOM:
         pgx_transition_fade_zoom(initial, final, mode, step, w, h);
         break;
-    default:
+    case PGX_TRANS_MAX:
+    case PGX_TRANS_NONE:
+        break;
+    case PGX_TRANS_LINEAR_H:
+    default: /* other numbers too, like in the original library */
+        pgx_transition_linear_hor(initial, final, mode, step, w);
         break;
     }
 }

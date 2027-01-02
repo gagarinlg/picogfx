@@ -2,6 +2,7 @@
 /* Copyright (c) 2026 Malte Langermann */
 /* What no picture shows: allocator, waiting, error codes, limits. test_units() returns 0 or the line of the first check
    that failed. */
+#include <string.h>
 #include "nema_core.h"
 #include "test.h"
 
@@ -27,7 +28,7 @@ static int allocator(void) {
 
     uint8_t *a = pgx_malloc_pool(POOL, 100), *b = pgx_malloc_pool(POOL, 1000), *c = pgx_malloc_pool(POOL, 100);
     CHECK(a && b && c);
-    CHECK(((uintptr_t)a & 31) == 0 && ((uintptr_t)b & 31) == 0);
+    CHECK(((uintptr_t)a & 15) == 0 && ((uintptr_t)b & 15) == 0);
     CHECK(a + 100 <= b && b + 1000 <= c && c + 100 <= base + 4096);
     CHECK(pgx_virt2phys(b) == (uintptr_t)b + OFFSET);
     CHECK(!pgx_malloc_pool(POOL, 4000));
@@ -45,11 +46,11 @@ static int allocator(void) {
     pgx_free(0);
     CHECK(pgx_malloc_pool(POOL, 1100) == a);
     CHECK(pgx_malloc_pool(POOL, 100) != a);
-    (void)pgx_get_error();
+    CHECK(!pgx_virt2phys(memory + sizeof memory) && !pgx_phys2virt(1));
 
     CHECK(pgx_malloc_init_pool(9, base, phys, 4096, 1) != 0);
-    CHECK(pgx_malloc_init_pool(POOL, base, phys, 8, 1) != 0);
-    CHECK(pgx_get_error() & PGX_ERR_GFX_MEMORY_INIT);
+    CHECK(pgx_malloc_init_pool(POOL, base, phys, 8, 1) == 0); /* too small, which shows only later */
+    CHECK(!pgx_malloc_pool(POOL, 1));
 
     return 0;
 }
@@ -59,8 +60,8 @@ static int lists(void) {
     CHECK(pgx_cl_done(&cl));
     pgx_cl_bind(&cl);
     CHECK(pgx_cl_get_bound() == &cl);
-    CHECK(pgx_cl_enough_space(32) == 0);
-    CHECK(pgx_cl_enough_space(33) != 0);
+    CHECK(pgx_cl_enough_space(31) == 0); /* never the last one, like in the original library */
+    CHECK(pgx_cl_enough_space(32) != 0);
     CHECK(pgx_cl_enough_space(0x7fffffff) != 0);
     CHECK(!pgx_cl_get_space(0x7fffffff));
     CHECK(pgx_get_error() == PGX_ERR_NON_EXPANDABLE_CL_FULL);
@@ -93,6 +94,9 @@ static int lists(void) {
     CHECK(!cl.bo.base_virt);
 
     pgx_cmdlist_t small = pgx_cl_create_sized(8);
+    CHECK(small.bo.base_virt && small.size == 2);
+    pgx_cl_destroy(&small);
+    small = pgx_cl_create_sized(4);
     CHECK(!small.bo.base_virt && pgx_get_error() == PGX_ERR_INVALID_BO);
 
     return 0;
@@ -242,6 +246,12 @@ static int circular(void) {
 static int others(void) {
     const pgx_capabilities_t c = pgx_get_capabilities();
     CHECK(c.program_words == (c.vector_unit ? 32 : 16));
+    /* of the GPU, not of the library */
+    static const char* const option[4] = {"PGX_GPU_H7RS", "0x102", "0x105", "PGX_GPU_U5G"};
+    static const int detected[4] = {PGX_GPU_H7RS, 0x102, 0x105, PGX_GPU_U5G};
+    const int features = (int)(c.configh >> 8 & 1) | (int)(c.configh >> 9 & 1) << 1;
+    CHECK(pgx_detect_gpu() == detected[features]);
+    CHECK(!strncmp(pgx_gpu_option(), "-DPGX_GPU=", 10) && !strcmp(pgx_gpu_option() + 10, option[features]));
 
     pgx_image_t a = {SRCA, 64, 64, -1, PGX_RGBA8888}, b = {SRCB, 32, 64, -1, PGX_RGBA8888};
     CHECK(pgx_image_copy(&b, &a) != 0); /* not the same size */

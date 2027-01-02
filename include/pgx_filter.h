@@ -18,7 +18,8 @@ extern "C" {
 #endif
 
 /* =============================================================== YUV to RGB
-   The planes are given by their address for the GPU and become the textures 1 to 3. stride: of the first plane; the
+   The planes are given by their address for the GPU and become the textures 1 to 3. With 0 for the second one they
+   follow each other without a gap. stride: of the first plane; the
    others have half of it, or the same with yuv444. -1 = w works only where all strides are the same. BT.601 */
 void pgx_blit_yuv420_planar(uintptr_t y_plane, uintptr_t u_plane, uintptr_t v_plane, int w, int h, int stride, int x,
                             int y);

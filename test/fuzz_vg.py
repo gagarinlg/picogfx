@@ -2,7 +2,7 @@
 # Copyright (c) 2026 Malte Langermann
 """Random vector graphics (test/random_vg.h) with picogfx and the vendor library.
 
-    python test/fuzz_vg.py ELF_PICOGFX ELF_VENDOR h7s7|u5g9 COUNT [KIND ...]       fill stroke dash shape ring paint text
+    python test/fuzz_vg.py ELF_PICOGFX ELF_VENDOR h7s7|u5g9 COUNT [KIND ...]       fill stroke dash shape ring paint text large
 
 COUNT: pictures per kind. A pixel differs if a channel is more than 8 of 255 away. Single pixels do at the edges of few
 pictures, as the last bit of a float decides there; more than PIXELS of them, or an error that only picogfx reports, count as
@@ -11,7 +11,7 @@ errors of picogfx are found."""
 import os, sys
 from compare import HERE, W, Machine, arguments, distance, rgb
 
-KINDS = 'fill stroke dash shape ring paint text'.split()
+KINDS = 'fill stroke dash shape ring paint text large'.split()
 PIXELS, SHARE = 5, {'text': .02}                                     # a seam in some turned letters
 DEFAULT = .01
 

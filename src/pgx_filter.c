@@ -67,12 +67,12 @@ static void draw(int x0, int y0, int x1, int y1) {
 
 /* Pixel x, y shows texel u, v; a program with neighbours begins there */
 static void place(int x, int y, int w, int h, int u, int v) {
-    if (w <= 0 || h <= 0)
-        return;
-
-    pgx_i_translate((float)(u - x), (float)(v - y));
-    draw(x, y, pgx_i_end_of(x, w), pgx_i_end_of(y, h));
+    pgx_i_translate((float)(u - x), (float)(v - y)); /* stays for whatever follows, even if nothing is drawn */
+    if (w > 0 && h > 0)
+        draw(x, y, pgx_i_end_of(x, w), pgx_i_end_of(y, h));
 }
+
+#define HALF (0.5f / 255)
 
 static uint32_t grey(int v) {
     return (uint32_t)pgx_i_min(pgx_i_max(v, 0), 255) * 0x010101u;
@@ -83,14 +83,20 @@ static uint32_t weights(const uint8_t* k) {
 }
 
 /* ------------------------------------------------------------------ YUV */
+/* Without the address of the second plane the others follow the first one directly. */
 static bool planes(uintptr_t y, uintptr_t u, uintptr_t v, int w, int h, int stride, int across, int down) {
-    if (w <= 0 || h <= 0 || !begin())
+    if (!begin())
         return false;
+    if (!u) {
+        const uint32_t size = (uint32_t)w * (uint32_t)h;
+        u = y + size;
+        v = u + size / (uint32_t)(across * down);
+    }
 
     const int other = stride / across; /* 0 if the caller gives -1, as in the original library */
     pgx_bind_tex(PGX_TEX1, y, (uint32_t)w, (uint32_t)h, PGX_BY, stride, 0);
-    pgx_bind_tex(PGX_TEX2, u, (uint32_t)(w / across), (uint32_t)(h / down), PGX_GU, other, 0);
-    pgx_bind_tex(PGX_TEX3, v, (uint32_t)(w / across), (uint32_t)(h / down), PGX_RV, other, 0);
+    pgx_bind_tex(PGX_TEX2, u, (uint32_t)w / (uint32_t)across, (uint32_t)h / (uint32_t)down, PGX_GU, other, 0);
+    pgx_bind_tex(PGX_TEX3, v, (uint32_t)w / (uint32_t)across, (uint32_t)h / (uint32_t)down, PGX_RV, other, 0);
 
     return true;
 }
@@ -123,21 +129,21 @@ void pgx_blit_yuv444_planar(uintptr_t y_plane, uintptr_t u_plane, uintptr_t v_pl
 }
 
 void pgx_blit_yuv420_semiplanar(uintptr_t y_plane, uintptr_t uv_plane, int w, int h, int stride, int x, int y) {
-    if (w <= 0 || h <= 0 || !begin())
+    if (!begin())
         return;
-    if (stride < 0)
-        stride = w;
+    if (!uv_plane)
+        uv_plane = y_plane + (uint32_t)w * (uint32_t)h;
     pgx_bind_tex(PGX_TEX1, y_plane, (uint32_t)w, (uint32_t)h, PGX_BY, stride, 0);
-    pgx_bind_tex(PGX_TEX2, uv_plane, (uint32_t)(w / 2), (uint32_t)(h / 2), PGX_AL88, stride, 0);
+    pgx_bind_tex(PGX_TEX2, uv_plane, (uint32_t)w / 2, (uint32_t)h / 2, PGX_AL88, stride, 0);
     USE(yuv_pairs);
     place(x, y, w, h, 0, 0);
 }
 
 void pgx_blit_yuv444_packed(uintptr_t image, int w, int h, int stride, int x, int y) {
-    if (w <= 0 || h <= 0 || !begin())
+    if (!begin())
         return;
 
-    pgx_bind_tex(PGX_TEX1, image, (uint32_t)w, (uint32_t)h, PGX_RGB24, stride < 0 ? 3 * w : stride, 0);
+    pgx_bind_tex(PGX_TEX1, image, (uint32_t)w, (uint32_t)h, PGX_RGB24, stride, 0);
     USE(yuv_packed);
     place(x, y, w, h, 0, 0);
 }
@@ -180,23 +186,27 @@ void pgx_blit_gauss(int x, int y, int w, int h) {
 }
 
 void pgx_blit_sharpen_gauss(int x, int y, int w, int h, float strength) {
-    (void)x;
-    (void)y;
     (void)w;
     (void)h;
     (void)strength;
+    if (!begin())
+        return;
+
+    /* only what the original library leaves behind without drawing */
+    constants(0, 0x404040, 0x808080, 0);
+    pgx_i_translate((float)(1 - x), (float)-y);
 }
 
 void pgx_blit_sharpen_laplace(int x, int y, int w, int h, float strength) {
     (void)strength;
     if (!begin())
         return;
-    if (pgx_i_dev.words == 16)
+    if (PGX_I_WORDS == 16)
         USE(old_sharpen_16);
     else
         USE(old_sharpen);
     /* rows whose results would go to the memory in front of the target */
-    const int skip = pgx_i_dev.words == 16 ? 0 : 2;
+    const int skip = PGX_I_WORDS == 16 ? 0 : 2;
     place(x + 1, y + skip, w, h - skip, 0, skip);
 }
 
@@ -218,7 +228,7 @@ void pgx_blit_contrast_linear(int x, int y, int w, int h, int low, int high) {
     const int range = (high - low) & 255;
     const float factor = range ? 255.0f / (float)range : 0;
     const int whole = (int)factor;
-    constants(0, range ? grey(low & 255) : 0, grey((int)((factor - (float)whole) * 255 + 0.5f)), 0);
+    constants(0, range ? grey(low & 255) : 0, grey((int)((factor - (float)whole + HALF) * 255)), 0);
 
     enum part_e {
         PART_SUBTRACT,
@@ -267,7 +277,10 @@ void pgx_blit_binary(int x, int y, int w, int h, float threshold) {
 }
 
 static void to_ycbcr(uint32_t c1, uint32_t c2, uint32_t c3, int w, int h) {
-    pgx_i.lost |= PGX_LOST_COLOR;
+    if (pgx_i.keep_state)
+        pgx_i.lost |= PGX_LOST_COLOR;
+    else
+        pgx_i.color = 0x808000; /* stays, as in the original library */
     pgx_i_set(PGX_REG_DRAW_COLOR, 0x808000);
     constants(0, c1, c2, c3);
     USE(to_ycbcr);
@@ -283,13 +296,13 @@ void pgx_blit_ycbcr_to_rgb(int w, int h) {
     if (!begin())
         return;
 
-    constants(0xff0088, 0x80802c, 0x80805c, 0xc36600);
+    constants(0xff0088, 0xff80802c, 0x80805c, 0xc36600);
     USE(old_from_ycbcr);
     place(0, 0, w, h, 0, 0);
 }
 
 void pgx_blit_warp(uintptr_t map, int w, int h, pgx_tex_format_t format, int stride, int x, int y) {
-    if (w <= 0 || h <= 0 || !begin())
+    if (!begin())
         return;
 
     pgx_bind_tex(PGX_TEX2, map, (uint32_t)w, (uint32_t)h, format, stride, 0);
@@ -374,7 +387,7 @@ void pgx_blit_hist_equalization(int w, int h, const int histogram[256]) {
         tables.base_virt = 0;
     }
 
-    if (w <= 0 || h <= 0 || !begin())
+    if (!begin())
         return;
     if (!tables.base_virt)
         tables = pgx_buffer_create(PGX_EQUALIZE_CALLS * TABLE_SIZE);
@@ -384,11 +397,11 @@ void pgx_blit_hist_equalization(int w, int h, const int histogram[256]) {
     }
 
     uint8_t values[TABLE_SIZE];
-    const float factor = 255.0f / ((float)w * (float)h);
-    int sum = 0;
+    const float pixels = (float)(w * h); /* the order of the calculation is that of the original library */
+    uint32_t sum = 0;
     for (int i = 0; i < TABLE_SIZE; i++) {
-        sum += histogram[i];
-        values[i] = (uint8_t)(int)((float)sum * factor + 0.5f);
+        sum += (uint32_t)histogram[i];
+        values[i] = (uint8_t)(uint32_t)(((float)sum / pixels + HALF) * 255);
     }
 
     const uint32_t offset = next++ % PGX_EQUALIZE_CALLS * TABLE_SIZE;
@@ -405,7 +418,7 @@ void pgx_blit_hist_equalization(int w, int h, const int histogram[256]) {
 }
 
 void pgx_blit_gamma(int w, int h, pgx_buffer_t* table) {
-    if (!table || !table->base_virt || w <= 0 || h <= 0 || !begin())
+    if (!table || !table->base_virt || !begin())
         return;
 
     few_entries(table->base_virt, table->size, gamma_2_2);
@@ -449,12 +462,12 @@ void pgx_blit_debayer(int w, int h) {
         return;
 
     constants(0, 0x808080, 0x404040, 0);
-    if (pgx_i_dev.words == 16)
+    if (PGX_I_WORDS == 16)
         USE(old_mosaic_16);
     else
         USE(old_mosaic);
     /* the results of the first one would be outside of the target */
-    const int column = pgx_i_dev.words == 16, row = !column;
+    const int column = PGX_I_WORDS == 16, row = !column;
     every_second(-2, 0, column, row, w, h);
     every_second(-1, -1, 0, row, w, h);
     USE(old_mosaic_all);

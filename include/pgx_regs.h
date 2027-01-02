@@ -55,6 +55,8 @@
 #define PGX_REG_DEBUG_STATUS     0x2f0u                        /* 4.7 */
 #define PGX_REG_DEBUG_ADDR       0x2f4u
 #define PGX_REG_DEBUG_DATA       0x2f8u
+#define PGX_REG_VERTEX_XF(n)     (0x320u + 16u * (uint32_t)(n)) /* 11.3: the corners as floats */
+#define PGX_REG_VERTEX_YF(n)     (0x324u + 16u * (uint32_t)(n))
 #define PGX_REG_VERTEX_MATRIX(n) (0x360u + 4u * (uint32_t)(n))
 #define PGX_REG_VERTEX_MODE      0x388u
 #define PGX_REG_HOLD             0xff4u /* 4.7 */

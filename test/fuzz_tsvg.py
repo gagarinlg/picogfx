@@ -2,19 +2,42 @@
 # Copyright (c) 2026 Malte Langermann
 """Compares random TSVG files: paths, predefined shapes, text, gradients, strokes, dashes and matrices.
 
-    python test/fuzz_tsvg.py ELF_PICOGFX ELF_VENDOR h7s7|u5g9 [FIRST COUNT]
+    python test/fuzz_tsvg.py ELF_PICOGFX ELF_VENDOR h7s7|u5g9 [FIRST COUNT [missing]]
 
 A file counts as different if more than 20 pixels differ by more than 8 in a channel, or the error codes do. It is then drawn
-again on two fresh machines, to tell files that differ on their own from those that need the files before. The original library
-never returns from about one of 50 files (strokes with dashes); these are skipped."""
+again on two fresh machines, to tell files that differ on their own from those that need the files before. Files from which the
+original library does not return are skipped. With "missing",
+fields are left out at random, whose default values then count."""
 import random, struct, sys
 from compare import arguments
 from make_tsvg import B, F, T, U, V, document, paint
+from unicorn import UcError
 from vg_blend import Vector
 
 VALUES = {2: 2, 3: 1, 4: 1, 5: 4, 6: 6, 7: 2, 8: 4}                 # coordinates of a segment
 
-def make(R, chip):
+def thin_out(R, o):
+    """without some of the fields that hold a single number"""
+    if isinstance(o, T):
+        for k in list(o):
+            if isinstance(o[k], (B, F, U)) and len(o) > 1 and R.random() < .3: del o[k]
+            else: thin_out(R, o[k])
+    elif isinstance(o, V):
+        for x in o: thin_out(R, x)
+
+def around(segments, data):
+    """box of all corners and control points, as files have to have one that contains the path"""
+    at, control, points, i = (0, 0), (0, 0), [(0, 0), (128, 128)], 0
+    for s in segments:
+        n = VALUES.get(s, 2 if s == 1 else 0); v = data[i:i + n]; i += n
+        if s == 3: v = [v[0], at[1]]
+        if s == 4: v = [at[0], v[0]]
+        if s in (7, 8): v = [2 * at[0] - control[0], 2 * at[1] - control[1], *v]
+        p = list(zip(v[0::2], v[1::2])); points += p
+        if p: at = p[-1]; control = p[-2] if s > 4 else at
+    return [float(f(x)) for f in (min, max) for x in zip(*points)]
+
+def make(R, chip, missing=False):
     f = lambda a, b: round(R.uniform(a, b), 1)
     colour = lambda: R.choice([0xff000000, 0xff000000, 0x80000000]) | R.getrandbits(24)
     mode = lambda: B(R.choice([0, 0, 1, 2, 3]))
@@ -37,7 +60,7 @@ def make(R, chip):
         segments, data = [1], [f(0, 128), f(0, 128)]
         for _ in range(R.randint(2, 6)): s = R.choice([2, 2, 3, 4, 5, 6, 7, 8]); segments.append(s); data += [f(0, 128) for _ in range(VALUES[s])]
         if R.random() < .6: segments.append(0)
-        return T({0: bytes(segments), 1: V(data), 3: V([0., 0., 128., 128.]), **({2: V(matrix())} if R.random() < .3 else {})})
+        return T({0: bytes(segments), 1: V(data), 3: V(around(segments, data)), **({2: V(matrix())} if R.random() < .3 else {})})
 
     def shape():
         kind = R.choice([1, 2, 3, 4]); t = T({0: B(kind)})
@@ -65,15 +88,16 @@ def make(R, chip):
         # shapes with this rule: on the STM32H7S7 the original runs a program it has not loaded
         if R.random() < .3: t[3] = B(R.choice([0, 1]) if 0 in t or chip != 'h7s7' else 0)
         drawings.append(t)
+    if missing: thin_out(R, V(drawings))
     return document(drawings, matrix() if R.random() < .3 else [1, 0, 0, 0, 1, 0, 0, 0, 1])
 
 def draw(p, data):
     """picture and error codes, or None if the function does not return"""
     m, cl = p.m, p.m.sym['CL']
     p.picture(0x501, 'color', 'path', 'opaque'); p.call('cl_rewind', (cl,)); p.call('cl_bind', (cl,))
-    m.u.mem_write(p.target, p.noise); m.u.mem_write(p.data + 0x3000, data); p.call('vg_bind_font', (m.sym['vfont'],)); p.call('vg_get_error')
+    m.u.mem_write(p.target, p.noise); m.u.mem_write(p.data + 0x3000, data); p.call('vg_bind_font', (m.sym['vfont'],)); p.call('vg_stroke_set_dash_pattern', (0, 0)); p.call('vg_get_error')     # the original would still use the one of the last file
     try: m.call(('pgx_' if p.own else 'nema_') + 'vg_draw_tsvg', p.data + 0x3000, limit=15_000_000)
-    except RuntimeError: return None
+    except (RuntimeError, UcError): return None
     e = p.call('vg_get_error'); p.call('cl_submit', (cl,))
     return bytes(m.u.mem_read(p.target, 65536)), e
 
@@ -87,7 +111,7 @@ def main():
     fresh = lambda: (Vector(args[0], args[2], True), Vector(args[1], args[2], False))
     machines, hangs, own, alone, later = fresh(), 0, 0, [], []
     for k in range(first, first + count):
-        data = make(random.Random(k), args[2]); a, b = (draw(p, data) for p in machines); d = differ(a, b); hangs += b is None; own += a is None
+        data = make(random.Random(k), args[2], 'missing' in args); a, b = (draw(p, data) for p in machines); d = differ(a, b); hangs += b is None; own += a is None
         if 0 <= d <= 20 and a and b: continue
         machines = fresh()
         if d < 0 or d > 20:

@@ -22,12 +22,41 @@ pgx_capabilities_t pgx_get_capabilities(void) {
 
     c.config = pgx_i_dev.config;
     c.configh = pgx_i_dev.configh;
-    c.program_words = (uint8_t)pgx_i_dev.words;
+    c.program_words = (uint8_t)PGX_I_WORDS;
     /* measured on the only known variant with vector unit */
-    c.vector_unit = c.dither = c.coverage_register = pgx_i_dev.vg;
-    c.radial = pgx_i_dev.radial;
+    c.vector_unit = c.dither = c.coverage_register = PGX_I_VG;
+    c.radial = PGX_I_RADIAL;
 
     return c;
+}
+
+int pgx_detect_gpu(void) {
+    if (!pgx_i_dev.rb || pgx_checkGPUPresence() != 0)
+        return PGX_GPU_AUTO;
+
+    const uint32_t have = pgx_reg_read(PGX_REG_CONFIGH);
+    int gpu = PGX_GPU_KNOWN;
+    if (have & PGX_CONFIGH_VG)
+        gpu |= PGX_GPU_VG | PGX_GPU_32_WORDS;
+    if (have & PGX_CONFIGH_RADIAL)
+        gpu |= PGX_GPU_RADIAL;
+
+    return gpu;
+}
+
+const char* pgx_gpu_option(void) {
+    switch (pgx_detect_gpu()) {
+    case PGX_GPU_H7RS:
+        return "-DPGX_GPU=PGX_GPU_H7RS";
+    case PGX_GPU_U5G:
+        return "-DPGX_GPU=PGX_GPU_U5G";
+    case PGX_GPU_KNOWN | PGX_GPU_RADIAL:
+        return "-DPGX_GPU=0x102";
+    case PGX_GPU_KNOWN | PGX_GPU_VG | PGX_GPU_32_WORDS:
+        return "-DPGX_GPU=0x105";
+    default:
+        return "-DPGX_GPU=PGX_GPU_AUTO";
+    }
 }
 
 /* 1 source, 2 target, 4 and 8 the same with vector unit only. HARDWARE.md 6.1 and 11.6 */
@@ -95,8 +124,8 @@ static int format_use(uint32_t f) {
 }
 
 int pgx_format_supported(pgx_tex_format_t format, int use) {
-    int u = format_use(format & PGX_FORMAT_MASK), have = (u & 3) | (pgx_i_dev.vg ? u >> 2 : 0);
-    if (format & ~PGX_FORMAT_MASK && !(format == ((format & PGX_FORMAT_MASK) | PGX_DITHER) && pgx_i_dev.vg))
+    int u = format_use(format & PGX_FORMAT_MASK), have = (u & 3) | (PGX_I_VG ? u >> 2 : 0);
+    if (format & ~PGX_FORMAT_MASK && !(format == ((format & PGX_FORMAT_MASK) | PGX_DITHER) && PGX_I_VG))
         return 0;
     return use && (have & use) == use;
 }
@@ -125,7 +154,7 @@ void pgx_i_bind_image(int unit, const pgx_image_t* i, uint32_t mode) {
                          mode,
                          i->w,
                          i->h,
-                         i->stride < 0 ? pgx_stride_size(i->format, (pgx_tex_mode_t)mode, i->w) : i->stride};
+                         i->stride == -1 ? pgx_stride_size(i->format, (pgx_tex_mode_t)mode, i->w) : i->stride};
     pgx_i_tex_regs(unit, &t);
 }
 
@@ -276,6 +305,7 @@ static void gradient_rect(int x, int y, int w, int h, const uint32_t colour[3]) 
     float old[3][4];
     int enabled = pgx_i.gradient;
     pgx_color_var_t c[3];
+    pgx_i_grad_ready();
     pgx_i_copy(old, pgx_i.grad, sizeof old);
     for (int i = 0; i < 3; i++) {
         c[i].r = (float)(colour[i] & 255u);
@@ -446,7 +476,7 @@ static bool hangs(uint32_t lo) {
 int pgx_set_shader(const uint32_t (*code)[2], int words, uint32_t codeptr, const uint32_t constants[4], pgx_tex_t fg,
                    uint32_t mode) {
     int last = 0;
-    if (!code || words < 1 || words > pgx_i_dev.words)
+    if (!code || words < 1 || words > PGX_I_WORDS)
         return -1;
 
     while (last < words && !(code[last][1] & HI_END))
@@ -486,7 +516,7 @@ typedef struct loaded_s {
 } loaded;
 
 static bool ends(const loaded* m) {
-    for (uint32_t i = m->start; i < (uint32_t)pgx_i_dev.words; i++) {
+    for (uint32_t i = m->start; i < (uint32_t)PGX_I_WORDS; i++) {
         if (!(m->known >> i & 1u))
             return true; /* was there before the list */
         if (m->hi[i] & HI_END)
@@ -532,6 +562,8 @@ static pgx_check_t look(const uint32_t* p, uint32_t n, int depth, pgx_cl_stats_t
                 return PGX_CHECK_NESTING;
 
             const uint32_t* q = (const uint32_t*)pgx_phys2virt(next);
+            if (!q) /* not from a pool */
+                q = (const uint32_t*)(uintptr_t)next;
             /* the list goes on there */
             if (!(c & PGX_CMD_CALL)) {
                 p = q;
@@ -551,11 +583,11 @@ static pgx_check_t look(const uint32_t* p, uint32_t n, int depth, pgx_cl_stats_t
 
         if (r == 0x4d0u || r == 0x14cu || r == PGX_REG_CMDRINGSTOP || (r >= 0x800u && r != PGX_REG_HOLD))
             return PGX_CHECK_FORBIDDEN;
-        if (r == PGX_REG_IMEM_ADDR && v >= (uint32_t)pgx_i_dev.words)
+        if (r == PGX_REG_IMEM_ADDR && v >= (uint32_t)PGX_I_WORDS)
             return PGX_CHECK_UNSUPPORTED;
         if (r == PGX_REG_DRAW_CMD) {
             s->draws++;
-            if ((v & 15u) > PGX_DRAW_QUAD && !pgx_i_dev.vg)
+            if ((v & 15u) > PGX_DRAW_QUAD && !PGX_I_VG)
                 return PGX_CHECK_UNSUPPORTED;
             if (!ends(m))
                 return PGX_CHECK_PROGRAM;

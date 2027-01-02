@@ -168,7 +168,7 @@ PROGRAMS = {
                                      r0 = tex2[r1]
                                      o = r0; o.a = r3.a; out'''),
     # each step cut to 0..255: red + turned (p - C1) * (1 + C3) - turned (C2 - p) * (1 + C3) - green * C0
-    'old_from_ycbcr': ('r0 = tex1', '''r2 = r0*1 - C1; r3.a = r0.g
+    'old_from_ycbcr': ('r0 = tex1[pixel]', '''r2 = r0*1 - C1; r3.a = r0.g
                                        r1 = C2; r2.a = r0.r
                                        r3 = r2*C3 + r2
                                        r3 = r3.brg
@@ -190,7 +190,8 @@ PROGRAMS = {
                                           r3 = max(r2, r3); r2 = tex1[r1]; step -y
                                           r3 = min(r2, r3)
                                           o = max(r3, r0); o.a = r2.a; out[r1]'''),
-    # a + (a - b) + (a - c) + (a - d), each step cut to 0..255: a at the position, b at the pixel, c to the left, d from another row
+    # a + (a - b) + (a - c) + (a - d) + (a - e), each step cut to 0..255: a at the position, b at the pixel, c to the left, e from another row.
+    # d is a again, but a step cuts off the fraction of the position, which matters with PGX_FILTER_BL
     'old_sharpen': ('r2 = tex1[pixel]', '''r0 = tex1[r1]; step -x
                                            r3 = r0*1 - r2
                                            r2 = r2*1 - r0
@@ -199,8 +200,11 @@ PROGRAMS = {
                                            r2 = r0*1 - r2
                                            r3 = r2 + r3; r2 = tex1[r1]; step +x
                                            r2 = r2*1 - r0
-                                           r3 = r3*1 - r2; r2 = tex1[r1]; step y/2
-                                           r2 = tex1[r1]
+                                           r3 = r3*1 - r2; r2 = tex1[r1]
+                                           r2 = r0*1 - r2
+                                           r3 = r2 + r3; r2 = tex1[r1]; step y/2
+                                           r2 = r2*1 - r0
+                                           r3 = r3*1 - r2; r2 = tex1[r1]
                                            r2 = r0*1 - r2
                                            r3 = r2 + r3; r2 = tex1[r1]; step -y
                                            r2 = r2*1 - r0
@@ -285,7 +289,7 @@ if __name__ == '__main__':
     for name, (first, text) in PROGRAMS.items():
         lines = [x.strip() for x in text.strip().split('\n')]
         words = [word(x, i == len(lines) - 1) for i, x in enumerate(lines)]
-        assert len(words) <= 16, name
+        assert len(words) <= (17 if name == 'old_sharpen' else 16), name      # that one is only for 32 words
         s += '\nstatic const pgx_word code_%s[%d] = {\n' % (name, len(words))
         for w, x in zip(words, lines): s += '    { 0x%08xu, 0x%08xu },  /* %s */\n' % (w & isa.M32, w >> 32, x)
         s += '};\n#define START_%s (%s)\n' % (name, codeptr(first))

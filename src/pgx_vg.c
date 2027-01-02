@@ -15,14 +15,16 @@
 #pragma STDC FP_CONTRACT OFF
 #endif
 
+#include "pgx_raw.h"
 #include "pgx_vg_internal.h"
 
 PGX_THREAD_LOCAL pgx_v_context pgx_v;
 
-#define GUARD 8192.0f /* coordinates beyond it are cut, far inside the 16.16 range */
-#define REACH 32000   /* coordinates of a path that the vector unit still transforms itself */
-#define LOST  (PGX_LOST_BLEND | PGX_LOST_CONST | PGX_LOST_COLOR | PGX_LOST_TEX(1) | PGX_LOST_TEX(2) | PGX_LOST_TEX(3))
-#define ZERO  4 /* operand C = C0, which is 0 during all of this */
+#define DIRECT 32767.0f /* shapes that are drawn directly are not cut up to here */
+#define GUARD  8192.0f  /* coordinates beyond it are cut, far inside the 16.16 range */
+#define REACH  32000    /* coordinates of a path that the vector unit still transforms itself */
+#define LOST   (PGX_LOST_BLEND | PGX_LOST_CONST | PGX_LOST_COLOR | PGX_LOST_TEX(1) | PGX_LOST_TEX(2) | PGX_LOST_TEX(3))
+#define ZERO   4 /* operand C = C0, which is 0 during all of this */
 
 uint32_t pgx_v_error(uint32_t e) {
     pgx_v.error |= e;
@@ -55,25 +57,48 @@ void pgx_v_mul(const float* a, const float* b, float* r) {
 static const float identity[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
 
 static bool same9(const float* a, const float* b) {
+    uint32_t different = 0;
     for (int i = 0; i < 9; i++)
-        if (a[i] != b[i])
-            return false;
-    return true;
+        different |= pgx_i_bits(a[i]) ^ pgx_i_bits(b[i]);
+
+    return !different;
 }
 
 void pgx_v_total(const float* m, float* r) {
     if (!m)
         m = identity;
-    if (pgx_v.has_global)
+    if (pgx_v.has_global) {
         pgx_v_mul(pgx_v.global, m, r);
-    else
-        pgx_i_copy9(r, m);
-    pgx_i_copy9(pgx_v.last, r);
+        m = r;
+    }
+
+    for (int i = 0; i < 9; i++) {
+        const float v = m[i];
+        r[i] = v;
+        pgx_v.last[i] = v;
+    }
+
+    pgx_v.last_moves = pgx_v.has_global ? 1 : PGX_V_NOT_COMPARED;
+    pgx_v.projected = false;
 
     if (!pgx_v.perspective) { /* the original library leaves it out */
         r[6] = r[7] = 0;
         r[8] = 1;
     }
+}
+
+/* of a shape that is drawn without pgx_v_total() */
+void pgx_v_remember(const float* m) {
+    pgx_i_copy9(pgx_v.last, m);
+    pgx_v.last_moves = pgx_v.has_global ? 1 : PGX_V_NOT_COMPARED;
+    pgx_v.projected = false;
+}
+
+static bool last_moves(void) {
+    if (pgx_v.last_moves == PGX_V_NOT_COMPARED)
+        pgx_v.last_moves = !same9(pgx_v.last, identity);
+
+    return pgx_v.last_moves;
 }
 
 static bool inverse(const float* m, float* r) {
@@ -89,6 +114,12 @@ static bool inverse(const float* m, float* r) {
 
 static inline bool affine(const float* m) {
     return !((pgx_i_bits(m[6]) | pgx_i_bits(m[7])) << 1 | (pgx_i_bits(m[8]) ^ 0x3f800000u));
+}
+
+/* Neither scaled nor turned. Compared as integers, which takes half the time. */
+PGX_INLINE bool only_moves(const float* m) {
+    return !((pgx_i_bits(m[0]) ^ 0x3f800000u) | (pgx_i_bits(m[4]) ^ 0x3f800000u)
+             | (pgx_i_bits(m[1]) | pgx_i_bits(m[3])) << 1);
 }
 
 float pgx_v_scale(const float* m) {
@@ -112,6 +143,11 @@ PGX_INLINE float pixel_along(float row) {
    lowers the alpha only if they are the same. Without vector unit the width before the matrix must not be more than 1
    either. */
 static bool thin_line_width(const float* m, float width, float* alpha) {
+    if (only_moves(m)) {
+        *alpha = width;
+        return width <= 1;
+    }
+
     const float x = row_x(m), y = row_y(m), scale = pgx_i_maxf(x, y);
     *alpha = fabsf(x - y) <= 1e-5f * scale ? scale * width : 1;
 
@@ -127,7 +163,7 @@ bool pgx_v_thin(const float* m, float width, float* alpha) {
 
     if (!thin_line_width(m, width, alpha))
         return false;
-    if (pgx_i_dev.vg || width <= 1)
+    if (PGX_I_VG || width <= 1)
         return true;
 
     *alpha = 1;
@@ -142,7 +178,9 @@ typedef struct point_s {
 static inline point apply(const float* m, float x, float y) {
     point p = {m[0] * x + m[1] * y + m[2], m[3] * x + m[4] * y + m[5]};
     if (!affine(m)) {
-        float w = pgx_i_maxf(m[6] * x + m[7] * y + m[8], 1e-4f); /* points behind the viewer are not cut exactly */
+        float w = m[6] * x + m[7] * y + m[8];
+        if (!pgx_v.projected)
+            w = pgx_i_maxf(w, 1e-4f); /* points behind the viewer are not cut exactly */
         p.x /= w;
         p.y /= w;
     }
@@ -158,11 +196,12 @@ typedef struct sink_s {
     void (*cubic)(point a, point b, point p);
     void (*close)(void);
     void (*border)(point p);    /* lines and closings along the border of what can be drawn, without a stroke */
-    void (*border_close)(void); /* both only for paths that get cut */
+    void (*border_close)(void); /* both only for paths that get cut or are hidden */
     void (*nowhere)(void);      /* only for areas: a path begins with a polygon without points */
     void (*blank)(void);        /* only for lines: a polyline without points */
     void (*extreme)(point p);   /* only for the box around a path: arcs give their outermost points instead of curves */
     void (*closed_twice)(point p); /* only for lines: closed there where no part is open */
+    void (*flat_arc)(point p);     /* only for areas: an arc without a radius, if that is more than a line */
 } sink;
 
 /* What closes a part of a path. It makes a difference for dashes. */
@@ -175,13 +214,16 @@ typedef enum closing_e {
 static PGX_THREAD_LOCAL uint8_t closing;
 /* Dashes end at an absolute MOVE only. Of other segments behind a closed part the original library takes no notice. */
 static PGX_THREAD_LOCAL bool unnoticed;
+static PGX_THREAD_LOCAL bool in_polyline; /* walk() is in a polyline or polygon that does not get cut */
 static PGX_THREAD_LOCAL bool of_an_arc;   /* the curve that is drawn */
 static PGX_THREAD_LOCAL bool arc_goes_on; /* and it is not its last one, so the next one connects smoothly */
 static PGX_THREAD_LOCAL point arc_from;   /* the start of a piece that is not the first one, calculated anew */
 static PGX_THREAD_LOCAL bool arc_again;   /* arc_from is valid */
 static PGX_THREAD_LOCAL bool arc_runs;    /* and it is not its first one */
 static PGX_THREAD_LOCAL const float* path_matrix;
-static PGX_THREAD_LOCAL bool more_parts; /* another part of the path follows the one that is being closed */
+static PGX_THREAD_LOCAL bool gave_up;      /* at an arc without direction: the path is not painted */
+static PGX_THREAD_LOCAL bool closed_again; /* more than once, so that a line without length is the last one */
+static PGX_THREAD_LOCAL bool more_parts;   /* another part of the path follows the one that is being closed */
 
 /* The outermost points of an ellipse that lie on the arc from angle a0 over da. The curves that replace the arc reach a
    little further. */
@@ -215,7 +257,20 @@ static PGX_RARE void arc_extremes(const sink* k, const pgx_v_shape* s, point c, 
 }
 
 /* Elliptical arc as cubic curves (the construction of the SVG specification, appendix B.2.4) */
-static PGX_RARE void arc(const sink* k, const pgx_v_shape* s, point p, const float* d, point e, bool large,
+PGX_INLINE bool nearly(float a, float b) {
+    return fabsf(a - b) <= 1e-5f * pgx_i_minf(fabsf(a), fabsf(b));
+}
+
+PGX_INLINE bool nearly_there(point a, point b) {
+    return nearly(a.x, b.x) && nearly(a.y, b.y);
+}
+
+static bool cutting(void);
+static point cut_apply(point p);
+static void cut_from(point p);
+
+/* false = the original library gives up here, as the arc has no direction */
+static PGX_RARE bool arc(const sink* k, const pgx_v_shape* s, point p, const float* d, point e, bool large,
                          bool sweep) {
 #define OUT(X, Y)                                                                                                      \
     (point) {                                                                                                          \
@@ -225,17 +280,26 @@ static PGX_RARE void arc(const sink* k, const pgx_v_shape* s, point p, const flo
     const float radian = PGX_PI / 180, degree = 57.29578f;
 
     /* The original library turns the ellipse further if the matrix turns or mirrors: by the angle of the matrix, but
-       with its radians taken for degrees. */
+       with its radians taken for degrees. It does not if the path is cut at the window. */
     float degrees = d[2];
-    if (!k->extreme && !pgx_v.exact_paths)
+    if (!k->extreme && !pgx_v.exact_paths && !cutting())
         degrees += atan2f(path_matrix[3], path_matrix[0]);
     const float turned = degrees * radian;
     /* not exact at 90 degrees, on purpose */
     float rx = fabsf(d[0]), ry = fabsf(d[1]), co = cosf(turned), si = sinf(turned);
-    if (rx <= 1e-5f || ry <= 1e-5f || (p.x == e.x && p.y == e.y)) {
-        k->line(OUT(e.x, e.y));
-        return;
+    const bool cut = !k->extreme && cutting(), nowhere = p.x == e.x && p.y == e.y;
+    if (cut && nearly_there(p, e)) {
+        cut_from(OUT(e.x, e.y));
+        return true;
     }
+
+    if (rx <= 1e-5f || ry <= 1e-5f || (nowhere && (k->extreme || pgx_v.exact_paths))) {
+        (k->flat_arc && !pgx_v.exact_paths ? k->flat_arc : k->line)(OUT(e.x, e.y));
+        return true;
+    }
+
+    if (nowhere)
+        return false;
 
     /* Both ends in a space where the ellipse is a circle with the radius 1. Here and below the order of the
        calculations is that of the original library, as the last bit can decide about a pixel. */
@@ -272,7 +336,7 @@ static PGX_RARE void arc(const sink* k, const pgx_v_shape* s, point p, const flo
         a0 += 360;
     if (!(fabsf(a1 - a0) < 1e3f)) { /* not a number */
         k->line(OUT(e.x, e.y));
-        return;
+        return true;
     }
 
     const point wide = {rx * middle.x, ry * middle.y};
@@ -280,7 +344,7 @@ static PGX_RARE void arc(const sink* k, const pgx_v_shape* s, point p, const flo
     if (k->extreme) {
         arc_extremes(k, s, centre, rx, ry, co, si, a0 * radian, (a1 - a0) * radian);
         k->line(OUT(e.x, e.y));
-        return;
+        return true;
     }
 
     const float again = degrees / 180 * PGX_PI;
@@ -316,14 +380,19 @@ static PGX_RARE void arc(const sink* k, const pgx_v_shape* s, point p, const flo
             arc_from = OUT(co * x - si * y + centre.x, si * x + co * y + centre.y);
         }
 
-        arc_again = !first;
+        if (cut && !first)
+            cut_from(arc_from);
+
+        arc_again = !first && !cut;
         first = false;
         from = to;
-        of_an_arc = true;
-        arc_goes_on = !last;
+        of_an_arc = !cut;
+        arc_goes_on = !last && !cut;
         k->cubic(q[0], q[1], q[2]);
         of_an_arc = arc_goes_on = arc_again = false;
     }
+
+    return true;
 #undef OUT
 }
 
@@ -337,30 +406,29 @@ static PGX_RARE void arc(const sink* k, const pgx_v_shape* s, point p, const flo
 static PGX_THREAD_LOCAL struct cutter_s {
     const float* matrix; /* 0: nothing is cut */
     const sink* to;
-    bool due;        /* the shape is beyond the range, and that is allowed */
-    float low, high; /* the window, the same in both directions */
-    point at, start; /* not cut */
+    bool due;             /* the shape is beyond the range, and that is allowed */
+    float low, high;      /* the window, the same in both directions */
+    point at, start;      /* not cut */
+    uint32_t closings;    /* that stand for lines of unknown codes, see cut_to(), and wait for what comes next */
+    bool closings_hidden; /* the first of them runs along the border */
 } cutter;
+
+static PGX_THREAD_LOCAL bool uncounted; /* the line that is being walked has a code that does not exist */
+
+/* what is left of a path that gets cut */
+static PGX_THREAD_LOCAL uint32_t cut_segments, cut_numbers;
 
 /* Without vector unit the original library forgets the matrix for a cut line that only became wider than one pixel by
    it. */
 PGX_INLINE float cut_width(const float* m, float width) {
     const float scaled = width * pgx_i_maxf(row_x(m), row_y(m));
 
-    return !pgx_i_dev.vg && !pgx_v.exact_thin && width <= 1 && scaled > 1 ? width : scaled;
+    return !PGX_I_VG && !pgx_v.exact_thin && width <= 1 && scaled > 1 ? width : scaled;
 }
 
 /* The matrix of what is drawn: a path that gets cut is already in the coordinates of the target. */
 PGX_INLINE const float* geometry(const float* m) {
     return cutter.matrix ? identity : m;
-}
-
-static bool nearly(float a, float b) {
-    return fabsf(a - b) <= 1e-5f * pgx_i_minf(fabsf(a), fabsf(b));
-}
-
-static bool nearly_there(point a, point b) {
-    return nearly(a.x, b.x) && nearly(a.y, b.y);
 }
 
 static bool in_window(point p) {
@@ -400,9 +468,43 @@ static int window_sides(point p, point q, point x[2]) {
     return n;
 }
 
+/* The path goes on after closings that waited: they are one line to the start. */
+static PGX_RARE void go_on_after(void) {
+    const sink* k = cutter.to;
+    cutter.closings = 0;
+    (cutter.closings_hidden ? k->border : k->line)(into_window(cutter.start));
+    cut_numbers -= 2;
+}
+
+/* It does not go on. */
+static PGX_RARE void close_late(void) {
+    const sink* k = cutter.to;
+    uint32_t n = cutter.closings;
+    cutter.closings = 0;
+    closed_again = n > 1;
+    (cutter.closings_hidden ? k->border_close : k->close)();
+    closed_again = false;
+    while (--n && k->closed_twice)
+        k->closed_twice(into_window(cutter.start));
+}
+
+static void wait_to_close(bool hidden) {
+    if (cutter.closings++)
+        cut_segments++;
+    else
+        cutter.closings_hidden = hidden;
+}
+
+PGX_INLINE void cut_out_line(void (*line)(point p), point p) {
+    if (cutter.closings)
+        go_on_after();
+    line(p);
+}
+
 typedef enum cut_end_e {
     CUT_LINE,
-    CUT_CLOSE
+    CUT_CLOSE,
+    CUT_UNKNOWN
 } cut_end_t;
 
 /* a line from p to q: what can be seen of it, and its way along the border */
@@ -414,26 +516,28 @@ static void cut_line(point p, point q, cut_end_t kind) {
 
     if (from && !to) {
         window_sides(p, q, x);
-        k->line(x[0]);
+        cut_out_line(k->line, x[0]);
     } else if (!from && to) {
         window_sides(p, q, x);
-        k->border(x[0]);
+        cut_out_line(k->border, x[0]);
     } else if (!from && window_sides(q, p, x) == 2) {
         const bool ahead = nearly(a.x, x[0].x) || nearly(a.y, x[0].y); /* at the side where the line comes from */
-        k->border(x[ahead ? 0 : 1]);
+        cut_out_line(k->border, x[ahead ? 0 : 1]);
         k->line(x[ahead ? 1 : 0]);
     } else if (!from && !nearly(a.x, b.x) && !nearly(a.y, b.y)) { /* around the corner that is closer to the line */
         const float dx = q.x - p.x, dy = q.y - p.y;
         const float u = (a.x - p.x) * dy - (b.y - p.y) * dx, v = (b.x - p.x) * dy - (a.y - p.y) * dx;
-        k->border(fabsf(u) < fabsf(v) ? (point){a.x, b.y} : (point){b.x, a.y});
+        cut_out_line(k->border, fabsf(u) < fabsf(v) ? (point){a.x, b.y} : (point){b.x, a.y});
     }
 
-    if (kind == CUT_CLOSE)
+    if (kind == CUT_UNKNOWN || (kind == CUT_CLOSE && cutter.closings))
+        wait_to_close(!to);
+    else if (kind == CUT_CLOSE)
         (to ? k->close : k->border_close)();
     else if (to)
-        k->line(q);
+        cut_out_line(k->line, q);
     else
-        k->border(b);
+        cut_out_line(k->border, b);
 }
 
 static point halfway(point a, point b) {
@@ -460,6 +564,8 @@ static void cut_quad_piece(point a, point c, point e, point end) {
         if (beside_window(p, 3)) {
             cut_line(p[0], p[2], CUT_LINE);
         } else if (depth == CUT_DEPTH || (in_window(p[0]) && in_window(p[1]) && in_window(p[2]))) {
+            if (cutter.closings)
+                go_on_after();
             cutter.to->quad(p[1], p[2]);
         } else {
             /* The second half gets the end of the whole curve instead of its own. The original library does that too,
@@ -489,6 +595,8 @@ static void cut_cubic_piece(point a, point b, point c, point e) {
         if (beside_window(p, 4)) {
             cut_line(p[0], p[3], CUT_LINE);
         } else if (depth == CUT_DEPTH || (in_window(p[0]) && in_window(p[1]) && in_window(p[2]) && in_window(p[3]))) {
+            if (cutter.closings)
+                go_on_after();
             cutter.to->cubic(p[1], p[2], p[3]);
         } else {
             const point u = halfway(p[0], p[1]), v = halfway(p[1], p[2]), w = halfway(p[2], p[3]);
@@ -517,14 +625,27 @@ static point cut_apply(point p) {
     return apply(cutter.matrix, p.x, p.y);
 }
 
+static void cut_from(point p) {
+    cutter.at = cut_apply(p);
+}
+
 static void cut_move(point p) {
+    if (cutter.closings) {
+        more_parts = true;
+        close_late();
+    }
+
     cutter.at = cutter.start = cut_apply(p);
     cutter.to->move(into_window(cutter.at));
 }
 
+/* The original library takes a line with a code that does not exist for a closing here: what is drawn goes back to the
+   start instead, while the next segment is cut as if it came from the point that was given. */
 static void cut_to(point p) {
     p = cut_apply(p);
-    cut_line(cutter.at, p, CUT_LINE);
+    const cut_end_t kind = uncounted ? CUT_UNKNOWN : CUT_LINE;
+    uncounted = false; /* where it crosses the window counts */
+    cut_line(cutter.at, p, kind);
     cutter.at = p;
 }
 
@@ -559,7 +680,22 @@ static void cut_closed_twice(point p) {
         cutter.to->closed_twice(cut_apply(p));
 }
 
-static const sink cut_sink = {cut_move, cut_to, cut_quad, cut_cubic, cut_close, 0, 0, 0, 0, 0, cut_closed_twice};
+static bool cutting(void) {
+    return cutter.matrix != 0;
+}
+
+static const sink cut_sink = {cut_move, cut_to, cut_quad, cut_cubic, cut_close, 0, 0, 0, 0, 0, cut_closed_twice, 0};
+
+/* The kind of a segment, without its flags. Like in the original library codes that do not exist are lines, which
+   are missing in the box of the path. */
+PGX_INLINE bool is_unknown(uint32_t code) {
+    const uint32_t kind = code & PGX_VG_PRIM_MASK;
+    return (code & 0x60 && kind != PGX_VG_PRIM_ARC) || kind > PGX_VG_PRIM_POLYLINE || (code & 0x7f) == PGX_VG_REL;
+}
+
+PGX_INLINE uint32_t kind_of(uint32_t code) {
+    return is_unknown(code) ? PGX_VG_PRIM_LINE : code & PGX_VG_PRIM_MASK;
+}
 
 static bool walk(const pgx_v_shape* s, const sink* k);
 
@@ -569,13 +705,13 @@ PGX_INLINE bool followed(const pgx_v_shape* s, const sink* k, size_t i) {
     if (i + 1 >= s->ns)
         return false;
 
-    return (k == &cut_sink ? s->seg[i + 1] & PGX_VG_PRIM_MASK : s->seg[i + 1]) != PGX_VG_PRIM_MOVE;
+    return (k == &cut_sink ? kind_of(s->seg[i + 1]) : s->seg[i + 1]) != PGX_VG_PRIM_MOVE;
 }
 
 /* Is there nothing but polygons without points before segment i? */
 static PGX_RARE bool nothing_before(const pgx_v_shape* s, size_t i) {
     for (size_t j = 0; j < i; j++) {
-        if ((s->seg[j] & PGX_VG_PRIM_MASK) < PGX_VG_PRIM_POLYGON || s->data[j] >= 2)
+        if (kind_of(s->seg[j]) < PGX_VG_PRIM_POLYGON || s->data[j] >= 2)
             return false;
     }
 
@@ -584,10 +720,41 @@ static PGX_RARE bool nothing_before(const pgx_v_shape* s, size_t i) {
 
 static PGX_RARE bool walk_cut(const pgx_v_shape* s, const sink* k) {
     cutter.to = k;
-    return walk(s, &cut_sink);
+    cutter.closings = 0;
+    const bool complete = walk(s, &cut_sink);
+    more_parts = false;
+    if (cutter.closings)
+        close_late();
+
+    return complete;
 }
 
-/* false = the data ends too early or a segment is unknown */
+/* With this flag the original library leaves a segment out of a stroke. It marks what runs along the border of a path
+   that got cut that way, but does so with the segments of the application as well. */
+#define UNSEEN 0x80
+
+PGX_INLINE bool is_unseen(uint32_t code, const sink* k) {
+    return code & UNSEEN && k->border && k->border != k->line; /* areas have the same function for both */
+}
+
+static PGX_THREAD_LOCAL const sink* seen_by;
+
+static void unseen_line(point p) {
+    seen_by->border(p);
+}
+
+static void unseen_quad(point a, point p) {
+    (void)a;
+    seen_by->border(p);
+}
+
+static void unseen_cubic(point a, point b, point p) {
+    (void)a;
+    (void)b;
+    seen_by->border(p);
+}
+
+/* false = the data ends too early */
 static bool walk(const pgx_v_shape* s, const sink* k) {
     if (cutter.matrix && k != &cut_sink)
         return walk_cut(s, k);
@@ -614,8 +781,44 @@ static bool walk(const pgx_v_shape* s, const sink* k) {
             continue;
         }
 
-        int g = s->seg[i] & PGX_VG_PRIM_MASK;
-        if (g > (int)PGX_VG_PRIM_POLYLINE || left < need[g])
+        if (s->seg[i] == PGX_VG_PRIM_MOVE && left >= 2) {
+            start = p = (point){d[0], d[1]};
+            unnoticed = false;
+            k->move(OUT(p));
+            open = true;
+            curve = false;
+            d += 2;
+            left -= 2;
+            continue;
+        }
+
+        /* the plain curves as well */
+        const uint32_t plain = s->seg[i] & ~(uint32_t)PGX_VG_REL;
+        if (plain == PGX_VG_PRIM_BEZIER_QUAD && open && left >= 4) {
+            const point from = s->seg[i] & PGX_VG_REL ? p : (point){0, 0};
+            c = (point){d[0] + from.x, d[1] + from.y};
+            p = (point){d[2] + from.x, d[3] + from.y};
+            k->quad(OUT(c), OUT(p));
+            curve = true;
+            d += 4;
+            left -= 4;
+            continue;
+        }
+
+        if (plain == PGX_VG_PRIM_BEZIER_CUBIC && open && left >= 6) {
+            const point from = s->seg[i] & PGX_VG_REL ? p : (point){0, 0};
+            const point first = {d[0] + from.x, d[1] + from.y};
+            c = (point){d[2] + from.x, d[3] + from.y};
+            p = (point){d[4] + from.x, d[5] + from.y};
+            k->cubic(OUT(first), OUT(c), OUT(p));
+            curve = true;
+            d += 6;
+            left -= 6;
+            continue;
+        }
+
+        int g = (int)kind_of(s->seg[i]);
+        if (left < need[g])
             return false;
 
         point r = {0, 0}, a, b, e;
@@ -623,17 +826,33 @@ static bool walk(const pgx_v_shape* s, const sink* k) {
             r = p;
         size_t used = need[g];
         /* Like in the original closing is just a line back to the start if the path goes on without a MOVE. */
-        const int next = i + 1 < s->ns ? s->seg[i + 1] & PGX_VG_PRIM_MASK : PGX_VG_PRIM_MOVE;
+        uint32_t next = i + 1 < s->ns ? kind_of(s->seg[i + 1]) : PGX_VG_PRIM_MOVE;
+        if (g == PGX_VG_PRIM_CLOSE && next == PGX_VG_PRIM_CLOSE && open) { /* several count as one if more follows */
+            size_t last = i + 1;
+            while (last + 1 < s->ns && kind_of(s->seg[last + 1]) == PGX_VG_PRIM_CLOSE)
+                last++;
+            if (last + 1 < s->ns) {
+                if (k == &cut_sink)
+                    cut_segments += (uint32_t)(last - i);
+                i = last;
+                next = kind_of(s->seg[i + 1]);
+            }
+        }
+
         const bool goes_on = next != PGX_VG_PRIM_MOVE && next != PGX_VG_PRIM_CLOSE;
         if (g == PGX_VG_PRIM_CLOSE) {
             unnoticed = followed(s, k, i);
-            if (open && goes_on)
-                k->line(OUT(start));
-            else if (open) {
+            const bool hidden = is_unseen(s->seg[i], k);
+            if (open && goes_on) {
+                (hidden ? k->border : k->line)(OUT(start));
+                cut_numbers -= 2; /* still a closing there, which needs no point */
+            } else if (open) {
                 more_parts = next == PGX_VG_PRIM_MOVE && i + 1 < s->ns;
-                if (i && (s->seg[i - 1] & PGX_VG_PRIM_MASK) == PGX_VG_PRIM_POLYGON)
+                if (i && kind_of(s->seg[i - 1]) == PGX_VG_PRIM_POLYGON)
                     closing = CLOSED_BY_BOTH;
-                k->close();
+                closed_again = next == PGX_VG_PRIM_CLOSE;
+                (hidden ? k->border_close : k->close)();
+                closed_again = false;
                 closing = CLOSED_BY_CLOSE;
             } else if (k->closed_twice) {
                 k->closed_twice(OUT(start));
@@ -647,7 +866,7 @@ static bool walk(const pgx_v_shape* s, const sink* k) {
 
         if (g == PGX_VG_PRIM_MOVE) {
             start = p = PT(0);
-            unnoticed = k != &cut_sink && s->seg[i] & PGX_VG_REL;
+            unnoticed = k != &cut_sink && s->seg[i] & (PGX_VG_REL | UNSEEN);
             k->move(OUT(p));
             open = true;
             curve = false;
@@ -663,18 +882,27 @@ static bool walk(const pgx_v_shape* s, const sink* k) {
             open = true;
         }
 
+        static const sink unseen_sink = {0, unseen_line, unseen_quad, unseen_cubic, 0, 0, 0, 0, 0, 0, 0, 0};
+        const sink* to = k;
+        if (is_unseen(s->seg[i], k) && g < (int)PGX_VG_PRIM_POLYGON) {
+            seen_by = k;
+            to = &unseen_sink;
+        }
+
         switch (g) {
         case PGX_VG_PRIM_LINE:
             p = PT(0);
-            k->line(OUT(p));
+            uncounted = is_unknown(s->seg[i]);
+            to->line(OUT(p));
+            uncounted = false;
             break;
         case PGX_VG_PRIM_HLINE:
             p.x = d[0] + r.x;
-            k->line(OUT(p));
+            to->line(OUT(p));
             break;
         case PGX_VG_PRIM_VLINE:
             p.y = d[0] + r.y;
-            k->line(OUT(p));
+            to->line(OUT(p));
             break;
         case PGX_VG_PRIM_BEZIER_QUAD:
         case PGX_VG_PRIM_BEZIER_SQUAD:
@@ -691,7 +919,7 @@ static bool walk(const pgx_v_shape* s, const sink* k) {
                 e = PT(0);
             }
 
-            k->quad(OUT(a), OUT(e));
+            to->quad(OUT(a), OUT(e));
             c = a;
             p = e;
             g = PGX_VG_PRIM_BEZIER_QUAD;
@@ -713,18 +941,30 @@ static bool walk(const pgx_v_shape* s, const sink* k) {
                 e = PT(2);
             }
 
-            k->cubic(OUT(a), OUT(b), OUT(e));
+            to->cubic(OUT(a), OUT(b), OUT(e));
             c = b;
             p = e;
             g = PGX_VG_PRIM_BEZIER_CUBIC;
             break;
         case PGX_VG_PRIM_ARC:
             e = PT(3);
-            arc(k, s, p, d, e, (s->seg[i] & PGX_VG_ARC_LARGE) != 0, (s->seg[i] & PGX_VG_ARC_CW) != 0);
+            if (i && k->extreme && is_unknown(s->seg[i - 1]))
+                k->extreme(OUT(p)); /* this counts where it begins */
+            if (to != k) {
+                to->line(OUT(e));
+            } else if (!arc(k, s, p, d, e, (s->seg[i] & PGX_VG_ARC_LARGE) != 0, (s->seg[i] & PGX_VG_ARC_CW) != 0)) {
+                if (!pgx_i.cl || !(pgx_i.cl->flags & PGX_CL_FULL)) /* then the original library has given up before */
+                    pgx_v_error(PGX_VG_ERR_INVALID_ARC_DATA);
+                gave_up = true;
+                return true;
+            }
+
             p = e;
             break;
         default: {
             unnoticed = followed(s, k, i);
+            if (i && k->extreme && is_unknown(s->seg[i - 1]))
+                k->extreme(OUT(p));
             /* an odd count leaves out the last number, and a negative one is none, as in the original library */
             const size_t n = d[0] >= 2 ? (size_t)d[0] / 2 : 0;
             if (2 * n > left - 1)
@@ -740,10 +980,10 @@ static bool walk(const pgx_v_shape* s, const sink* k) {
             if (n == 0 && g == PGX_VG_PRIM_POLYLINE && k->blank)
                 k->blank();
 
-            for (size_t j = 0; j < n; j++) {
-                p = PT(1 + 2 * j);
-                if (s->seg[i] & PGX_VG_REL)
-                    r = p;
+            in_polyline = k != &cut_sink;
+            const bool relative = s->seg[i] & PGX_VG_REL;
+            for (const float *q = d + 1, *end = q + 2 * n; q != end; q += 2) {
+                p = relative ? (point){q[0] + p.x, q[1] + p.y} : (point){q[0], q[1]};
                 k->line(OUT(p));
             }
 
@@ -762,6 +1002,7 @@ static bool walk(const pgx_v_shape* s, const sink* k) {
                 }
             }
 
+            in_polyline = false;
             break;
         }
         }
@@ -852,7 +1093,8 @@ static PGX_THREAD_LOCAL extent bb;
 static PGX_THREAD_LOCAL point part_start; /* where a CLOSE leads back to */
 
 static void box_point(point p) {
-    extend(&bb, p.x, p.y);
+    if (!uncounted)
+        extend(&bb, p.x, p.y);
     bb.x = p.x;
     bb.y = p.y;
 }
@@ -885,35 +1127,51 @@ static void box_close(void) {
 static PGX_RARE size_t extend_other(extent* e, const float* d, size_t left, uint32_t segment, const float* control,
                                     point* start, point* next_control) {
     static const uint8_t need[9] = {0, 2, 2, 1, 1, 4, 6, 2, 4};
-    const uint32_t kind = segment & PGX_VG_PRIM_MASK;
+    const uint32_t kind = kind_of(segment);
     if (kind == PGX_VG_PRIM_CLOSE || kind >= sizeof need || left < need[kind])
         return 0;
 
     const bool relative = (segment & PGX_VG_REL) != 0, smooth = kind >= PGX_VG_PRIM_BEZIER_SQUAD;
     const float rx = relative ? e->x : 0, ry = relative ? e->y : 0;
     float q[6];
-    size_t n = 0;
-
+    size_t n = 2; /* numbers in q */
     if (smooth) { /* the first control point mirrors the last one */
-        q[n++] = control ? 2 * e->x - control[0] : e->x;
-        q[n++] = control ? 2 * e->y - control[1] : e->y;
-    }
-
-    if (kind == PGX_VG_PRIM_HLINE) {
-        q[n++] = d[0] + rx;
-        q[n++] = e->y;
+        q[0] = control ? 2 * e->x - control[0] : e->x;
+        q[1] = control ? 2 * e->y - control[1] : e->y;
+        q[2] = d[0] + rx;
+        q[3] = d[1] + ry;
+        n = 4;
+        if (kind == PGX_VG_PRIM_BEZIER_SCUBIC) {
+            q[4] = d[2] + rx;
+            q[5] = d[3] + ry;
+            n = 6;
+        }
+    } else if (kind == PGX_VG_PRIM_HLINE) {
+        q[0] = d[0] + rx;
+        q[1] = e->y;
     } else if (kind == PGX_VG_PRIM_VLINE) {
-        q[n++] = e->x;
-        q[n++] = d[0] + ry;
+        q[0] = e->x;
+        q[1] = d[0] + ry;
     } else {
-        for (size_t i = 0; i < need[kind]; i += 2) {
-            q[n++] = d[i] + rx;
-            q[n++] = d[i + 1] + ry;
+        q[0] = d[0] + rx;
+        q[1] = d[1] + ry;
+        if (kind >= PGX_VG_PRIM_BEZIER_QUAD) {
+            q[2] = d[2] + rx;
+            q[3] = d[3] + ry;
+            n = 4;
+        }
+
+        if (kind == PGX_VG_PRIM_BEZIER_CUBIC) {
+            q[4] = d[4] + rx;
+            q[5] = d[5] + ry;
+            n = 6;
         }
     }
 
-    if (n == 2)
+    if (n == 2 && !is_unknown(segment))
         extend(e, q[0], q[1]);
+    else if (n == 2)
+        e->bad += q[0] * 0.0f + q[1] * 0.0f;
     else if (n == 4)
         extend_quad(e, q);
     else
@@ -928,8 +1186,42 @@ static PGX_RARE size_t extend_other(extent* e, const float* d, size_t left, uint
     return need[kind];
 }
 
+/* The same for a polyline or polygon; start: of this part. */
+static size_t extend_lines(extent* to, const float* d, size_t left, uint32_t segment, const float* start) {
+    const size_t n = left && d[0] >= 2 ? (size_t)d[0] / 2 : 0; /* see walk() */
+    if (!left || 2 * n > left - 1)
+        return 0;
+
+    extent e = *to;
+    const float *q = d + 1, *end = q + 2 * n;
+    if (segment & PGX_VG_REL) {
+        for (; q != end; q += 2) {
+            e.x += q[0];
+            e.y += q[1];
+            extend(&e, e.x, e.y);
+        }
+    } else {
+        for (; q != end; q += 2)
+            extend(&e, q[0], q[1]);
+        if (n) {
+            e.x = q[-2];
+            e.y = q[-1];
+        }
+    }
+
+    if ((segment & ~PGX_VG_REL) == PGX_VG_PRIM_POLYGON) {
+        e.x = start[0];
+        e.y = start[1];
+    }
+
+    *to = e;
+
+    return 1 + 2 * n;
+}
+
 bool pgx_v_bounds(const pgx_v_shape* s, float box[4]) {
-    static const sink k = {box_move, box_point, box_quad, box_cubic, box_close, box_point, box_close, 0, 0, box_point};
+    static const sink k = {box_move,  box_point, box_quad, box_cubic, box_close, box_point,
+                           box_close, 0,         0,        box_point, 0,         0};
     extent e = {{1e30f, 1e30f, -1e30f, -1e30f}, 0, 0, 0};
     bool good = true;
     size_t i = 0;
@@ -938,13 +1230,23 @@ bool pgx_v_bounds(const pgx_v_shape* s, float box[4]) {
     if (!cutter.matrix && s->ns && s->seg[0] == PGX_VG_PRIM_MOVE && s->sx == 1 && s->sy == 1 && s->ox == 0
         && s->oy == 0) {
         const float* d = s->data;
-        const float* const end = d + s->nd;
         const float *first = d, *control = 0; /* start of this part; last control point, if there was a curve */
         point start, last;
         for (; i < s->ns; i++) {
             const uint32_t kind = s->seg[i];
-            const size_t left = (size_t)(end - d);
+            const size_t left = s->nd - (size_t)(d - s->data);
             size_t used = 2;
+
+            if (kind == (PGX_VG_PRIM_BEZIER_QUAD | PGX_VG_REL) && left >= 4) {
+                const float q[4] = {d[0] + e.x, d[1] + e.y, d[2] + e.x, d[3] + e.y};
+                extend_quad(&e, q);
+                last = (point){q[0], q[1]};
+                control = &last.x;
+                e.x = q[2];
+                e.y = q[3];
+                d += 4;
+                continue;
+            }
 
             if (kind == PGX_VG_PRIM_CLOSE) {
                 e.x = first[0];
@@ -966,12 +1268,21 @@ bool pgx_v_bounds(const pgx_v_shape* s, float box[4]) {
                 extend_cubic(&e, d);
                 control = d + 2;
                 used = 6;
+            } else if (((kind & ~PGX_VG_REL) == PGX_VG_PRIM_POLYLINE || (kind & ~PGX_VG_REL) == PGX_VG_PRIM_POLYGON)
+                       && i && !is_unknown(s->seg[i - 1])) {
+                used = extend_lines(&e, d, left, kind, first);
+                if (!used)
+                    break;
+
+                control = 0;
+                d += used;
+                continue;
             } else {
                 used = extend_other(&e, d, left, kind, control, &start, &last);
                 if (!used)
                     break;
 
-                const uint32_t plain = kind & PGX_VG_PRIM_MASK;
+                const uint32_t plain = kind_of(kind);
                 if (plain == PGX_VG_PRIM_MOVE)
                     first = &start.x;
                 control = plain >= PGX_VG_PRIM_BEZIER_QUAD ? &last.x : 0;
@@ -1011,18 +1322,24 @@ static PGX_THREAD_LOCAL struct g_s {
     bool unclipped;        /* ignore the clip rectangle, see clip_ignored() */
     bool flattened;        /* the matrix makes nearly a line of everything, see pgx_v_box_misses() */
     float quad[8];         /* its corners */
+    float frame[4];        /* framed: the same before the matrix */
     float side[4];         /* its sides from the middle, one pixel long when seen across: ux, uy, vx, vy */
     float tol;             /* largest distance of a chord, pixels */
     float fan[2];          /* centre of the triangles that make up a fill; if quick in the coordinates of the path */
+    float along[2];        /* a pixel in these coordinates, if quick */
     uint32_t fan_x, fan_y; /* the same as fixed point numbers */
     float centre[2];       /* without vector unit: what it was rounded from */
     bool matrix_on;        /* of the vertices, in the GPU */
+    bool outlined, filled; /* visible(): a frame will replace the quad; for areas its sides are needed nevertheless */
     bool fan_moved;        /* the GPU has another one at the moment */
     bool fanless;          /* what will be drawn has no fan, or one with a centre of its own */
     bool lines;            /* only lines and curves of the GPU, one pixel wide */
+    bool shape;            /* without stencil */
+    bool anyway;           /* it is drawn even if nothing of it is visible */
     bool quick;            /* the GPU transforms the points and takes all edges and curves as they are */
     bool begun;            /* the next edge is the first after a move */
     bool fresh;            /* no corner of the last triangle can be used again */
+    bool fan_cut;          /* the centre is a whole number of 65536ths and not rounded again */
     bool linked;           /* neighbours use the same program, so only one corner changes */
     bool odd;              /* which corner the next triangle replaces */
     int words;             /* address of the programs for the stencil */
@@ -1041,6 +1358,11 @@ static PGX_THREAD_LOCAL struct g_s {
     /* direct drawing */
     extent* measured; /* the pieces of a cut shape are not drawn but measured */
 } g;
+
+/* A command with the order of the pixels that a compressed target needs. */
+static inline uint32_t tiled(uint32_t cmd) {
+    return cmd | (pgx_i.flags & PGX_I_TILES_2X2);
+}
 
 static void take_matrix(const float* m) {
     pgx_i_copy9(g.m, m);
@@ -1110,14 +1432,20 @@ static bool turns_back(point a, point b) {
     return (int64_t)ax * by < (int64_t)ay * bx;
 }
 
-static void spoke(point a, point b, bool thin, float limit) {
+static void spoke(point a, point b, bool thin, bool of_curve) {
     const float dx = fabsf(a.x - b.x), dy = fabsf(a.y - b.y);
-    const uint32_t cmd = PGX_DRAW_TRIANGLE | (g.aa & PGX_AA_E1);
+    const uint32_t cmd = tiled(PGX_DRAW_TRIANGLE) | (g.aa & PGX_AA_E1);
     uint32_t* w = pgx_i_room(16);
     if (!w)
         return;
 
-    if (g.fresh)
+    if (g.fresh && g.fan_cut) {
+        w[0] = PGX_REG_VERTEX_X(0);
+        w[1] = (uint32_t)(int32_t)(g.fan[0] * 65536);
+        w[2] = PGX_REG_VERTEX_Y(0);
+        w[3] = (uint32_t)(int32_t)(g.fan[1] * 65536);
+        w += 4;
+    } else if (g.fresh)
         w = pgx_i_vertex(w, 0, g.fan);
     if (g.linked) { /* neighbours share a corner, which so changes sides */
         if (g.fresh)
@@ -1142,7 +1470,8 @@ static void spoke(point a, point b, bool thin, float limit) {
     const bool across = dx > dy;
     const int i = across ? 0 : 1;
     const float p = across ? a.x : a.y, q = across ? b.x : b.y;
-    const int from = pgx_i_floor(pgx_i_minf(p, q)), to = pgx_i_ceil(pgx_i_maxf(p, q) - limit);
+    const float end = pgx_i_maxf(p, q);
+    const int from = pgx_i_floor(pgx_i_minf(p, q)), to = of_curve ? (int)(end + 0.99f) : pgx_i_ceil(end);
     clip_range(across, from, to);
     pgx_i_set(PGX_CMD_HOLD | PGX_REG_DRAW_CMD, cmd);
 
@@ -1152,7 +1481,7 @@ static void spoke(point a, point b, bool thin, float limit) {
             clip_range(across, to, pgx_i_ceil(g.centre[i]));
         else
             clip_range(across, fan, from);
-        pgx_i_set(PGX_CMD_HOLD | PGX_REG_DRAW_CMD, PGX_DRAW_TRIANGLE);
+        pgx_i_set(PGX_CMD_HOLD | PGX_REG_DRAW_CMD, tiled(PGX_DRAW_TRIANGLE));
     }
 
     pgx_i_clip(g.clip[0], g.clip[1], g.clip[2], g.clip[3]);
@@ -1189,8 +1518,8 @@ static void edge(point a, point b) {
     if (g.cut && a.x == b.x && a.y == b.y)
         return; /* both ends were moved into the same corner */
 
-    if (!pgx_i_dev.vg) {
-        spoke(a, b, thin_spoke(a, b), g.linked && !g.begun ? 0.01f : 0);
+    if (!PGX_I_VG) {
+        spoke(a, b, thin_spoke(a, b), g.linked && !g.begun);
         return;
     }
 
@@ -1202,7 +1531,7 @@ static void edge(point a, point b) {
         pgx_i_end(fan_back(w));
     }
 
-    POLY(2, PGX_DRAW_FAN_EDGE | g.aa, a.x, a.y, b.x, b.y);
+    POLY(2, tiled(PGX_DRAW_FAN_EDGE) | g.aa, a.x, a.y, b.x, b.y);
 }
 
 static point clamped(point p) {
@@ -1266,7 +1595,7 @@ PGX_INLINE void quick_edge(point p) {
     w = float_vertex(w, 0, g.p);
     w = float_vertex(w, 1, p);
     w[0] = PGX_CMD_HOLD | PGX_REG_DRAW_CMD;
-    w[1] = PGX_DRAW_FAN_EDGE | g.aa;
+    w[1] = tiled(PGX_DRAW_FAN_EDGE) | g.aa;
     pgx_i_end(w + 2);
 }
 
@@ -1288,6 +1617,7 @@ static void fill_move(point p) {
     g.p = g.start = g.quick ? p : moved(p);
     g.s = g.first = p;
     g.open = g.begun = g.fresh = true;
+    g.fan_cut = false;
     g.odd = false;
 }
 
@@ -1311,9 +1641,23 @@ static void fill_line(point p) {
     g.s = p;
 }
 
+/* Curves are drawn beside their chord, and then the chord. The original library takes an arc without a radius for a
+   line and draws the chord nevertheless. Inverting twice would change nothing, but there it draws it only once. */
+static void fill_flat_arc(point p) {
+    const uint32_t smooth = g.aa;
+    const point from = g.p;
+    fill_line(p);
+    if (g.inverting || PGX_I_VG)
+        return;
+
+    g.aa = 0;
+    cut_edge(from, g.p);
+    g.aa = smooth;
+}
+
 /* Chords of a curve: it is halved until its middle is close to that of the chord, but at least once. */
 #define CLOSE_ENOUGH 0.125f
-#define DEEPEST      8
+#define DEEPEST      10
 
 PGX_INLINE point middle(point a, point b) {
     return (point){0.5f * (a.x + b.x), 0.5f * (a.y + b.y)};
@@ -1326,10 +1670,10 @@ static void halve_quad(point a, point b, point e, int depth) {
     const float dx = m.x - c.x, dy = m.y - c.y;
 
     /* A quarter of the distance remains after each step. The two last pieces are drawn in the same way. */
-    if (depth == DEEPEST - 1 || dx * dx + dy * dy <= 16 * 0.25f * CLOSE_ENOUGH) {
+    if (depth == DEEPEST || dx * dx + dy * dy <= 16 * 0.25f * CLOSE_ENOUGH) {
         const bool thin = thin_spoke(a, m) || thin_spoke(m, e);
-        spoke(a, m, thin, 0.01f);
-        spoke(m, e, thin, 0.01f);
+        spoke(a, m, thin, true);
+        spoke(m, e, thin, true);
         return;
     }
 
@@ -1343,7 +1687,7 @@ static void halve_cubic(point a, point b, point c, point e, int depth) {
     const float dx = m.x - d.x, dy = m.y - d.y;
 
     if (depth && (depth == DEEPEST || dx * dx + dy * dy <= CLOSE_ENOUGH)) {
-        spoke(a, e, thin_spoke(a, e), 0);
+        spoke(a, e, thin_spoke(a, e), false);
         return;
     }
 
@@ -1399,9 +1743,9 @@ static void curve(const point* p, int depth) {
             extend_cubic(g.measured, d);
         } else if (in < 4) {
             cut_edge(p[0], p[3]);
-        } else if (pgx_i_dev.vg) {
+        } else if (PGX_I_VG) {
             g.p = p[0];
-            quick_curve(p + 1, 3, PGX_DRAW_FAN_CUBIC);
+            quick_curve(p + 1, 3, tiled(PGX_DRAW_FAN_CUBIC));
         } else {
             plain_cubic(p);
         }
@@ -1475,7 +1819,7 @@ static void quick_curve(const point* p, int n, uint32_t cmd) /* p: from the seco
     w[2] = PGX_REG_VERTEX_Y(2);
     w[3] = g.fan_y;
     w[4] = PGX_CMD_HOLD | PGX_REG_DRAW_CMD;
-    w[5] = PGX_DRAW_TRIANGLE | g.aa;
+    w[5] = tiled(PGX_DRAW_TRIANGLE) | g.aa;
     w += 6;
 
     for (int i = 0; i < n; i++)
@@ -1497,17 +1841,19 @@ static point fan_to_start(point a) {
     g.centre[0] = a.x + 0.5f;
     g.centre[1] = a.y + 0.5f;
     g.fresh = true;
+    g.fan_cut = false;
 
     return old;
 }
 
-static void fan_to_centre(point old, point a, point e) {
+static void fan_to_centre(point old, point a, point e, bool same_way) {
     g.fan[0] = old.x;
     g.fan[1] = old.y;
     g.centre[0] = old.x + 0.5f; /* and no longer as it was before, like in the original library */
     g.centre[1] = old.y + 0.5f;
-    pgx_i_set(PGX_REG_CODEPTR, g.step[turns_back(a, e)]);
-    POLY(3, PGX_DRAW_TRIANGLE, g.fan[0], g.fan[1], a.x, a.y, e.x, e.y);
+    if (!same_way)
+        pgx_i_set(PGX_REG_CODEPTR, g.step[turns_back(a, e)]);
+    POLY(3, tiled(PGX_DRAW_TRIANGLE), g.fan[0], g.fan[1], a.x, a.y, e.x, e.y);
 }
 
 /* The original library sees all pieces of an arc from the start of the arc and adds the triangle between the chord of
@@ -1516,7 +1862,7 @@ static PGX_RARE void arc_piece(point centre, point a, point e) {
     static PGX_THREAD_LOCAL point start;
 
     if (arc_runs)
-        fan_to_centre(start, a, e);
+        fan_to_centre(start, a, e, true); /* it counts like the last piece of the curve, whichever way it runs */
     else
         start = a;
 
@@ -1525,7 +1871,7 @@ static PGX_RARE void arc_piece(point centre, point a, point e) {
         g.fan[0] = centre.x;
         g.fan[1] = centre.y;
     } else {
-        fan_to_centre(centre, start, e);
+        fan_to_centre(centre, start, e, false);
     }
 }
 
@@ -1543,7 +1889,7 @@ static void plain_cubic(const point* p) {
     if (of_an_arc && (arc_goes_on || arc_runs))
         arc_piece(f, p[0], p[3]);
     else
-        fan_to_centre(f, p[0], p[3]);
+        fan_to_centre(f, p[0], p[3], false);
 }
 
 static void fill_cubic(point a, point b, point e) {
@@ -1554,14 +1900,14 @@ static void fill_cubic(point a, point b, point e) {
 
     if (g.quick) {
         const point p[3] = {a, b, e};
-        quick_curve(p, 3, PGX_DRAW_FAN_CUBIC);
+        quick_curve(p, 3, tiled(PGX_DRAW_FAN_CUBIC));
         return;
     }
 
     const point p[4] = {g.p, moved(a), moved(b), moved(e)}, s[4] = {g.s, a, b, e};
     if (!g.flat)
         curve_in_perspective(s, p);
-    else if (g.cut || pgx_i_dev.vg)
+    else if (g.cut || PGX_I_VG)
         curve(p, 0);
     else
         plain_cubic(p);
@@ -1576,7 +1922,7 @@ static void fill_quad(point a, point e) {
         return;
     }
 
-    if (g.flat && !g.cut && !pgx_i_dev.vg) {
+    if (g.flat && !g.cut && !PGX_I_VG) {
         const point b = moved(a), q = moved(e);
         if (g.inverting) {
             if (g.begun)
@@ -1588,7 +1934,7 @@ static void fill_quad(point a, point e) {
             g.linked = g.odd = true;
             halve_quad(g.p, b, q, 0);
             g.linked = false;
-            fan_to_centre(f, g.p, q);
+            fan_to_centre(f, g.p, q, false);
         }
 
         g.p = q;
@@ -1610,7 +1956,7 @@ static void fill_box(int x0, int y0, int x1, int y1, uint32_t cmd) {
 
     pgx_i_put(&p, PGX_REG_STARTXY, pgx_i_yx(x0, y0));
     pgx_i_put(&p, PGX_REG_ENDXY, pgx_i_yx(x1, y1));
-    pgx_i_put(&p, PGX_CMD_HOLD | PGX_REG_DRAW_CMD, PGX_DRAW_RECT | cmd);
+    pgx_i_put(&p, PGX_CMD_HOLD | PGX_REG_DRAW_CMD, tiled(PGX_DRAW_RECT) | cmd);
     pgx_i_end(p);
 }
 
@@ -1628,7 +1974,7 @@ static bool table_buffer(pgx_v_grad* q) {
     pgx_buffer_t* bo = &q->bos[k]; /* kept until the gradient is destroyed: older lists may still use it */
 
     if (!bo->base_virt) {
-        *bo = pgx_buffer_create(4 * most[k] + (pgx_i_dev.radial ? 0 : 1024));
+        *bo = pgx_buffer_create(4 * most[k] + (PGX_I_RADIAL ? 0 : 1024));
         if (!bo->base_virt) {
             pgx_v_error(PGX_VG_ERR_BAD_BUFFER);
             return false;
@@ -1884,7 +2230,7 @@ static PGX_RARE bool table(pgx_v_grad* q, bool lookups) {
 static void drop(pgx_buffer_t* bo) {
     if (bo->base_virt)
         pgx_buffer_destroy(bo);
-    memset(bo, 0, sizeof *bo);
+    pgx_i_clear(bo, sizeof *bo);
 }
 
 #define DIST 128
@@ -1977,14 +2323,19 @@ static uint32_t scale_rgb(uint32_t c) {
 #define TARGET_KEYS (PGX_BLOP_DST_CKEY | PGX_BLOP_DST_CKEY_NEG)
 #define OPERATIONS  (PGX_BLOP_MASK & ~(PGX_BLOP_SRC_PREMULT | TARGET_KEYS))
 
-static PGX_THREAD_LOCAL const float* ring_paint; /* matrix of the paint of a ring, if not that of the shape */
+static PGX_THREAD_LOCAL const float* own_paint; /* matrix of a locked paint, if not that of the shape */
+
+/* The matrix that the original library still applies to a locked paint when a shape has none of its own. */
+static const float* matrix_left(void) {
+    return last_moves() || pgx_v.last_kept ? pgx_v.last : identity;
+}
 
 /* where the paint is. The original library uses the last row of the matrices here, though not for the shape. */
 static void paint_matrix(const pgx_v_paint* q, const float* m, float* r) {
     if (q->locked) {
-        pgx_i_copy9(r, ring_paint ? ring_paint : m);
+        pgx_i_copy9(r, own_paint ? own_paint : m);
         for (int i = 6; i < 9; i++)
-            r[i] = pgx_v.last[i];
+            r[i] = own_paint ? own_paint[i] : pgx_v.last[i];
     } else
         pgx_i_copy9(r, pgx_v.has_global ? pgx_v.global : identity);
 }
@@ -1992,11 +2343,11 @@ static void paint_matrix(const pgx_v_paint* q, const float* m, float* r) {
 static bool opaque(const pgx_v_paint* q, float alpha) {
     if (alpha * q->opacity < 0.999f)
         return false;
-    if (q->type == PGX_VG_PAINT_COLOR || q->plain)
+    if (q->type == PGX_VG_PAINT_COLOR || pgx_v_plain(q))
         return q->color >> 24 == 255 && alpha * q->opacity >= 1;
     if (q->type == PGX_VG_PAINT_TEXTURE)
         return false;
-    if (q->type != PGX_VG_PAINT_GRAD_LINEAR && (q->wrap & PGX_TEX_MIRROR) == PGX_TEX_BORDER)
+    if ((q->wrap & PGX_TEX_MIRROR) == PGX_TEX_BORDER)
         return false;
 
     if (q->grad->way == PGX_V_GRAD_ENDS)
@@ -2018,6 +2369,64 @@ static uint32_t scale_all(uint32_t c, float k) {
 }
 
 /* Everything a paint needs except the program. m: matrix of the path including the global one */
+static PGX_THREAD_LOCAL bool width_first; /* lines, rectangles and rings: see below */
+
+/* alpha < 1: of a thin line; the program multiplies by the lower alpha once more. What comes first, the width or the
+   opacity, makes a difference of one step. */
+static uint32_t colour_of(const pgx_v_paint* q, float alpha) {
+    const float opacity = pgx_i_minf(1, q->opacity);
+    if (!(alpha < 1))
+        return scale_alpha(q->color, opacity);
+
+    return width_first ? scale_alpha(scale_all(q->color, alpha), opacity)
+                       : scale_all(scale_alpha(q->color, opacity), alpha);
+}
+
+/* From a point to the colours of one quadrant of a conical gradient */
+static void quadrant_matrix(const pgx_v_paint* q, int i, float* t) {
+    /* position = (a * |x| + b * |y|) / (|x| + |y|) from the centre, half a pixel to the right */
+    const float n = (float)q->grad->size, cx = q->centre.x, cy = q->centre.y;
+    const float sx = i == 0 || i == 3 ? 1 : -1, sy = i < 2 ? 1 : -1;
+    const float a = sx * (i == 0 ? 0 : i == 3 ? 1 : 0.5f), b = sy * (i < 2 ? 0.25f : 0.75f);
+    const float c = -(sx * cx + sy * cy);
+    const float m[9] = {a * n + 0.5f * sx, b * n + 0.5f * sy, -(a * cx + b * cy) * n + 0.5f * c, 0, 0, 0, sx, sy, c};
+    pgx_i_copy9(t, m);
+}
+
+/* From a point to the n colours of a gradient. It only depends on the function that gave the numbers, like in the
+   original library: a linear paint can have those of a radial gradient, and the other way round. */
+static void gradient_matrix(const pgx_v_paint* q, float n, float* t) {
+    if (q->numbers == PGX_V_CONE) {
+        quadrant_matrix(q, 0, t);
+        return;
+    }
+
+    if (q->numbers == PGX_V_CIRCLES) {
+        if (fabsf(q->g[2]) > 1e-5f && fabsf(q->g[3]) > 1e-5f) { /* otherwise only the last colour */
+            t[0] = -n / q->g[2];
+            t[2] = -t[0] * q->g[0];
+            t[4] = -n / q->g[3];
+            t[5] = -t[4] * q->g[1];
+        } else {
+            t[2] = n - 0.5f;
+            t[5] = 0;
+        }
+        return;
+    }
+
+    const float dx = q->g[2] - q->g[0], dy = q->g[3] - q->g[1];
+    if (dx != 0 || dy != 0) {
+        const float l = near_length(dx, dy), k = n / l, co = dx / l, si = dy / l;
+        t[0] = co * k;
+        t[1] = si * k;
+        t[2] = -(co * q->g[0] + si * q->g[1]) * k;
+        t[3] = -t[1]; /* the second coordinate matters for operations that read a stencil, also later ones */
+        t[4] = t[0];
+        t[5] = q->type == PGX_VG_PAINT_GRAD_LINEAR ? t[2] : (si * q->g[0] - co * q->g[1]) * k;
+    } else
+        t[2] = n - 0.5f; /* no length: the last colour, as in SVG */
+}
+
 static bool paint(const pgx_v_paint* q, const float* m, float alpha, painting* p) {
     *p = (painting){.texel = false};
     uint32_t mode = pgx_v.blend;
@@ -2037,17 +2446,23 @@ static bool paint(const pgx_v_paint* q, const float* m, float alpha, painting* p
     if (!(op > 0))
         return false;
 
-    if (q->type == PGX_VG_PAINT_COLOR || q->plain) {
+    if (q->type == PGX_VG_PAINT_COLOR || pgx_v_plain(q)) {
         p->fill = scale_alpha(q->color, pgx_i_minf(1, q->opacity));
-        if (alpha < 1) {
-            /* of a thin line; the program multiplies by the lower alpha once more */
-            p->fill = scale_all(q->plain && p->premultiply ? scale_rgb(p->fill) : q->color, alpha);
-            if (q->opacity < 1)
-                p->fill = (p->fill & 0xffffffu) | (scale_alpha(q->color, op) & 0xff000000u);
-        } else if (p->premultiply) {
-            p->fill = scale_rgb(p->fill);
-            p->premultiply = false;
+        if (alpha < 1 && width_first && !pgx_v_plain(q)) {
+            p->fill = colour_of(q, alpha); /* the program multiplies by the lower alpha once more */
+            return true;
         }
+
+        if (p->premultiply)
+            p->fill = scale_rgb(p->fill);
+        if (alpha < 1)
+            p->fill = scale_all(p->fill, alpha);
+        else
+            p->premultiply = false;
+        if (!pgx_v_plain(q))
+            p->premultiply = false;
+        else if (alpha < 1 && width_first)
+            p->fill = (colour_of(q, alpha) & 0xff000000u) | (p->fill & 0xffffffu);
 
         return true;
     }
@@ -2065,16 +2480,17 @@ static bool paint(const pgx_v_paint* q, const float* m, float alpha, painting* p
     if (q->type == PGX_VG_PAINT_TEXTURE) {
         const pgx_img_obj_t* a = q->indices ? q->indices : q->tex;
         if (!a) {
-            pgx_v_error(PGX_VG_ERR_BAD_HANDLE);
+            pgx_v_error(PGX_VG_ERR_BAD_BUFFER);
             return false;
         }
 
         pgx_i_tex x = {(uint32_t)a->bo.base_phys, a->format, a->sampling_mode, a->w, a->h, a->stride};
-        if (x.stride < 0)
+        if (x.stride == -1)
             x.stride = pgx_stride_size(a->format, a->sampling_mode, a->w);
         if (q->indices) {
-            pgx_i_tex c = {(uint32_t)q->tex->bo.base_phys,         q->tex->format, PGX_TEX_REPEAT, 256, 1,
-                           pgx_stride_size(q->tex->format, 0, 256)};
+            const int size = pgx_i_palette_size(a->format);
+            pgx_i_tex c = {(uint32_t)q->tex->bo.base_phys,          q->tex->format, PGX_TEX_REPEAT, size, 1,
+                           pgx_stride_size(q->tex->format, 0, size)};
             x.mode &= ~PGX_FILTER_BL;
             p->lookup = true;
             pgx_i_tex_regs(2, &c);
@@ -2084,10 +2500,7 @@ static bool paint(const pgx_v_paint* q, const float* m, float alpha, painting* p
         pgx_i_tex_regs(1, &x);
         if (!pgx_i.keep_state)
             pgx_i.tex[1] = x; /* like in the original library */
-        if (!inverse(q->tm, t)) {
-            pgx_v_error(PGX_VG_ERR_NON_INVERTIBLE_MATRIX);
-            return false;
-        }
+        pgx_i_copy9(t, q->tm);
     } else {
         const pgx_v_grad* c = q->grad;
         const float n = (float)c->size;
@@ -2095,33 +2508,15 @@ static bool paint(const pgx_v_paint* q, const float* m, float alpha, painting* p
         if (q->type == PGX_VG_PAINT_GRAD_CONICAL)
             p->sectors = true;
         else if (q->type == PGX_VG_PAINT_GRAD_LINEAR) {
-            /* only here in the original */
-            if ((x.mode & PGX_TEX_MIRROR) == PGX_TEX_BORDER)
-                x.mode &= ~(uint32_t)PGX_TEX_BORDER;
-            const float dx = q->g[2] - q->g[0], dy = q->g[3] - q->g[1];
-            if (dx != 0 || dy != 0) {
-                const float l = near_length(dx, dy), k = n / l, co = dx / l, si = dy / l;
-                t[0] = co * k;
-                t[1] = si * k;
-                t[2] = -(co * q->g[0] + si * q->g[1]) * k;
-                t[3] = -t[1]; /* the second coordinate matters for operations that read a stencil, also later ones */
-                t[4] = t[0];
-                t[5] = t[2];
-            } else
-                t[2] = n - 0.5f; /* no length: the last colour, as in SVG */
-        } else if (pgx_i_dev.radial) {
+            gradient_matrix(q, n, t);
+        } else if (PGX_I_RADIAL) {
             x = (pgx_i_tex){x.base, PGX_RGBA8888, q->wrap | PGX_FILTER_BL | PGX_TEX_RADIAL, 1, c->size, 4};
-            if (fabsf(q->g[2]) > 1e-5f && fabsf(q->g[3]) > 1e-5f) { /* otherwise only the last colour */
-                t[0] = -n / q->g[2];
-                t[2] = -t[0] * q->g[0];
-                t[4] = -n / q->g[3];
-                t[5] = -t[4] * q->g[1];
-            } else {
-                t[2] = n - 0.5f;
-                t[5] = 0;
-            }
+            gradient_matrix(q, n, t);
         } else {
-            const float k = 0.5f * DIST - 2, rx = pgx_i_maxf(q->g[2], 1e-6f), ry = pgx_i_maxf(q->g[3], 1e-6f);
+            const float k = 0.5f * DIST - 2,
+                        length = q->numbers == PGX_V_CIRCLES ? 0 : pgx_i_len(q->g[2] - q->g[0], q->g[3] - q->g[1]),
+                        rx = pgx_i_maxf(q->numbers == PGX_V_CIRCLES ? q->g[2] : length, 1e-6f),
+                        ry = pgx_i_maxf(q->numbers == PGX_V_CIRCLES ? q->g[3] : length, 1e-6f);
             const pgx_i_tex e = {x.base + 4 * (uint32_t)c->size, PGX_RGBA8888, PGX_TEX_REPEAT, 256, 1, 1024};
             t[0] = k / rx;
             t[2] = 0.5f * DIST - t[0] * q->g[0];
@@ -2227,11 +2622,14 @@ static void mix_words(program* p, const painting* q, int source, int coverage) {
     put(p, LO_IDLE, HI(C_MAD, target, coverage, 3, spare, 0, A_MAD, target, 4 + coverage, spare, 0));
 }
 
+/* most frequent: a colour times the coverage */
+#define COLOUR_BY_COVERAGE {LO_NOT_EMPTY(1) | 2, HI_END | HI(C_MAD, 0, 1, 1, ZERO, 0, A_MUL, 0, 0, 1, 0)}
+
 /* Program for the paint. how: 0 no coverage, 1 alpha of texture 3, 2 stencil without vector unit, 3 the same with the
    table of coverages. false = one program cannot do it */
 static bool paint_program(const painting* q, uint8_t rule, int how) {
-    if (how == 1 && !q->texel && !q->lerp) { /* most frequent: a colour times the coverage */
-        static const pgx_word w[1] = {{LO_NOT_EMPTY(1) | 2, HI_END | HI(C_MAD, 0, 1, 1, ZERO, 0, A_MUL, 0, 0, 1, 0)}};
+    if (how == 1 && !q->texel && !q->lerp) {
+        static const pgx_word w[1] = {COLOUR_BY_COVERAGE};
         pgx_i_set(PGX_REG_ROP, q->rop);
         pgx_i_code(CODE_PRELOAD(3, 1, 1) | CODE(pgx_i_program(w, 1)));
         return true;
@@ -2310,7 +2708,7 @@ static bool paint_program(const painting* q, uint8_t rule, int how) {
     else
         put(&p, how == 2 ? LO_IDLE : LO_NOT_EMPTY(K), HI(C_MAD, T, K, 1, ZERO, 0, A_MUL, 0, T, K, 0));
 
-    if (p.n > pgx_i_dev.words)
+    if (p.n > PGX_I_WORDS)
         return false;
     if (how == 1 && p.n == 2)
         pgx_i_busy(p.w, p.n);
@@ -2327,9 +2725,11 @@ static void bind_stencil(uint32_t format) {
     if (!p)
         return;
 
-    pgx_i_keep(&p, PGX_REG_TEX_BASE(3), (uint32_t)pgx_v.stencil.base_phys);
-    pgx_i_keep(&p, PGX_REG_TEX_BASE(3) + 4, format << 24 | (uint32_t)pgx_v.w);
-    pgx_i_keep(&p, PGX_REG_TEX_BASE(3) + 8, pgx_i_yx(pgx_v.w, pgx_v.h));
+    uint32_t known = pgx_i.known[PGX_REG_TEX_BASE(3) / 128];
+    pgx_i_keep_in(&known, &p, PGX_REG_TEX_BASE(3), (uint32_t)pgx_v.stencil.base_phys);
+    pgx_i_keep_in(&known, &p, PGX_REG_TEX_BASE(3) + 4, format << 24 | (uint32_t)pgx_v.w);
+    pgx_i_keep_in(&known, &p, PGX_REG_TEX_BASE(3) + 8, pgx_i_yx(pgx_v.w, pgx_v.h));
+    pgx_i.known[PGX_REG_TEX_BASE(3) / 128] = known;
     pgx_i_end(p);
 }
 
@@ -2346,14 +2746,32 @@ static void fill_quad_around(float larger, float scale_x) {
         v[2 * i + 1] = g.quad[2 * i + 1] + a * g.side[1] + b * g.side[3];
     }
 
-    pgx_i_poly(v, 4, PGX_DRAW_QUAD);
+    pgx_i_poly(v, 4, tiled(PGX_DRAW_QUAD));
 }
 
+enum sight_e {
+    SEEN,
+    FAR,
+    HIDDEN
+};
+
 static void place(float* q, int n, uint32_t smooth);
+static int where(const float* q, int n);
+static void float_piece(const point* v, int n, uint32_t cmd);
+static void matrix_off(void);
 
 static void draw_box(void) {
     if (g.framed) {
         float v[8];
+        if (g.matrix_on
+            && (!g.cut || where(g.quad, 4) == SEEN)) { /* rounded by the GPU, like in the original library */
+            const float x0 = g.frame[0], y0 = g.frame[1], x1 = g.frame[2], y1 = g.frame[3];
+            const point corners[4] = {{x0, y0}, {x1, y0}, {x1, y1}, {x0, y1}};
+            float_piece(corners, 4, tiled(PGX_DRAW_QUAD));
+            return;
+        }
+
+        matrix_off();
         pgx_i_copy(v, g.quad, sizeof v);
         place(v, 4, 0);
         return;
@@ -2372,34 +2790,52 @@ static void constants(uint32_t c1) {
     if (!p)
         return;
 
-    pgx_i_keep(&p, PGX_REG_CONST(0), 0);
-    pgx_i_keep(&p, PGX_REG_CONST(1), c1);
-    if (!pgx_i_dev.vg) {
-        pgx_i_keep(&p, PGX_REG_CONST(2), 0x80808080u);
-        pgx_i_keep(&p, PGX_REG_CONST(3), 0x20202020u);
+    uint32_t known = pgx_i.known[PGX_REG_CONST(0) / 128];
+    pgx_i_keep_in(&known, &p, PGX_REG_CONST(0), 0);
+    pgx_i_keep_in(&known, &p, PGX_REG_CONST(1), c1);
+    if (!PGX_I_VG) {
+        pgx_i_keep_in(&known, &p, PGX_REG_CONST(2), 0x80808080u);
+        pgx_i_keep_in(&known, &p, PGX_REG_CONST(3), 0x20202020u);
     }
 
+    pgx_i.known[PGX_REG_CONST(0) / 128] = known;
     pgx_i_end(p);
 }
 
 /* The conical gradient of the original library: in each quadrant the colour follows y / (x + y) instead of the angle,
-   which is up to 4 degrees off. The centre is where it has been set, whatever the matrices, and the quadrants overlap
-   or leave gaps of a pixel if it lies between two pixels. */
-static void quadrant_matrix(const pgx_v_paint* q, int i) {
-    /* position = (a * |x| + b * |y|) / (|x| + |y|) from the centre, half a pixel to the right */
-    const float n = (float)q->grad->size, cx = q->g[0], cy = q->g[1];
-    const float sx = i == 0 || i == 3 ? 1 : -1, sy = i < 2 ? 1 : -1;
-    const float a = sx * (i == 0 ? 0 : i == 3 ? 1 : 0.5f), b = sy * (i < 2 ? 0.25f : 0.75f);
-    const float c = -(sx * cx + sy * cy);
-    const float t[9] = {a * n + 0.5f * sx, b * n + 0.5f * sy, -(a * cx + b * cy) * n + 0.5f * c, 0, 0, 0, sx, sy, c};
+   which is up to 4 degrees off. The centre is where it has been set, whatever the matrices. Behind the
+   stencil the quadrants overlap by a pixel if it lies in the second half of one, and the last pixels may be missing. */
+static void set_quadrant(const pgx_v_paint* q, int i) {
+    float t[9];
+
+    /* the first one shares its matrix with the other gradients, like in the original library */
+    if (i == 0 && q->numbers != PGX_V_CONE) {
+        pgx_i_copy9(t, identity);
+        gradient_matrix(q, (float)q->grad->size, t);
+    } else
+        quadrant_matrix(q, i, t);
+
     pgx_i_matrix(t);
 }
 
-static void draw_quadrants(const pgx_v_paint* q, void (*part)(void)) {
-    const float cx = q->g[0], cy = q->g[1];
+static void draw_quadrants(const pgx_v_paint* q, bool behind_stencil, void (*part)(void)) {
+    float cx = q->centre.x, cy = q->centre.y;
     const int w = (pgx_v.w + 3) & ~3, h = (pgx_v.h + 3) & ~3;
+    if (behind_stencil) {
+        cx = pgx_i_minf(pgx_i_maxf(cx, 0), (float)w);
+        cy = pgx_i_minf(pgx_i_maxf(cy, 0), (float)h);
+    }
+
     const int x = pgx_i_max(0, (int)cx), y = pgx_i_max(0, (int)cy);
-    const int area[4][4] = {{x, y, w, h}, {0, y, x, h}, {0, 0, x, y}, {x, 0, w, y}};
+    int left = x, upper = y, right = w, lower = h; /* ends of the quadrants */
+    if (behind_stencil) {
+        left = (int)(cx + 0.5f);
+        upper = (int)(cy + 0.5f);
+        right = x + (int)((float)w - cx + 0.5f);
+        lower = y + (int)((float)h - cy + 0.5f);
+    }
+
+    const int area[4][4] = {{x, y, right, lower}, {0, y, left, lower}, {0, 0, left, upper}, {x, 0, right, upper}};
 
     for (int i = 0; i < 4; i++) {
         const int *r = area[i], x0 = pgx_i_max(r[0], g.clip[0]), y0 = pgx_i_max(r[1], g.clip[1]);
@@ -2410,7 +2846,7 @@ static void draw_quadrants(const pgx_v_paint* q, void (*part)(void)) {
         const int old[4] = {g.clip[0], g.clip[1], g.clip[2], g.clip[3]}, now[4] = {x0, y0, x1, y1};
         pgx_i_copy(g.clip, now, sizeof now);
         pgx_i_clip(x0, y0, x1, y1);
-        quadrant_matrix(q, i);
+        set_quadrant(q, i);
         part();
         pgx_i_copy(g.clip, old, sizeof old);
     }
@@ -2428,13 +2864,14 @@ static PGX_RARE void draw_sectors(const pgx_v_paint* q, const float* m) {
 
     const float n = (float)(q->grad->size - 1), o = 0.5f;
     float base[9], inv[9], r = 1;
+    matrix_off();
     paint_matrix(q, m, base);
     if (!inverse(base, inv))
         return;
 
     for (int i = 0; i < 4; i++) { /* corner of the box that is farthest from the centre */
         point p = apply(inv, (float)g.box[i & 1 ? 2 : 0], (float)g.box[i & 2 ? 3 : 1]);
-        r = pgx_i_maxf(r, pgx_i_len(p.x - q->g[0], p.y - q->g[1]));
+        r = pgx_i_maxf(r, pgx_i_len(p.x - q->centre.x, p.y - q->centre.y));
     }
 
     r *= 1.09f;                                /* chords of 45 degrees run inside the circle */
@@ -2442,18 +2879,19 @@ static PGX_RARE void draw_sectors(const pgx_v_paint* q, const float* m) {
     pgx_i_clip(g.box[0], g.box[1], g.box[2], g.box[3]);
     float P[3], Q[3]; /* position from the centre as functions of the pixel */
     for (int j = 0; j < 3; j++) {
-        P[j] = inv[j] - q->g[0] * inv[6 + j];
-        Q[j] = inv[3 + j] - q->g[1] * inv[6 + j];
+        P[j] = inv[j] - q->centre.x * inv[6 + j];
+        Q[j] = inv[3 + j] - q->centre.y * inv[6 + j];
     }
 
-    const point c = apply(base, q->g[0], q->g[1]);
+    const point c = apply(base, q->centre.x, q->centre.y);
     point a = {0, 0};
     /* inner borders a little beside round angles, so that no centre of a pixel lies exactly on one and gets lost */
     /* 0.013; middle of the first triangle */
     float x = 0.99991550f, y = 0.01299963f, co = 0.92387953f, si = 0.38268343f;
     const float s = 0.70710678f; /* turn by 45 degrees */
     for (int i = 0; i <= N; i++) {
-        const point b = i % N ? apply(base, q->g[0] + r * x, q->g[1] + r * y) : apply(base, q->g[0] + r, q->g[1]);
+        const point b =
+            i % N ? apply(base, q->centre.x + r * x, q->centre.y + r * y) : apply(base, q->centre.x + r, q->centre.y);
         if (i) {
             float x0 = pgx_i_minf(c.x, pgx_i_minf(a.x, b.x)), x1 = pgx_i_maxf(c.x, pgx_i_maxf(a.x, b.x)),
                   y0 = pgx_i_minf(c.y, pgx_i_minf(a.y, b.y)), y1 = pgx_i_maxf(c.y, pgx_i_maxf(a.y, b.y));
@@ -2468,7 +2906,7 @@ static PGX_RARE void draw_sectors(const pgx_v_paint* q, const float* m) {
                 }
 
                 pgx_i_matrix(t);
-                POLY(3, PGX_DRAW_TRIANGLE, c.x, c.y, a.x, a.y, b.x, b.y);
+                POLY(3, tiled(PGX_DRAW_TRIANGLE), c.x, c.y, a.x, a.y, b.x, b.y);
             }
 
             const float z = (co - si) * s;
@@ -2489,13 +2927,15 @@ static PGX_RARE void draw_sectors(const pgx_v_paint* q, const float* m) {
 static PGX_RARE void convert(uint8_t rule, const pgx_img_obj_t* mask) {
     program p;
     p.n = 0;
-    const bool done = g.inverting || g.stroking;                   /* the stencil is the coverage already */
-    const bool multiply = mask && done;                            /* by the blend unit */
-    pgx_i_tex s = stencil(mask && pgx_i_dev.vg ? PGX_A8 : PGX_L8); /* only the vector unit's core can write A8 */
+    matrix_off();
+
+    const bool done = g.inverting || g.stroking;               /* the stencil is the coverage already */
+    const bool multiply = mask && done;                        /* by the blend unit */
+    pgx_i_tex s = stencil(mask && PGX_I_VG ? PGX_A8 : PGX_L8); /* only the vector unit's core can write A8 */
     pgx_i_tex_regs(0, &s);
     if (mask) {
         pgx_i_tex t = {(uint32_t)mask->bo.base_phys, mask->format, PGX_TEX_BORDER, mask->w, mask->h, mask->stride};
-        if (t.stride < 0)
+        if (t.stride == -1)
             t.stride = pgx_stride_size(mask->format, mask->sampling_mode, mask->w);
         const float m[9] = {1, 0, -pgx_v.mask_x, 0, 1, -pgx_v.mask_y, 0, 0, 1};
         pgx_i_tex_regs(1, &t);
@@ -2516,7 +2956,7 @@ static PGX_RARE void convert(uint8_t rule, const pgx_img_obj_t* mask) {
 
     if (done)
         pgx_i_tex_regs(3, &s); /* and has to arrive in r, g, b */
-    if (pgx_i_dev.vg) {
+    if (PGX_I_VG) {
         put(&p, LO_READ_XY(3, 1), 0);
         put(&p, LO_IDLE, mask ? HI(0, 0, 0, 0, 0, 0, A_MAD, 1, 0, ZERO, 0) : HI(C_B, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0));
         run_program(&p, mask ? CODE_PRELOAD(1, 0, 0) : 0, 0);
@@ -2544,8 +2984,6 @@ static PGX_RARE void convert(uint8_t rule, const pgx_img_obj_t* mask) {
 }
 
 static uint32_t enter(void) {
-    if (!pgx_v.ready)
-        return pgx_v_error(PGX_VG_ERR_NO_INIT);
     if (!pgx_i.cl)
         return pgx_v_error(PGX_VG_ERR_NO_BOUND_CL);
 
@@ -2564,9 +3002,17 @@ static void leave(void) {
     pgx_i.left = g.left;
 }
 
+/* A shape without texture leaves its blend mode like one that the program has set. It gets written when something is
+   drawn with it. */
+static void leave_mode(void) {
+    pgx_i.left = 0;
+    pgx_i.lost |= PGX_LOST_BLEND;
+    pgx_i.left_blend = PGX_LEFT_BLEND | pgx_v.blend;
+}
+
 /* The original library leaves its program, constants, textures and colour behind. */
 static void leave_drawn(const pgx_v_paint* q, bool direct) {
-    const bool colour = q->type == PGX_VG_PAINT_COLOR || q->plain;
+    const bool colour = q->type == PGX_VG_PAINT_COLOR || pgx_v_plain(q);
     if (pgx_i.keep_state || (direct && colour)) {
         g.left = 0;
         leave();
@@ -2588,16 +3034,24 @@ static void leave_drawn(const pgx_v_paint* q, bool direct) {
 }
 
 /* Is the quad around a turned shape much smaller than the box around it? x, y: its middle, w, h: half its size */
-static PGX_RARE void turned(const float* m, float x, float y, float w, float h) {
+static void turned(const float* m, float x, float y, float w, float h) {
     const float ux = m[0] * w, uy = m[3] * w, vx = m[1] * h, vy = m[4] * h, area = fabsf(ux * vy - uy * vx);
     if (!((fabsf(ux) + fabsf(vx)) * (fabsf(uy) + fabsf(vy)) - area > 100) || area < 1)
         return;
 
-    const float cx = m[0] * x + m[1] * y + m[2], cy = m[3] * x + m[4] * y + m[5], ku = pgx_i_len(vx, vy) / area,
-                kv = pgx_i_len(ux, uy) / area;
-    const float q[8] = {cx - ux - vx, cy - uy - vy, cx + ux - vx, cy + uy - vy,
-                        cx + ux + vx, cy + uy + vy, cx - ux + vx, cy - uy + vy};
-    pgx_i_copy(g.quad, q, sizeof q);
+    const float ku = pgx_i_len(vx, vy) / area, kv = pgx_i_len(ux, uy) / area;
+    if (!g.filled) {
+        const float cx = m[0] * x + m[1] * y + m[2], cy = m[3] * x + m[4] * y + m[5];
+        g.quad[0] = cx - ux - vx;
+        g.quad[1] = cy - uy - vy;
+        g.quad[2] = cx + ux - vx;
+        g.quad[3] = cy + uy - vy;
+        g.quad[4] = cx + ux + vx;
+        g.quad[5] = cy + uy + vy;
+        g.quad[6] = cx - ux + vx;
+        g.quad[7] = cy - uy + vy;
+    }
+
     g.side[0] = ux * ku;
     g.side[1] = uy * ku;
     g.side[2] = vx * kv;
@@ -2605,10 +3059,22 @@ static PGX_RARE void turned(const float* m, float x, float y, float w, float h) 
     g.turned = true;
 }
 
+/* The centre of the fan is always at whole numbers. Without vector unit it counts as a corner like others, whose
+   conversion puts negative ones a 65536th beside. */
+PGX_INLINE void fan_registers(void) {
+    if (PGX_I_VG) {
+        g.fan_x = (uint32_t)(int32_t)g.fan[0] << 16;
+        g.fan_y = (uint32_t)(int32_t)g.fan[1] << 16;
+    } else {
+        g.fan_x = pgx_i_fx(g.fan[0]);
+        g.fan_y = pgx_i_fx(g.fan[1]);
+    }
+}
+
 static void fan_between(const float* box) {
     for (int i = 0; i < 2; i++) {
         const int sum = pgx_i_floor(box[i]) + pgx_i_ceil(box[i + 2]);
-        if (pgx_i_dev.vg)
+        if (PGX_I_VG)
             g.centre[i] = g.fan[i] = (float)(sum / 2);
         else {
             g.centre[i] = 0.5f * (float)sum + 0.5f;
@@ -2616,18 +3082,16 @@ static void fan_between(const float* box) {
         }
     }
 
-    g.fan_x = pgx_i_fx(g.fan[0]);
-    g.fan_y = pgx_i_fx(g.fan[1]);
+    fan_registers();
 }
 
 /* The original library takes the middle of a slightly larger box and cuts it to a whole number. If the middle is a
    whole number, the last bit of the sum decides whether it stays that. */
-static float fan_middle(int low, int high, float scale) {
+static float fan_middle(int low, int high, float pixel) {
     if ((low + high) & 1)
         return (float)((low + high) / 2);
 
-    const float border = 0.5f + (scale > 0.001f && scale != 1 ? 1 / scale : 1), from = (float)low - border,
-                to = (float)high + border;
+    const float border = 0.5f + pixel, from = (float)low - border, to = (float)high + border;
 
     return (float)(int)((from + to) * 0.5f);
 }
@@ -2635,11 +3099,15 @@ static float fan_middle(int low, int high, float scale) {
 /* The mean of the corners of the box, also a little larger. Calculated like this because here as well the last bit can
    decide. */
 static point corner_middle(const float* m, int x0, int y0, int x1, int y1) {
-    if (m[1] == 0 && m[3] == 0)
-        return apply(m, 0.5f * (float)(x0 + x1), 0.5f * (float)(y0 + y1));
-
-    const float dx = 1.5f * pixel_along(row_x(m)), dy = 1.5f * pixel_along(row_y(m));
+    const float pixels = PGX_I_VG ? 1.5f : 4.5f, sy = row_y(m);
+    const float dx = pixels * pixel_along(row_x(m)), dy = sy > 0.001f ? pixels * pixel_along(sy) : 1.5f;
     const float l = (float)x0 - dx, t = (float)y0 - dy, r = (float)x1 + dx, b = (float)y1 + dy;
+    if (m[1] == 0 && m[3] == 0 && affine(m)) { /* the same with less to calculate */
+        const float left = m[0] * l + m[2], right = m[0] * r + m[2], top = m[4] * t + m[5], bottom = m[4] * b + m[5];
+
+        return (point){(left + right + right + left) * 0.25f, (top + top + bottom + bottom) * 0.25f};
+    }
+
     const point p = apply(m, l, t), q = apply(m, r, t), u = apply(m, r, b), v = apply(m, l, b);
 
     return (point){(p.x + q.x + u.x + v.x) * 0.25f, (p.y + q.y + u.y + v.y) * 0.25f};
@@ -2649,12 +3117,14 @@ static point corner_middle(const float* m, int x0, int y0, int x1, int y1) {
    all this is in the coordinates of the path. */
 void pgx_v_aim(const float* box, const float* m) {
     const int x0 = pgx_i_floor(box[0]), y0 = pgx_i_floor(box[1]), x1 = pgx_i_ceil(box[2]), y1 = pgx_i_ceil(box[3]);
-    g.quick = pgx_i_dev.vg && !g.cut && affine(m) && x0 > -REACH && y0 > -REACH && x1 < REACH && y1 < REACH;
+    g.quick = PGX_I_VG && !g.cut && affine(m) && x0 > -REACH && y0 > -REACH && x1 < REACH && y1 < REACH;
 
     if (g.quick) {
-        const bool same_size = m[0] == 1 && m[1] == 0 && m[3] == 0 && m[4] == 1;
-        g.fan[0] = fan_middle(x0, x1, same_size ? 1 : row_x(m));
-        g.fan[1] = fan_middle(y0, y1, same_size ? 1 : row_y(m));
+        const bool same_size = only_moves(m);
+        g.along[0] = same_size ? 1 : pixel_along(row_x(m));
+        g.along[1] = same_size ? 1 : pixel_along(row_y(m));
+        g.fan[0] = fan_middle(x0, x1, g.along[0]);
+        g.fan[1] = fan_middle(y0, y1, g.along[1]);
     } else if (g.cut) {
         point low = {g.guard[2], g.guard[3]}, high = {g.guard[0], g.guard[1]};
         for (int i = 0; i < 4; i++) {
@@ -2674,80 +3144,20 @@ void pgx_v_aim(const float* box, const float* m) {
         g.fan[1] = (float)(int)g.centre[1];
     }
 
-    g.fan_x = pgx_i_fx(g.fan[0]);
-    g.fan_y = pgx_i_fx(g.fan[1]);
+    fan_registers();
 }
 
-/* Pixels that a box in the coordinates of m can touch, inside clip rectangle, target and stencil */
-static bool visible(const float* box, const float* m, float grow) {
-    float b[4] = {box[0] - grow, box[1] - grow, box[2] + grow, box[3] + grow};
-    if (!(b[0] <= b[2]) || !(b[1] <= b[3]))
-        return false;
-
-    float r[4]; /* after the matrix */
-    g.turned = g.framed = g.flattened = false;
-    if (affine(m)) {
-        const float w = 0.5f * (b[2] - b[0]), h = 0.5f * (b[3] - b[1]), x = b[0] + w, y = b[1] + h;
-        if (m[1] != 0 || m[3] != 0) {
-            g.flattened = pgx_v_box_misses(m);
-            if (!g.lines)
-                turned(m, x, y, w, h);
-        } else {
-            g.flattened = fabsf(m[0]) <= 0.001f || fabsf(m[4]) <= 0.001f;
-        }
-
-        const float cx = m[0] * x + m[1] * y + m[2], cy = m[3] * x + m[4] * y + m[5],
-                    ex = fabsf(m[0]) * w + fabsf(m[1]) * h, ey = fabsf(m[3]) * w + fabsf(m[4]) * h;
-        r[0] = cx - ex;
-        r[1] = cy - ey;
-        r[2] = cx + ex;
-        r[3] = cy + ey;
-    } else {
-        extent e = {{1e30f, 1e30f, -1e30f, -1e30f}, 0, 0, 0};
-        for (int i = 0; i < 4; i++) {
-            const point p = apply(m, b[i & 1 ? 2 : 0], b[i & 2 ? 3 : 1]);
-            extend(&e, p.x, p.y);
-        }
-
-        copy_box(r, e.box);
-    }
-
-    if (!(r[0] >= -1e9f && r[1] >= -1e9f && r[2] <= 1e9f && r[3] <= 1e9f)) {
-        if (m[0] != 0 || m[1] != 0 || m[3] != 0 || m[4] != 0) /* otherwise all of it is one point */
-            pgx_v_error(PGX_VG_ERR_COORDS_OUT_OF_RANGE);
-
-        return false;
-    }
-
-    static const int everything[4] = {0, 0, 32767, 32767};
-    const int* clip = g.unclipped ? everything : pgx_i.clip;
-    int w = pgx_i_min(pgx_i_min(clip[2], pgx_i.tex[0].w), pgx_v.w),
-        h = pgx_i_min(pgx_i_min(clip[3], pgx_i.tex[0].h), pgx_v.h);
-    g.clip[0] = clip[0];
-    g.clip[1] = clip[1];
-    g.clip[2] = w;
-    g.clip[3] = h;
-    g.box[0] = pgx_i_max(clip[0], pgx_i_floor(r[0]) - 1);
-    g.box[1] = pgx_i_max(clip[1], pgx_i_floor(r[1]) - 1);
-    g.box[2] = pgx_i_min(w, pgx_i_ceil(r[2]) + 1);
-    g.box[3] = pgx_i_min(h, pgx_i_ceil(r[3]) + 1);
-    if (g.box[0] >= g.box[2] || g.box[1] >= g.box[3])
-        return false;
-
-    if (w != pgx_i.clip[2] || h != pgx_i.clip[3] || g.unclipped) {
-        pgx_i_clip(g.clip[0], g.clip[1], w, h);
-        g.lost |= PGX_LOST_CLIP;
-    }
-
-    /* The limits of the original library, unless the target is too large for them */
+/* For visible(): r is the box of a shape that is not inside the target as a whole. Does it have to be cut? */
+static PGX_RARE void reach_out(const float* r) {
+    /* The original library draws whatever lies between -512 and 1536 as it is and refuses the rest, unless the target
+       is too large for these limits. Shapes without stencil only get here within the range of the numbers. */
     const bool same = g.box[2] < 1526 && g.box[3] < 1526;
-    const float least = same ? -506.5f : -GUARD, most = same ? 1530.5f : GUARD;
+    const float guard = g.shape ? DIRECT + 1 : GUARD, least = same && !g.shape ? -512 : -guard,
+                most = same && !g.shape ? 1536 : guard;
     g.cut = !cutter.matrix && (r[0] < least || r[1] < least || r[2] > most || r[3] > most);
     if (g.lines && !g.cut) /* the GPU does the rest */
-        g.inside = g.near = true;
+        g.near = true;
     else {
-        g.inside =
-            r[0] >= (float)g.box[0] && r[1] >= (float)g.box[1] && r[2] <= (float)g.box[2] && r[3] <= (float)g.box[3];
         g.near = g.inside
                  || (!g.cut
                      && (r[2] - r[0]) * (r[3] - r[1])
@@ -2763,16 +3173,107 @@ static bool visible(const float* box, const float* m, float grow) {
             }
         }
     }
+}
+
+/* The second half of visible(), when the box after the matrix is known: the pixels that it can touch inside the clip
+   rectangle, target and stencil */
+static bool in_view(const float* box, const float* m, float left, float top, float right, float bottom) {
+    if (!(left >= -1e9f && top >= -1e9f && right <= 1e9f && bottom <= 1e9f)) {
+        if (m[0] != 0 || m[1] != 0 || m[3] != 0 || m[4] != 0) /* otherwise all of it is one point */
+            pgx_v_error(PGX_VG_ERR_COORDS_OUT_OF_RANGE);
+
+        return false;
+    }
+
+    static const int everything[4] = {0, 0, 32767, 32767};
+    const int* clip = g.unclipped ? everything : pgx_i.clip;
+    const int w = pgx_i_min(clip[2], pgx_i.tex[0].w), h = pgx_i_min(clip[3], pgx_i.tex[0].h);
+    g.clip[0] = clip[0];
+    g.clip[1] = clip[1];
+    g.clip[2] = w;
+    g.clip[3] = h;
+    const int x0 = pgx_i_floor(left), y0 = pgx_i_floor(top), x1 = pgx_i_ceil(right), y1 = pgx_i_ceil(bottom);
+    g.box[0] = pgx_i_max(clip[0], x0 - 1);
+    g.box[1] = pgx_i_max(clip[1], y0 - 1);
+    g.box[2] = pgx_i_min(w, x1 + 1);
+    g.box[3] = pgx_i_min(h, y1 + 1);
+    if (g.box[0] >= g.box[2] || g.box[1] >= g.box[3]) {
+        if (!g.anyway)
+            return false;
+        pgx_i_copy(g.box, g.clip, sizeof g.box);
+    }
+
+    if (w != pgx_i.clip[2] || h != pgx_i.clip[3] || g.unclipped) {
+        pgx_i_clip(g.clip[0], g.clip[1], w, h);
+        g.lost |= PGX_LOST_CLIP;
+    }
+
+    g.inside = x0 >= g.box[0] && y0 >= g.box[1] && x1 <= g.box[2] && y1 <= g.box[3];
+    g.cut = false;
+    g.near = true;
+    if (!g.inside || g.box[2] > (int)GUARD || g.box[3] > (int)GUARD)
+        reach_out((const float[4]){left, top, right, bottom});
 
     if (g.cut || !g.fanless)
         pgx_v_aim(box, m);
     else
-        g.quick = pgx_i_dev.vg && affine(m) && box[0] > -REACH && box[1] > -REACH && box[2] < REACH && box[3] < REACH;
+        g.quick = PGX_I_VG && affine(m) && box[0] > -REACH && box[1] > -REACH && box[2] < REACH && box[3] < REACH;
     g.aa = pgx_v.quality & PGX_VG_QUALITY_NON_AA ? 0 : PGX_AA_ALL;
     int f = pgx_v.quality & 3;
     g.tol = f == PGX_VG_QUALITY_FASTER ? 0.25f : f == PGX_VG_QUALITY_MAXIMUM ? 0.05f : 0.1f;
 
     return true;
+}
+
+static bool visible(const float* box, const float* m, float grow) {
+    const float b[4] = {box[0] - grow, box[1] - grow, box[2] + grow, box[3] + grow};
+    if (!(b[0] <= b[2]) || !(b[1] <= b[3]))
+        return false;
+
+    g.turned = g.framed = g.flattened = false;
+    if (only_moves(m) && affine(m))
+        return in_view(box, m, b[0] + m[2], b[1] + m[5], b[2] + m[2], b[3] + m[5]);
+
+    float r[4]; /* after the matrix */
+    if (affine(m)) {
+        const float w = 0.5f * (b[2] - b[0]), h = 0.5f * (b[3] - b[1]), x = b[0] + w, y = b[1] + h;
+        if (m[1] != 0 || m[3] != 0) {
+            g.flattened = pgx_v_box_misses(m);
+            if (!g.lines && !g.outlined)
+                turned(m, x, y, w, h);
+        } else {
+            g.flattened = fabsf(m[0]) <= 0.001f || fabsf(m[4]) <= 0.001f;
+        }
+
+        const float cx = m[0] * x + m[1] * y + m[2], cy = m[3] * x + m[4] * y + m[5],
+                    ex = fabsf(m[0]) * w + fabsf(m[1]) * h, ey = fabsf(m[3]) * w + fabsf(m[4]) * h;
+        r[0] = cx - ex;
+        r[1] = cy - ey;
+        r[2] = cx + ex;
+        r[3] = cy + ey;
+    } else {
+        extent e = {{1e30f, 1e30f, -1e30f, -1e30f}, 0, 0, 0};
+        bool behind = false; /* then the shape is not between the corners of its box */
+        for (int i = 0; i < 4; i++) {
+            const float x = b[i & 1 ? 2 : 0], y = b[i & 2 ? 3 : 1];
+            const point p = apply(m, x, y);
+            extend(&e, p.x, p.y);
+            behind |= !(m[6] * x + m[7] * y + m[8] > 0);
+        }
+
+        copy_box(r, e.box);
+        if (g.shape && (behind || !(r[0] > -DIRECT && r[1] > -DIRECT && r[2] < DIRECT && r[3] < DIRECT))) {
+            r[0] = r[1] = -GUARD;
+            r[2] = (float)pgx_i.tex[0].w + GUARD;
+            r[3] = (float)pgx_i.tex[0].h + GUARD;
+        }
+    }
+
+    return in_view(box, m, r[0], r[1], r[2], r[3]);
+}
+
+PGX_INLINE bool lacks_gradient(const pgx_v_paint* q) {
+    return q && !q->grad && q->type != PGX_VG_PAINT_COLOR && q->type != PGX_VG_PAINT_TEXTURE && !pgx_v_plain(q);
 }
 
 static bool ready_paint(const pgx_v_paint* q) {
@@ -2781,7 +3282,7 @@ static bool ready_paint(const pgx_v_paint* q) {
         return false;
     }
 
-    if (q->plain) {
+    if (pgx_v_plain(q)) {
         pgx_v_error(PGX_VG_ERR_NO_RADIAL_ENABLED);
         g.reported = (pgx_v_paint*)q;
         return true;
@@ -2794,52 +3295,199 @@ static bool ready_paint(const pgx_v_paint* q) {
         return false;
     }
 
-    const bool lookups = q->type == PGX_VG_PAINT_GRAD_RADIAL && !pgx_i_dev.radial;
+    const bool lookups = q->type == PGX_VG_PAINT_GRAD_RADIAL && !PGX_I_RADIAL;
 
     return table(q->grad, lookups) && (!lookups || distances());
 }
 
 static const pgx_word stencil_colour = {0x000c0182u, 0x90280011u}; /* TEX3[pixel] = DRAW_COLOR */
 
-static PGX_RARE void frame_like_original(const float* box, const float* m) {
-    const float rest = pgx_i_dev.vg ? 0.5f : 0, part = 1.5f - rest;
-    const float dx = rest + part * pixel_along(row_x(m)), dy = rest + part * pixel_along(row_y(m));
-    const float x0 = (float)pgx_i_floor(box[0]) - dx, y0 = (float)pgx_i_floor(box[1]) - dy,
-                x1 = (float)pgx_i_ceil(box[2]) + dx, y1 = (float)pgx_i_ceil(box[3]) + dy;
+static void take_frame(float x0, float y0, float x1, float y1, const float* m) {
     const point a = apply(m, x0, y0), b = apply(m, x1, y0), c = apply(m, x1, y1), d = apply(m, x0, y1);
-    const float v[8] = {a.x, a.y, b.x, b.y, c.x, c.y, d.x, d.y};
 
-    pgx_i_copy(g.quad, v, sizeof v);
+    g.quad[0] = a.x;
+    g.quad[1] = a.y;
+    g.quad[2] = b.x;
+    g.quad[3] = b.y;
+    g.quad[4] = c.x;
+    g.quad[5] = c.y;
+    g.quad[6] = d.x;
+    g.quad[7] = d.y;
+    g.frame[0] = x0;
+    g.frame[1] = y0;
+    g.frame[2] = x1;
+    g.frame[3] = y1;
     g.turned = false;
     g.framed = true;
+}
 
-    /* The stencil will be cleared nowhere else. */
+/* the pixels whose centres lie inside */
+static void take_pixels(const float* r) {
+    g.box[0] = pgx_i_max(g.clip[0], pgx_i_ceil(r[0] - 0.5f));
+    g.box[1] = pgx_i_max(g.clip[1], pgx_i_ceil(r[1] - 0.5f));
+    g.box[2] = pgx_i_min(g.clip[2], pgx_i_ceil(r[2] - 0.5f));
+    g.box[3] = pgx_i_min(g.clip[3], pgx_i_ceil(r[3] - 0.5f));
+}
+
+static PGX_RARE bool within_guard(const float* quad) {
+    for (int i = 0; i < 8; i++)
+        if (!(fabsf(quad[i]) < GUARD))
+            return false;
+
+    return true;
+}
+
+static PGX_RARE bool box_within_guard(const float* box, const float* m) {
+    const point a = apply(m, box[0], box[1]), b = apply(m, box[2], box[1]), c = apply(m, box[2], box[3]),
+                d = apply(m, box[0], box[3]);
+
+    return within_guard((const float[8]){a.x, a.y, b.x, b.y, c.x, c.y, d.x, d.y});
+}
+
+/* Fills are painted through the frame of the original library: the box in whole units of the path and 1.5 pixels around
+   it. That shows where a path leaves its box. */
+static void frame_of_fill(const float* box, const float* m) {
+    const float rest = PGX_I_VG ? 0.5f : 0, part = 1.5f - rest;
+    const bool known = g.quick && !g.fanless; /* from pgx_v_aim() */
+    const float dx = rest + part * (known ? g.along[0] : pixel_along(row_x(m))),
+                dy = rest + part * (known ? g.along[1] : pixel_along(row_y(m)));
+    const float x0 = (float)pgx_i_floor(box[0]) - dx, y0 = (float)pgx_i_floor(box[1]) - dy,
+                x1 = (float)pgx_i_ceil(box[2]) + dx, y1 = (float)pgx_i_ceil(box[3]) + dy;
+
+    if (g.flattened || m[1] != 0 || m[3] != 0) {
+        const bool slim = g.turned;
+        take_frame(x0, y0, x1, y1, m);
+        g.turned = slim; /* the stencil is cleared only around the quad */
+        if (!slim && !g.flattened) {
+            extent e = {{1e30f, 1e30f, -1e30f, -1e30f}, 0, 0, 0};
+            for (int i = 0; i < 4; i++)
+                extend(&e, g.quad[2 * i], g.quad[2 * i + 1]);
+
+            take_pixels(e.box);
+        }
+
+        return;
+    }
+
+    const float ax = m[0] * x0 + m[2], bx = m[0] * x1 + m[2], ay = m[4] * y0 + m[5], by = m[4] * y1 + m[5];
+    take_pixels((const float[4]){pgx_i_minf(ax, bx), pgx_i_minf(ay, by), pgx_i_maxf(ax, bx), pgx_i_maxf(ay, by)});
+}
+
+/* for boxes that the matrix makes flat: the stencil will be cleared nowhere else */
+static PGX_RARE void only_in_box(void) {
     pgx_i_copy(g.clip, g.box, sizeof g.clip);
     pgx_i_clip(g.clip[0], g.clip[1], g.clip[2], g.clip[3]);
     g.lost |= PGX_LOST_CLIP;
 }
 
+/* The stencil has to be as large as the whole target, also where only a part of it is drawn to. */
+PGX_INLINE bool stencil_fits(void) {
+    return pgx_v.ready && pgx_i.tex[0].w <= pgx_v.fit_w && pgx_i.tex[0].h <= pgx_v.fit_h;
+}
+
+static PGX_RARE uint32_t no_stencil(void) {
+    return pgx_v_error(pgx_v.ready ? PGX_VG_ERR_INVALID_STENCIL_SIZE : PGX_VG_ERR_BAD_BUFFER);
+}
+
+static PGX_THREAD_LOCAL bool unseen; /* a path so far beside the target that errors of the paint are not reported */
+
+static bool beside_target(const float* box, const float* m, uint8_t rule, float width);
+
+/* A fill that is certainly outside of the clip rectangle and has no other effect. It saves taking over the state of the
+   GPU and giving it back. */
+PGX_INLINE bool fills_nowhere(const float* box, const float* m, const pgx_v_paint* q) {
+    if (!pgx_i.cl || pgx_i.temp_clip || pgx_v_masks() || !q || pgx_v_plain(q) || pgx_i.lost & PGX_LOST_CLIP
+        || cutter.matrix || m[1] != 0 || m[3] != 0 || !affine(m))
+        return false;
+
+    const float ax = m[0] * box[0] + m[2], bx = m[0] * box[2] + m[2], ay = m[4] * box[1] + m[5],
+                by = m[4] * box[3] + m[5];
+    const float left = (float)pgx_i.clip[0] - 4, top = (float)pgx_i.clip[1] - 4, right = (float)pgx_i.clip[2] + 4,
+                bottom = (float)pgx_i.clip[3] + 4;
+    if (!((ax < left && bx < left) || (ay < top && by < top) || (ax > right && bx > right)
+          || (ay > bottom && by > bottom)))
+        return false;
+
+    return fabsf(ax) <= 1e6f && fabsf(bx) <= 1e6f && fabsf(ay) <= 1e6f && fabsf(by) <= 1e6f;
+}
+
+static void screen_box(const float* box, const float* m, uint8_t rule, float width, float* r);
+
+/* The frame of a fill reaches a little further than its box, see frame_of_fill(). */
+static PGX_RARE bool fill_at_border(const float* box, const float* m) {
+    if (cutter.matrix || !affine(m))
+        return false;
+
+    float r[4];
+    screen_box(box, m, PGX_VG_FILL_NON_ZERO, 0, r);
+    if (r[2] <= (float)pgx_i.clip[0] || r[3] <= (float)pgx_i.clip[1]
+        || r[0] >= (float)pgx_i_min(pgx_i.clip[2], pgx_i.tex[0].w)
+        || r[1] >= (float)pgx_i_min(pgx_i.clip[3], pgx_i.tex[0].h))
+        return false;
+
+    const float whole[4] = {(float)pgx_i_floor(box[0]), (float)pgx_i_floor(box[1]), (float)pgx_i_ceil(box[2]),
+                            (float)pgx_i_ceil(box[3])};
+
+    return visible(whole, m, 1.5f * pixel_along(pgx_i_minf(row_x(m), row_y(m))));
+}
+
+bool pgx_v_fills_nowhere(const float* box, const float* m, const pgx_v_paint* q) {
+    return fills_nowhere(box, m, q) && stencil_fits();
+}
+
+/* of a line, where pgx_v_begin() gets the frame, which the width already is part of */
+static PGX_THREAD_LOCAL const float* line_box;
+
 bool pgx_v_begin(const float* box, const float* m, float grow, const pgx_v_paint* q, uint8_t rule) {
+    if (rule != PGX_VG_STROKE && fills_nowhere(box, m, q) && stencil_fits())
+        return false;
+
+    return pgx_v_begin_seen(box, m, grow, q, rule);
+}
+
+bool pgx_v_begin_seen(const float* box, const float* m, float grow, const pgx_v_paint* q, uint8_t rule) {
     if (enter())
         return false;
-    if (!visible(box, m, grow) || !ready_paint(q)) {
+    if (!stencil_fits()) {
+        no_stencil();
         leave();
         return false;
     }
 
-    if (pgx_v.masking && !pgx_v.mask) {
-        pgx_v_error(PGX_VG_ERR_INVALID_MASKING_OBJ);
+    /* whatever needs the stencil ends it, like in the original library */
+    const float* place = line_box ? line_box : box;
+    if (pgx_i.temp_clip && !beside_target(place, m, rule, pgx_v.width))
+        pgx_set_clip_pop();
+
+    if (pgx_v_masks() && !pgx_v.mask) {
+        if (!beside_target(place, m, rule, pgx_v.width))
+            pgx_v_error(PGX_VG_ERR_INVALID_MASKING_OBJ);
         leave();
         return false;
     }
 
+    /* errors of the paint are reported even if the clip hides everything, but not for a path beside the target */
+    const bool reframed = !cutter.matrix && affine(m);
+    g.outlined = reframed && rule == PGX_VG_STROKE;
+    g.filled = reframed;
+    if ((q && pgx_v_plain(q) && !unseen && !ready_paint(q))
+        || (!visible(box, m, grow) && (rule == PGX_VG_STROKE || !fill_at_border(box, m)))
+        || (lacks_gradient(q) && beside_target(place, m, rule, pgx_v.width)) || !ready_paint(q)) {
+        g.outlined = g.filled = false;
+        leave();
+        return false;
+    }
+
+    g.outlined = g.filled = false;
     if (q->type == PGX_VG_PAINT_GRAD_CONICAL && q->exact)
         g.turned = false; /* its triangles cover the box */
     /* The programs for the stencil in one piece. The first one writes the colour through a texture unit of its own, so
        that unit 3 does not have to change; the others follow in start_adding(). */
     /* r1 + r3, r1 - r3 */
-    static const pgx_word with_unit[3] = {
-        {LO_OUT | 2 << 7, HI_END | 0x10280011u}, {0x080c0182u, 0x8a9f5a24u}, {0x080c0182u, 0x8a9f5a34u}};
+    static const pgx_word with_unit[4] = {{LO_OUT | 2 << 7, HI_END | 0x10280011u},
+                                          {0x080c0182u, 0x8a9f5a24u},
+                                          {0x080c0182u, 0x8a9f5a34u},
+                                          COLOUR_BY_COVERAGE}; /* pgx_v_end() will need it */
     /* colour in texture 3; r1 + C3, r1 - C3 */
     static const pgx_word without[4] = {{LO_OUT | 1 << 7, HI_END | 0x10280011u},
                                         {0x000c0182u, 0x90280011u},
@@ -2848,20 +3496,31 @@ bool pgx_v_begin(const float* box, const float* m, float grow, const pgx_v_paint
     const uint32_t base = (uint32_t)pgx_v.stencil.base_phys;
     bind_stencil(PGX_L8);
     pgx_i_set(PGX_REG_MATMULT, PGX_MATMULT_TRANSLATE); /* nothing here has a texture: 24 cycles less per primitive */
-    g.words = pgx_i_dev.vg ? pgx_i_program(with_unit, 3) : pgx_i_program(without, 4);
-    g.stroking = rule == PGX_VG_STROKE;
-    if (g.stroking && affine(m) && !g.cut) { /* strokes end where the original library ends them */
-        const float x0 = box[0] - grow, y0 = box[1] - grow, x1 = box[2] + grow, y1 = box[3] + grow;
-        const point a = apply(m, x0, y0), b = apply(m, x1, y0), c = apply(m, x1, y1), d = apply(m, x0, y1);
-        const float v[8] = {a.x, a.y, b.x, b.y, c.x, c.y, d.x, d.y};
-        pgx_i_copy(g.quad, v, sizeof v);
-        g.turned = false;
-        g.framed = true;
-    } else if (g.flattened && !g.stroking && !g.cut && !cutter.matrix) {
-        frame_like_original(box, m);
+    if (!PGX_I_VG)
+        g.words = pgx_i_program(without, 4);
+    else if (q->type != PGX_VG_PAINT_COLOR)
+        g.words = pgx_i_program(with_unit, 3);
+    else {
+        g.words = pgx_i_program(with_unit, 4);
+        pgx_i.imem_last = g.words + 3; /* where to look first */
     }
 
-    g.inverting = !pgx_i_dev.vg && rule == PGX_VG_FILL_EVEN_ODD;
+    g.stroking = rule == PGX_VG_STROKE;
+    if (g.stroking && affine(m)) { /* strokes end where the original library ends them */
+        const float x0 = box[0] - grow, y0 = box[1] - grow, x1 = box[2] + grow, y1 = box[3] + grow;
+        take_frame(x0, y0, x1, y1, m);
+        g.framed = !g.cut || within_guard(g.quad);
+    } else if (!g.stroking && !cutter.matrix && affine(m) && (!g.cut || box_within_guard(box, m))) {
+        frame_of_fill(box, m);
+        if (g.box[0] >= g.box[2] || g.box[1] >= g.box[3]) {
+            leave();
+            return false;
+        }
+        if (g.flattened)
+            only_in_box();
+    }
+
+    g.inverting = !PGX_I_VG && rule == PGX_VG_FILL_EVEN_ODD;
     if (base & 3) {
         pgx_i_code(CODE(pgx_i_program(&stencil_colour, 1)));
         pgx_i_set(PGX_REG_ROP, 1);
@@ -2871,35 +3530,41 @@ bool pgx_v_begin(const float* box, const float* m, float grow, const pgx_v_paint
     }
 
     /* four bytes at once, as the GPU fills one pixel per cycle whatever its size */
-    const bool clip = g.turned || g.clip[0] > 0;
-    const uint32_t unit = pgx_i_dev.vg ? 2 : 1;
-    if (clip)
-        pgx_i_clip(0, 0, pgx_v.w / 4, pgx_v.h);
-    uint32_t* w = pgx_i_room(20);
+    const bool clip = g.turned || g.clip[0] > 0, vector_unit = PGX_I_VG;
+    const uint32_t ready = CODE(g.words);
+    uint32_t* w = pgx_i_room(24);
     if (!w) {
         leave();
         return false;
     }
 
-    if (unit == 2) {
-        pgx_i_keep(&w, PGX_REG_TEX_BASE(2), base);
-        pgx_i_keep(&w, PGX_REG_TEX_BASE(2) + 4, (uint32_t)PGX_RGBA8888 << 24 | (uint32_t)pgx_v.w);
-        pgx_i_keep(&w, PGX_REG_TEX_BASE(2) + 8, pgx_i_yx(pgx_v.w / 4, pgx_v.h));
-    } else {
-        pgx_i_keep(&w, PGX_REG_TEX_BASE(1), base);
-        pgx_i_keep(&w, PGX_REG_TEX_BASE(1) + 4, (uint32_t)PGX_RGBA8888 << 24 | (uint32_t)pgx_v.w);
-        pgx_i_keep(&w, PGX_REG_TEX_BASE(1) + 8, pgx_i_yx(pgx_v.w / 4, pgx_v.h));
+    uint32_t textures = pgx_i.known[PGX_REG_TEX_BASE(0) / 128], others = pgx_i.known[PGX_REG_CLIPMIN / 128],
+             programs = pgx_i.known[PGX_REG_ROP / 128];
+    if (clip) {
+        pgx_i_keep_in(&others, &w, PGX_REG_CLIPMIN, 0);
+        pgx_i_keep_in(&others, &w, PGX_REG_CLIPMAX, pgx_i_yx(pgx_v.w / 4, pgx_v.h));
     }
 
-    pgx_i_keep(&w, PGX_REG_ROP, 1);
-    pgx_i_keep(&w, PGX_REG_DRAW_COLOR, g.inverting || g.stroking ? 0 : 0x80808080u);
-    pgx_i_keep(&w, PGX_REG_CODEPTR, CODE(g.words));
-    if (unit == 2)
-        pgx_i_keep(&w, PGX_REG_CODEPTR2, CODE(g.words));
+    if (vector_unit) {
+        pgx_i_keep_in(&textures, &w, PGX_REG_TEX_BASE(2), base);
+        pgx_i_keep_in(&textures, &w, PGX_REG_TEX_BASE(2) + 4, (uint32_t)PGX_RGBA8888 << 24 | (uint32_t)pgx_v.w);
+        pgx_i_keep_in(&textures, &w, PGX_REG_TEX_BASE(2) + 8, pgx_i_yx(pgx_v.w / 4, pgx_v.h));
+    } else {
+        pgx_i_keep_in(&textures, &w, PGX_REG_TEX_BASE(1), base);
+        pgx_i_keep_in(&textures, &w, PGX_REG_TEX_BASE(1) + 4, (uint32_t)PGX_RGBA8888 << 24 | (uint32_t)pgx_v.w);
+        pgx_i_keep_in(&textures, &w, PGX_REG_TEX_BASE(1) + 8, pgx_i_yx(pgx_v.w / 4, pgx_v.h));
+    }
+
+    pgx_i_keep_in(&programs, &w, PGX_REG_ROP, 1);
+    pgx_i_keep_in(&others, &w, PGX_REG_DRAW_COLOR, g.inverting || g.stroking ? 0 : 0x80808080u);
+    pgx_i_keep_code_in(&others, &programs, &w, ready);
+    pgx_i.known[PGX_REG_TEX_BASE(0) / 128] = textures;
+    pgx_i.known[PGX_REG_CLIPMIN / 128] = others;
+    pgx_i.known[PGX_REG_ROP / 128] = programs;
     pgx_i_end(w);
     /* the centres of the four are up to 1.5 pixels away from each of them */
     if (g.turned)
-        fill_quad_around(3.2f, 0.25f);
+        fill_quad_around(g.framed ? 1.7f : 3.2f, 0.25f);
     else
         fill_box(g.box[0] / 4, g.box[1], (g.box[2] + 3) / 4, g.box[3], 0);
     if (clip)
@@ -2925,6 +3590,10 @@ static void matrix_off(void) {
     g.matrix_on = false;
 }
 
+PGX_RARE void pgx_v_frame_is_apart(void) {
+    matrix_off();
+}
+
 /* programs that add to the stencil: r1 = stencil, r3 = coverage */
 static void start_adding(void) {
     matrix_off();
@@ -2937,7 +3606,7 @@ static void start_adding(void) {
         pgx_i_set(PGX_REG_DRAW_COLOR, 0xffffffffu);
         pgx_i_set(PGX_REG_ROP, PGX_BF_INVDESTCOLOR); /* and smoothed edges mix the old value with the inverted one */
         pgx_i_set(PGX_REG_CODEPTR, g.step[0]);
-    } else if (pgx_i_dev.vg) {
+    } else if (PGX_I_VG) {
         uint32_t c = CODE_PRELOAD(3, 1, 1);
         g.step[0] = c | CODE(g.words + 1);
         g.step[1] = c | CODE(g.words + 2);
@@ -2947,8 +3616,10 @@ static void start_adding(void) {
 
         pgx_i_put(&w, PGX_REG_FAN_X, g.fan_x);
         pgx_i_put(&w, PGX_REG_FAN_Y, g.fan_y);
-        pgx_i_keep(&w, PGX_REG_CODEPTR, g.step[0]);
-        pgx_i_keep(&w, PGX_REG_CODEPTR2, g.step[1]);
+        pgx_i_put(&w, PGX_REG_CODEPTR, g.step[0]); /* always another one than before */
+        pgx_i_put(&w, PGX_REG_CODEPTR2, g.step[1]);
+        pgx_i_note(PGX_REG_CODEPTR, g.step[0]);
+        pgx_i_note(PGX_REG_CODEPTR2, g.step[1]);
         pgx_i_keep(&w, PGX_REG_ROP, 0x00010001u);
         pgx_i_end(w);
     } else {
@@ -2961,7 +3632,7 @@ static void start_adding(void) {
 }
 
 static void vertex_matrix(const float* m) {
-    if (same9(m, identity))
+    if (only_moves(m) && !((pgx_i_bits(m[2]) | pgx_i_bits(m[5])) << 1) && affine(m))
         return; /* as it is after vg_init() */
 
     uint32_t* w = pgx_i_room(14);
@@ -2980,8 +3651,8 @@ static void vertex_matrix(const float* m) {
 }
 
 void pgx_v_add_fill(const pgx_v_shape* s, const float* m) {
-    static const sink k = {fill_move, fill_line,  fill_quad,    fill_cubic, fill_close,
-                           fill_line, fill_close, fill_nowhere, 0,          0};
+    static const sink k = {fill_move,  fill_line,    fill_quad, fill_cubic, fill_close, fill_line,
+                           fill_close, fill_nowhere, 0,         0,          0,          fill_flat_arc};
     take_matrix(m);
 
     if (g.cut) { /* the fan is in the middle of what is left */
@@ -3004,8 +3675,10 @@ void pgx_v_add_fill(const pgx_v_shape* s, const float* m) {
         const float size[2] = {(float)pgx_i.tex[0].w, (float)pgx_i.tex[0].h};
         for (int i = 0; i < 2; i++) {
             const float kept_inside = pgx_i_maxf(0, pgx_i_minf(size[i], g.fan[i]));
-            if (kept_inside != g.fan[i])
-                g.centre[i] = g.fan[i] = kept_inside;
+            if (kept_inside != g.fan[i]) {
+                g.fan[i] = kept_inside;
+                g.centre[i] = kept_inside + 0.5f;
+            }
         }
     }
 
@@ -3014,7 +3687,8 @@ void pgx_v_add_fill(const pgx_v_shape* s, const float* m) {
     if (!walk(s, &k))
         pgx_v_error(PGX_VG_ERR_INVALID_VERTEX_DATA);
     fill_close();
-    matrix_off();
+    if (!g.framed) /* otherwise pgx_v_end() needs it */
+        matrix_off();
 }
 
 /* Keys in the blend mode. False: nothing is left to paint. */
@@ -3040,19 +3714,53 @@ static PGX_RARE bool keys_behind_stencil(painting* p, uint8_t rule, int how) {
     return true;
 }
 
+/* The registers for the most frequent case in one piece: a colour, the coverage is in the alpha of texture 3 */
+static void paint_colour(const painting* q) {
+    static const pgx_word word = COLOUR_BY_COVERAGE;
+    const uint32_t code = CODE_PRELOAD(3, 1, 1) | CODE(pgx_i_program(&word, 1));
+    uint32_t* w = pgx_i_room(16);
+    if (!w)
+        return;
+
+    uint32_t constant = pgx_i.known[PGX_REG_CONST(0) / 128], others = pgx_i.known[PGX_REG_DRAW_COLOR / 128],
+             programs = pgx_i.known[PGX_REG_ROP / 128];
+    pgx_i_keep_in(&constant, &w, PGX_REG_CONST(0), 0);
+    pgx_i_keep_in(&constant, &w, PGX_REG_CONST(1), q->color);
+    if (!PGX_I_VG) {
+        pgx_i_keep_in(&constant, &w, PGX_REG_CONST(2), 0x80808080u);
+        pgx_i_keep_in(&constant, &w, PGX_REG_CONST(3), 0x20202020u);
+    }
+
+    pgx_i_keep_in(&others, &w, PGX_REG_DRAW_COLOR, q->fill);
+    pgx_i_keep_in(&programs, &w, PGX_REG_ROP, q->rop);
+    pgx_i_keep_code_in(&others, &programs, &w, code);
+    pgx_i.known[PGX_REG_CONST(0) / 128] = constant;
+    pgx_i.known[PGX_REG_DRAW_COLOR / 128] = others;
+    pgx_i.known[PGX_REG_ROP / 128] = programs;
+    pgx_i_end(w);
+}
+
 void pgx_v_end(uint8_t rule, const pgx_v_paint* q, const float* m, float alpha) {
     painting p;
-    int how = pgx_i_dev.vg ? 1 : 2;
+    int how = PGX_I_VG ? 1 : 2;
     uint32_t format = PGX_L8;
+    if (g.matrix_on && !same9(g.m, geometry(m)))
+        matrix_off();
+    if (gave_up) {
+        matrix_off();
+        leave();
+        return;
+    }
+
     if (g.inverting || g.stroking) {
         how = 1;
         format = PGX_A8;
     }
 
-    if (pgx_i_dev.vg && !g.stroking)
+    if (PGX_I_VG && !g.stroking)
         format = rule == PGX_VG_FILL_EVEN_ODD ? PGX_COV_EVENODD : PGX_COV_NONZERO;
     bind_stencil(format);
-    if (pgx_v.masking) {
+    if (pgx_v_masks()) {
         constants(0);
         convert(rule, pgx_v.mask);
         how = 1;
@@ -3060,10 +3768,21 @@ void pgx_v_end(uint8_t rule, const pgx_v_paint* q, const float* m, float alpha) 
     }
 
     if (paint(q, m, alpha, &p)) {
+        if (pgx_v.blend & PGX_BLOP_SRC_CKEY && !p.texel)
+            p.lerp = true; /* like the original library, whose program then mixes instead of the ROP */
+        const bool operations = pgx_v.blend & (OPERATIONS | TARGET_KEYS);
+        if (how == 1 && !p.texel && !p.lerp && !operations) {
+            paint_colour(&p);
+            draw_box();
+            matrix_off();
+            leave_drawn(q, false);
+            return;
+        }
+
         constants(p.lerp ? pgx_i.constant[1] : p.color);
         if (!p.texel)
             pgx_i_set(PGX_REG_DRAW_COLOR, p.fill);
-        if (pgx_v.blend & (OPERATIONS | TARGET_KEYS)) {
+        if (operations) {
             if (!keys_behind_stencil(&p, rule, how)) {
                 leave();
                 return;
@@ -3099,9 +3818,10 @@ void pgx_v_end(uint8_t rule, const pgx_v_paint* q, const float* m, float alpha) 
         else if (q->exact)
             draw_sectors(q, m);
         else
-            draw_quadrants(q, draw_box);
+            draw_quadrants(q, true, draw_box);
     }
 
+    matrix_off();
     leave_drawn(q, false);
 }
 
@@ -3125,11 +3845,19 @@ static PGX_THREAD_LOCAL struct pen_s {
     bool cut;      /* some of its lines are at the border */
     point point;   /* there, if it "stays" */
     bool stays;    /* the last point was the one before again */
+    bool outside;  /* closed once more where the path got cut */
+    point apart;   /* where a line that shares the corners of the one before it would start */
+    point origin;  /* where the part began; its first line can start a little beside it */
+    int jumps;     /* how many entries jump_at() has */
+    int next_jump; /* the one that was looked at last */
     float hx, hy;  /* half the width along x and y; only different for shapes */
     bool placed;   /* points are transformed before curves are divided */
     bool outline;  /* of a shape: its curves and lines meet without corners */
     bool seamless; /* that includes its start */
     bool loop;     /* a shape: with dashes it always has caps at its ends, and a corner where they meet */
+    bool fine;     /* a thin round shape: its frame is that of a line of one pixel without ends */
+    bool ring;     /* a part of a circle with dashes */
+    bool frame;    /* a rectangle with dashes: one that ends just at the last corner has no end of its own */
 } pen;
 
 enum sides_e {
@@ -3163,7 +3891,7 @@ static void float_piece(const point* v, int n, uint32_t cmd) {
 
 /* corners in the coordinates of the path */
 static void piece(const point* v, int n, uint32_t smooth) {
-    const uint32_t cmd = (n == 4 ? PGX_DRAW_QUAD : PGX_DRAW_TRIANGLE) | (g.aa & smooth);
+    const uint32_t cmd = tiled(n == 4 ? PGX_DRAW_QUAD : PGX_DRAW_TRIANGLE) | (g.aa & smooth);
 
     if (g.quick) {
         float_piece(v, n, cmd);
@@ -3179,12 +3907,6 @@ static void piece(const point* v, int n, uint32_t smooth) {
 
     place(q, n, g.aa & smooth);
 }
-
-enum sight_e {
-    SEEN,
-    FAR,
-    HIDDEN
-};
 
 static int where(const float* q, int n) {
     if (g.near)
@@ -3214,8 +3936,8 @@ static void place(float* q, int n, uint32_t smooth) {
         return;
 
     if (w == SEEN) {
-        const uint32_t cmd = (n == 4 ? PGX_DRAW_QUAD : PGX_DRAW_TRIANGLE) | smooth;
-        if (pgx_i_dev.vg)
+        const uint32_t cmd = tiled(n == 4 ? PGX_DRAW_QUAD : PGX_DRAW_TRIANGLE) | smooth;
+        if (PGX_I_VG)
             float_piece((const point*)q, n, cmd);
         else
             pgx_i_poly(q, n, cmd);
@@ -3262,7 +3984,7 @@ static void place(float* q, int n, uint32_t smooth) {
     for (int i = 1; i + 1 < n; i++) {
         const uint32_t aa = (f[i] ? PGX_AA_E1 : 0) | (i == 1 && f[0] ? PGX_AA_E0 : 0)
                             | (i + 2 == n && f[n - 1] ? PGX_AA_E2 | PGX_AA_E3 : 0);
-        POLY(3, PGX_DRAW_TRIANGLE | aa, q[0], q[1], q[2 * i], q[2 * i + 1], q[2 * i + 2], q[2 * i + 3]);
+        POLY(3, tiled(PGX_DRAW_TRIANGLE) | aa, q[0], q[1], q[2 * i], q[2 * i + 1], q[2 * i + 2], q[2 * i + 3]);
     }
 }
 
@@ -3324,7 +4046,7 @@ PGX_INLINE point in_target(point p) {
 static void round_join(const segment_t* a, const segment_t* b) {
     point p;
     if (g.quick) {
-        if (!joint(a, b, false, &p))
+        if (!crossing(left_of(a->b, a->n), right_of(a->b, a->n), left_of(b->a, b->m), right_of(b->a, b->m), &p))
             return;
 
         const float* m = g.m;
@@ -3334,7 +4056,7 @@ static void round_join(const segment_t* a, const segment_t* b) {
         return;
     }
 
-    const point l = in_target(left_of(b->a, b->n)), r = in_target(right_of(b->a, b->n));
+    const point l = in_target(left_of(b->a, b->m)), r = in_target(right_of(b->a, b->m));
     if (!crossing(in_target(left_of(a->b, a->n)), in_target(right_of(a->b, a->n)), l, r, &p))
         return;
 
@@ -3355,14 +4077,27 @@ static bool gap_on_right(const segment_t* a, const segment_t* b) {
     return (y <= right_of(a->b, a->n).y) != (y <= left_of(b->a, b->n).y);
 }
 
+/* Lines with the same corners: the original library draws no miter between them, nor anything in its place. */
+static bool same_line(const segment_t* a, const segment_t* b) {
+    return nearly_there(left_of(a->a, a->m), left_of(b->a, b->m))
+           && nearly_there(right_of(a->a, a->m), right_of(b->a, b->m))
+           && nearly_there(left_of(a->b, a->n), left_of(b->b, b->n))
+           && nearly_there(right_of(a->b, a->n), right_of(b->b, b->n));
+}
+
+/* a dash without length */
+PGX_INLINE bool is_dot(const segment_t* s) {
+    return s->a.x == s->b.x && s->a.y == s->b.y;
+}
+
 /* Corners of a miter: the outer sides of both lines meet in its tip. The limit applies to its length from there to
    where the inner sides meet. False: it is longer. */
 static bool miter(const segment_t* a, const segment_t* b, point* v) {
     const point al = left_of(a->b, a->n), ar = right_of(a->b, a->n), bl = left_of(b->a, b->m),
                 br = right_of(b->a, b->m);
     point l, r;
-    if (b->a.x == b->b.x && b->a.y == b->b.y)
-        return false; /* a dash without length has no direction */
+    if (is_dot(a) || is_dot(b))
+        return false; /* no direction */
     if (!crossing(left_of(a->a, a->m), al, bl, left_of(b->b, b->n), &l))
         return false;
     if (!crossing(right_of(a->a, a->m), ar, br, right_of(b->b, b->n), &r))
@@ -3388,9 +4123,14 @@ static void join(const segment_t* a, const segment_t* b, bool smooth) {
     }
 
     point v[4];
-    if (!smooth && pgx_v.join == PGX_VG_JOIN_MITER && miter(a, b, v)) {
-        piece(v, 4, OUTER_SIDES);
-        return;
+    if (!smooth && pgx_v.join == PGX_VG_JOIN_MITER) {
+        if (same_line(a, b))
+            return;
+
+        if (miter(a, b, v)) {
+            piece(v, 4, OUTER_SIDES);
+            return;
+        }
     }
 
     v[0] = left_of(a->b, a->n);
@@ -3447,7 +4187,7 @@ static void round_cap(point l, point r, bool forward) {
         last = (point){h * x + c.x, h * y + c.y};
         w = pgx_i_corner(w, i & 1 && !end ? 1 : 2, last.x, last.y);
         w[0] = PGX_CMD_HOLD | PGX_REG_DRAW_CMD;
-        w[1] = PGX_DRAW_TRIANGLE | (g.aa & (end ? CAP_SIDES : PGX_AA_E1));
+        w[1] = tiled(PGX_DRAW_TRIANGLE) | (g.aa & (end ? CAP_SIDES : PGX_AA_E1));
         w += 2;
     }
 
@@ -3486,12 +4226,31 @@ static void cap_of_point(point p, float h) {
     piece(v, 4, LONG_SIDES | END_SIDE);
 }
 
+/* A dash without length has the direction of a point, too. */
+static void cap_of_dash(point p, const segment_t* s, bool end, int kind) {
+    if (kind != PGX_VG_CAP_SQUARE || !is_dot(s)) {
+        cap(p, s, end, kind);
+        return;
+    }
+
+    const float h = fabsf(s->n.x), x0 = end ? p.x : p.x - pen.h, x1 = end ? p.x + pen.h : p.x;
+    const point v[4] = {{x0, p.y - h}, {x1, p.y - h}, {x1, p.y + h}, {x0, p.y + h}};
+    piece(v, 4, LONG_SIDES | (end ? END_SIDE : START_SIDE));
+}
+
 /* ---- the points of one part of the path: x, y, and whether a curve goes on there */
+/* Where a line ends almost where it began, for example the last piece of half a circle, the next one starts at its end,
+   and the one before still ends where it did. So do the quarters of an arc, which can be another last bit. Such starts
+   are at the end of the same memory, backwards: x, y and the number of the point. */
+PGX_INLINE float* jump_at(int i) {
+    return &pgx_v.pts[3 * (pgx_v.maxpts - 1 - i)];
+}
+
 static bool reserve(int more) {
-    if (pgx_v.npts + more <= pgx_v.maxpts)
+    if (pgx_v.npts + pen.jumps + more <= pgx_v.maxpts)
         return true;
 
-    const int n = pgx_i_max(2 * pgx_v.maxpts, pgx_v.npts + more + 127);
+    const int n = pgx_i_max(2 * pgx_v.maxpts, pgx_v.npts + pen.jumps + more + 127);
     float* q = pgx_host_malloc((size_t)n * 3 * sizeof *q);
     if (!q) {
         pgx_i_error(PGX_ERR_OUT_OF_HOST_MEMORY);
@@ -3500,6 +4259,8 @@ static bool reserve(int more) {
 
     if (pgx_v.pts) {
         pgx_i_copy(q, pgx_v.pts, (size_t)pgx_v.npts * 3 * sizeof *q);
+        if (pen.jumps)
+            pgx_i_copy(&q[3 * (n - pen.jumps)], jump_at(pen.jumps - 1), (size_t)pen.jumps * 3 * sizeof *q);
         pgx_host_free(pgx_v.pts);
     }
 
@@ -3509,23 +4270,71 @@ static bool reserve(int more) {
     return true;
 }
 
+#define BORDER 2.0f
+
+PGX_INLINE bool at_border(int i) { /* does the line to this point run along the border? */
+    return pgx_v.pts[3 * i + 2] == BORDER;
+}
+
+/* The next line starts at p instead of the last point. */
+static PGX_RARE bool jump_to(point p) {
+    const float at = (float)(pgx_v.npts - 1);
+    if (!pen.jumps || jump_at(pen.jumps - 1)[2] != at) {
+        if (!reserve(1))
+            return false;
+
+        jump_at(pen.jumps++)[2] = at;
+    }
+
+    float* q = jump_at(pen.jumps - 1);
+    q[0] = p.x;
+    q[1] = p.y;
+
+    return true;
+}
+
+/* Where the next part of the path begins in the pattern: at "phase" if "left" is 0, otherwise with a dash of the length
+   "left". This is how the original library goes on: whatever the last part ended with, its rest becomes a dash, and the
+   second entry of the pattern follows. */
+static PGX_THREAD_LOCAL struct dash_s {
+    float phase, left, first, total;
+    float scale; /* pixels per unit of the pattern, at most */
+    bool ends;   /* a dash or gap ended just where the last part did */
+    bool on;     /* it ended in a dash, not in a gap */
+    bool curve;  /* The last line was part of a curve. Polylines and polygons leave this as it is in the original
+                    library, so their corners are those of a curve after one, even if that was in another path. */
+} dash;
+
+PGX_INLINE point leaving(int i);
+
 static bool store(point p, bool smooth) {
     if (!reserve(1))
         return false;
 
-    float* q = &pgx_v.pts[3 * pgx_v.npts];
     if (pgx_v.npts) { /* less than 1/300 is no line for the original library */
-        const float dx = p.x - q[-3], dy = p.y - q[-2];
+        const point last = leaving(pgx_v.npts - 1);
+        const float dx = p.x - last.x, dy = p.y - last.y;
         pen.stays = dx * dx + dy * dy <= 1e-5f;
         if (pen.stays) {
-            q[-3] = p.x;
-            q[-2] = p.y;
-            pen.point = p;
+            pen.point = last; /* the cap is at its start */
+            if (smooth && !(dash.total > 0) && !at_border(pgx_v.npts - 1))
+                pgx_v.pts[3 * pgx_v.npts - 1] = 1; /* the rest of the curve */
+            if (pgx_v.npts == 1) {
+                pgx_v.pts[0] = p.x;
+                pgx_v.pts[1] = p.y;
+            } else if (dx != 0 || dy != 0) {
+                return jump_to(p);
+            }
+
             return true;
         }
-    } else
+    } else {
         pen.stays = false;
+        pen.jumps = pen.next_jump = 0;
+        pen.origin = p;
+    }
 
+    float* q = &pgx_v.pts[3 * pgx_v.npts];
     pgx_v.npts++;
     q[0] = p.x;
     q[1] = p.y;
@@ -3538,21 +4347,38 @@ PGX_INLINE point stored(int i) {
     return (point){pgx_v.pts[3 * i], pgx_v.pts[3 * i + 1]};
 }
 
-#define BORDER 2.0f
+/* They are asked for in their order, mostly. */
+static PGX_RARE point jumped(int i) {
+    const float at = (float)i;
+    int k = pen.next_jump;
+    while (k > 0 && jump_at(k)[2] > at)
+        k--;
+    while (k < pen.jumps - 1 && jump_at(k)[2] < at)
+        k++;
+    pen.next_jump = k;
 
-PGX_INLINE bool at_border(int i) { /* does the line to this point run along the border? */
-    return pgx_v.pts[3 * i + 2] == BORDER;
+    const float* q = jump_at(k);
+    if (q[2] == at)
+        return (point){q[0], q[1]};
+
+    return stored(i);
 }
 
+/* where the line behind a point starts */
+PGX_INLINE point leaving(int i) {
+    return pen.jumps ? jumped(i) : stored(i);
+}
+
+/* Is the corner at a point one between two chords of a curve? With dashes: is the line to it a chord? */
 PGX_INLINE bool inside_curve(int i) {
     return pgx_v.pts[3 * i + 2] == 1;
 }
 
 /* A curve is halved until the middle of a part is close to its chord, and then once more. The size of the stroke does
-   not matter. */
+   not matter. The last bit decides in regular curves, so the order of the calculations is that of the original. */
 static void divide_quad(point a, point b, point e, float limit, int depth) {
     const point ab = middle(a, b), be = middle(b, e), m = middle(ab, be);
-    const float dx = e.x - a.x, dy = e.y - a.y, area = (m.x - a.x) * dy - (m.y - a.y) * dx;
+    const float dx = e.x - a.x, dy = e.y - a.y, area = (b.x - e.x) * dy - (b.y - e.y) * dx;
 
     if (depth == DEEPEST || area * area <= limit * (dx * dx + dy * dy)) {
         store(m, true);
@@ -3564,13 +4390,13 @@ static void divide_quad(point a, point b, point e, float limit, int depth) {
     divide_quad(m, be, e, limit, depth + 1);
 }
 
-/* The same for a cubic curve; here the second derivative in the middle decides. */
+/* The same for a cubic curve; here the distances along x and y decide. */
 static void divide_cubic(point a, point b, point c, point e, int depth) {
     const point ab = middle(a, b), bc = middle(b, c), ce = middle(c, e), l = middle(ab, bc), r = middle(bc, ce),
                 m = middle(l, r);
-    const float x = 0.75f * (a.x - b.x - c.x + e.x), y = 0.75f * (a.y - b.y - c.y + e.y);
+    const point chord = middle(a, e);
 
-    if (depth == DEEPEST || (depth && pgx_i_maxf(fabsf(x), fabsf(y)) <= 1)) {
+    if (depth == DEEPEST || (depth && fabsf(chord.x - m.x) < 0.5f && fabsf(chord.y - m.y) < 0.5f)) {
         store(m, true);
         store(e, true);
         return;
@@ -3581,33 +4407,13 @@ static void divide_cubic(point a, point b, point c, point e, int depth) {
 }
 
 static void curve_ends(void) {
-    if (arc_goes_on)
-        return;
-
-    pgx_v.pts[3 * pgx_v.npts - 1] = 0;
+    if (!arc_goes_on && !(dash.total > 0))
+        pgx_v.pts[3 * pgx_v.npts - 1] = 0;
 }
 
 /* ---- lines without dashes */
-/* The join of the last two pieces of a line or dash, if they are straight: not needed, but the original library draws
-   it. */
-static void straight_join(const segment_t* a, const segment_t* b, bool smooth) {
-    if (pgx_v.join == PGX_VG_JOIN_MITER) {
-        /* The original library calculates this miter from the second line alone. The result is a spike to infinity, of
-           which in most cases nothing is inside the target. */
-        segment_t own = *b;
-        own.m = own.n;
-        point v[4];
-        if (miter(b, &own, v))
-            piece(v, 4, OUTER_SIDES);
-        else
-            join(a, b, true);
-    } else if (smooth || pgx_v.join == PGX_VG_JOIN_BEVEL) {
-        join(a, b, smooth);
-    }
-}
-
-/* What the original library still has of the lines before, also of those in earlier paths. Parts of a path without a
-   line get the caps and corners of that. */
+/* Parts of a path without a line get the caps and corners of the lines before, as in the original library. That library
+   also takes them from earlier shapes, which is not repeated here: then there is nothing to draw. */
 typedef enum kept_line_e {
     KEPT_NOTHING, /* caps have used it up */
     KEPT_LINE,
@@ -3619,9 +4425,11 @@ static PGX_THREAD_LOCAL struct kept_s {
     segment_t first_dash, last_dash; /* lines without dashes leave these alone */
     uint8_t shape;                   /* of "line" */
     bool drawn;                      /* there was a line after the last caps */
+    bool dashes;                     /* there was a dash */
 } kept;
 
-static PGX_RARE void kept_end(void);
+static PGX_RARE void part_in_gap(bool closed, bool on, bool ends);
+static PGX_RARE void dashed_point(bool closed);
 
 static void keep_line(const segment_t* s) {
     kept.line = *s;
@@ -3635,14 +4443,16 @@ static void keep_point(point p) {
 
 /* of a part that ends without caps */
 static void keep_dashes(const segment_t* first, const segment_t* last) {
-    if (!pen.thin) {
-        kept.first_dash = *first;
-        kept.last_dash = *last;
-    } else
-        kept.first_dash = kept.last_dash;
-
+    kept.first_dash = *first;
+    kept.last_dash = *last;
+    kept.dashes = true;
     kept.first = kept.last_dash;
     keep_line(&kept.last_dash);
+}
+
+static void keep_first_dash(void) {
+    kept.first = kept.first_dash;
+    keep_line(&kept.first_dash);
 }
 
 static void keep_nothing(void) {
@@ -3650,13 +4460,49 @@ static void keep_nothing(void) {
     kept.drawn = false;
 }
 
-/* If there are just two lines, the original library draws the corner between them once more at the end. */
-static void second_join(const segment_t* a, const segment_t* b, bool smooth, bool closed) {
-    const bool on = straight(a, b);
-    if (on && !(closed && pgx_v.join == PGX_VG_JOIN_MITER))
-        straight_join(a, b, smooth);
-    else if (on || smooth || pgx_v.join == PGX_VG_JOIN_BEVEL || pgx_v.join == PGX_VG_JOIN_ROUND)
-        join(a, b, on || smooth);
+/* If there are just two lines, the original library draws the corner between them once more at the end, whether they
+   are part of a curve or not. stays: a line without length was the last one. */
+static void second_join(const segment_t* a, const segment_t* b, bool stays) {
+    if (pgx_v.join != PGX_VG_JOIN_MITER) {
+        if (pgx_v.join == PGX_VG_JOIN_BEVEL || !straight(a, b))
+            join(a, b, false);
+
+        return;
+    }
+
+    /* It calculates this miter from the second line and the one it has seen last, which is the same: a spike to
+       infinity if the line shares its corners with the first one. */
+    if (stays) {
+        join(a, b, true);
+        return;
+    }
+
+    segment_t own = *b;
+    own.m = own.n;
+    if (straight(a, b))
+        own.a = pen.apart;
+    if (same_line(b, &own))
+        return;
+
+    point v[4];
+    if (miter(b, &own, v))
+        piece(v, 4, OUTER_SIDES);
+    else
+        join(a, b, true);
+}
+
+/* The corner at the start of line i, either drawn or as a part of the line itself. */
+PGX_INLINE void corner_after(const segment_t* before, segment_t* s, int i, point start) {
+    if (!straight(before, s)) {
+        join(before, s, pen.outline || inside_curve(i));
+        return;
+    }
+
+    /* A second line that goes back over the start of the first one gets its corners the other way round. */
+    const bool back = i == 1 && covers(s, start);
+    s->m = back ? (point){-before->n.x, -before->n.y} : before->n;
+    pen.apart = s->a;
+    s->a = before->b; /* the corners are the same */
 }
 
 static void whole_part(int n, bool closed) /* n points; closed: the last one is the first one */
@@ -3668,23 +4514,15 @@ static void whole_part(int n, bool closed) /* n points; closed: the last one is 
     const bool start = !corner && pgx_v.cap0 == PGX_VG_CAP_BUTT, end = !corner && pgx_v.cap1 == PGX_VG_CAP_BUTT;
     const uint32_t start_side = start && (end || count == 1) ? START_SIDE : 0,
                    end_side = end && (start || count == 1) ? END_SIDE : 0;
-    const bool round = pgx_v.join == PGX_VG_JOIN_ROUND;
     const segment_t first = segment(stored(0), stored(1));
     segment_t before = first;
 
     /* The first segment is drawn last, and its join to the second one twice if there are not more. */
     for (int i = 1; i < count; i++) {
-        segment_t s = segment(stored(i), stored(i + 1));
+        segment_t s = segment(leaving(i), stored(i + 1));
         const bool last = i == count - 1;
-        if (!straight(&before, &s))
-            join(&before, &s, pen.outline || inside_curve(i));
-        else {
-            /* A second line that goes back over the start of the first one gets its corners the other way round. */
-            const bool back = i == 1 && covers(&s, first.a);
-            s.m = back ? (point){-before.n.x, -before.n.y} : before.n;
-        }
-
-        if (corner && last && !(round && count == 2 && straight(&s, &first)))
+        corner_after(&before, &s, i, first.a);
+        if (corner && last)
             join(&s, &first, pen.seamless);
         body(&s, last ? end_side : 0);
         before = s;
@@ -3692,7 +4530,7 @@ static void whole_part(int n, bool closed) /* n points; closed: the last one is 
 
     body(&first, start_side | (count == 1 ? end_side : 0));
     if (count == 2)
-        second_join(&first, &before, inside_curve(1), closed);
+        second_join(&first, &before, pen.stays);
 
     kept.first = first;
     if (closed) {
@@ -3707,7 +4545,7 @@ static void whole_part(int n, bool closed) /* n points; closed: the last one is 
     keep_nothing();
     cap_with(first.a, &first, false, pgx_v.cap0, pen.stays ? LONG_SIDES | START_SIDE : CAP_SIDES);
     if (pen.stays)
-        cap_of_point(before.b, pen.h);
+        cap_of_point(pen.point, pen.h);
     else
         cap(before.b, &before, true, pgx_v.cap1);
 }
@@ -3716,13 +4554,13 @@ static void whole_part(int n, bool closed) /* n points; closed: the last one is 
 
 /* Without vector unit a dash of one pixel is a quad whose ends lie across the diagonal of a pixel. */
 static void thin_dash(const segment_t* s, uint32_t ends) {
-    if (g.quick) {
+    if (g.quick || (PGX_I_VG && pgx_v.projected && !g.cut)) {
         const point v[2] = {s->a, s->b};
-        float_piece(v, 2, PGX_DRAW_THIN_LINE | g.aa);
+        float_piece(v, 2, tiled(PGX_DRAW_THIN_LINE) | g.aa);
         return;
     }
 
-    const float dx = s->b.x - s->a.x, y = fabsf(dx) <= 0.5f ? -0.5f : 0.5f,
+    const float dx = s->b.x - s->a.x, y = fabsf(dx) < 0.5f ? -0.5f : 0.5f,
                 x = y < 0 || s->d.x * s->d.y > 0 ? 0.5f : -0.5f;
     const point v[4] = {
         {s->a.x + x, s->a.y - y}, {s->b.x + x, s->b.y - y}, {s->b.x - x, s->b.y + y}, {s->a.x - x, s->a.y + y}};
@@ -3734,29 +4572,22 @@ static void thin_part(int n, bool closed) {
         if (at_border(i + 1))
             continue;
 
-        const segment_t s = segment(stored(i), stored(i + 1));
+        const segment_t s = segment(leaving(i), stored(i + 1));
         body(&s, START_SIDE | END_SIDE);
     }
 
     if (closed) {
-        const segment_t s = segment(stored(n - 2), stored(n - 1));
-        keep_line(&s);
+        const segment_t s = segment(leaving(n - 2), stored(n - 1));
+        if (pen.stays)
+            keep_point(pen.point);
+        else
+            keep_line(&s);
     } else {
         keep_nothing();
     }
 }
 
 /* ---- dashes */
-/* Where the next part of the path begins in the pattern: at "phase" if "left" is 0, otherwise with a dash of the length
-   "left". This is how the original library goes on: whatever the last part ended with, its rest becomes a dash, and the
-   second entry of the pattern follows. */
-static PGX_THREAD_LOCAL struct dash_s {
-    float phase, left, first, total;
-    float scale; /* pixels per unit of the pattern, at most */
-    bool ends;   /* a dash or gap ended just where the last part did */
-    bool on;     /* it ended in a dash, not in a gap */
-} dash;
-
 enum dash_limits_e {
     LONG = 16384,     /* pixels: of a longer line only the visible part is divided */
     LONG_WAY = 65536, /* pixels: lengths above this need no rounding, a phase above it no steps */
@@ -3801,10 +4632,20 @@ static PGX_RARE bool shorten(segment_t* s, float* length, float* rest) {
     return true;
 }
 
-/* Within a dash the original library joins only the chords of curves, except at the last corner. */
-static void dash_join(const segment_t* a, const segment_t* b, bool smooth, bool last) {
-    if (last || smooth)
-        join(a, b, smooth || (pgx_v.join != PGX_VG_JOIN_ROUND && straight(a, b)));
+/* The corner between two dashes. A dot has the opposite direction there to that of its caps. A dash that is so short
+   that its direction is not a number stays so. */
+static void join_dashes(const segment_t* last, const segment_t* next, bool smooth) {
+    if (!is_dot(last) && !is_dot(next)) {
+        join(last, next, smooth);
+        return;
+    }
+
+    segment_t a = *last, b = *next;
+    if (is_dot(&a) && a.n.y == 0)
+        a.n.x = a.m.x = -fabsf(a.n.x); /* as wide as it was drawn */
+    if (is_dot(&b) && b.m.y == 0)
+        b.n.x = b.m.x = -fabsf(b.m.x);
+    join(&a, &b, smooth);
 }
 
 /* The original library measures a line in whole pixels and cuts the rest of a dash to whole pixels at every corner. It
@@ -3817,6 +4658,7 @@ static void dashed_part(int n, bool closed) {
     /* position on the line, rest of the entry k */
     float at = dash.left > 0 ? 0 : -dash.phase, left = dash.left > 0 ? dash.left : pgx_v.dash[0];
     bool on = true, begins = true, goes_on = false, any = false, ends = false, reaches = false;
+    bool walked = false; /* there was a line that is at least a pixel long */
 
     /* Of a very long way before the line only the entries count, not the steps of the original library. */
     if (at < -LONG_WAY) {
@@ -3831,6 +4673,9 @@ static void dashed_part(int n, bool closed) {
         at = 0;
     }
 
+    /* If a path is back at its start before it gets closed, its last dash has an end after all. */
+    const bool by_close = closed && closing == CLOSED_BY_CLOSE && !unnoticed,
+               split = by_close && pen.stays && !closed_again, joined = (by_close && !split) || pen.frame;
     for (int i = 0; i + 1 < n; i++) {
         if (at_border(i + 1)) { /* like a new part */
             if (pgx_v.dash_reset) {
@@ -3847,7 +4692,7 @@ static void dashed_part(int n, bool closed) {
             continue;
         }
 
-        segment_t s = segment(stored(i), stored(i + 1));
+        segment_t s = segment(leaving(i), stored(i + 1));
         const float dx = s.b.x - s.a.x, dy = s.b.y - s.a.y, exact = near_length(dx, dy);
         const bool is_long = !(exact * dash.scale < LONG);
         float length = exact, rest = 0;
@@ -3863,6 +4708,7 @@ static void dashed_part(int n, bool closed) {
 
             d = (point){dx / length, dy / length};
         }
+        walked = true;
 
         /* The end of the last step and what is left of the line behind it. Both have to be added up like in the
            original library: if the pattern fits exactly, the last bit decides about one more dash. */
@@ -3871,12 +4717,14 @@ static void dashed_part(int n, bool closed) {
         while (room > 0) {
             const float to = at < 0 ? at + pgx_i_minf(left, room) : pgx_i_minf(left, room), step = pgx_i_maxf(to, 0);
             const float after = room - step;
-            const bool partly = room < length || after > 0, untouched = to == 0 && room == length;
+            const bool untouched = to == 0 && room == length;
             ends = left <= room;
             /* A dash that ends just where a closed path does gets no end. */
-            const bool shown =
-                ends && !(closed && closing == CLOSED_BY_CLOSE && !unnoticed && i + 2 == n && after <= 0);
+            const bool last = i + 2 == n && after <= 0;
+            const bool shown = (ends && !(joined && last)) || (split && last && left - room < 1);
             const point next = {here.x + d.x * step, here.y + d.y * step};
+            /* the steps need not end exactly in the corner */
+            const bool partly = room < length || after > 0 || next.x != s.b.x || next.y != s.b.y;
             if (on && to >= 0) {
                 segment_t part = s;
                 part.a = here;
@@ -3886,37 +4734,40 @@ static void dashed_part(int n, bool closed) {
                 const bool empty = untouched || left == 0;
                 if (!empty && partly)
                     part = segment(part.a, part.b);
-                /* The pattern reached just the start of the line: a piece without length that has the same direction
-                   whatever the line has, for its caps opposite to that for the join. */
-                if (untouched) {
+                /* A dot, or the pattern reached just the start of the line: a piece without length that has the same
+                   direction whatever the line has. In the second case its first cap looks the other way. */
+                if (empty) {
                     part.b = part.a;
                     part.n = (point){pen.hx, 0};
-                    part.m = (point){-pen.hx, 0};
+                    part.m = (point){untouched ? -pen.hx : pen.hx, 0};
                 }
 
-                const bool start = begins, corner = goes_on, smooth = inside_curve(i) || inside_curve(i + 1);
+                const bool start = begins, corner = goes_on, smooth = inside_curve(i + 1);
                 const uint32_t sides = (start ? start_side : 0) | (shown ? end_side : 0);
+                const bool kept_too = !pen.thin || empty; /* of thin lines the original library remembers only dots */
                 if (!any)
-                    first = part;
+                    first = kept_too ? part : kept.last_dash;
                 if (pen.thin) {
                     if (!empty)
                         thin_dash(&part, sides);
                 } else {
                     if (!empty)
                         body(&part, sides);
-                    if (corner)
-                        dash_join(&before, &part, smooth, shown);
+                    /* within a dash the original library joins only the chords of curves, except at the last corner */
+                    if (corner && (shown || smooth))
+                        join_dashes(&before, &part, smooth);
                     if (start && any)
-                        cap(part.a, &part, false, pgx_v.cap0);
+                        cap_of_dash(part.a, &part, false, pgx_v.cap0);
                     if (shown)
-                        cap(part.b, &part, true, pgx_v.cap1);
+                        cap_of_dash(part.b, &part, true, pgx_v.cap1);
                 }
 
                 goes_on = !ends;
                 begins = false;
-                before = part;
-                if (untouched)
-                    before.n = part.m;
+                if (kept_too)
+                    before = part;
+                else if (!any)
+                    before = kept.last_dash;
                 any = true;
             }
 
@@ -3957,6 +4808,14 @@ static void dashed_part(int n, bool closed) {
         goes_on = ends = false;
     }
 
+    if (gave_up)
+        return;
+    if (!walked && !at_border(n - 1)) { /* the pattern stays where it is */
+        dash.on = true;
+        dashed_point(closed);
+        return;
+    }
+
     if (at == 0) { /* there was a line */
         dash.phase = 0;
         dash.left = ends ? 0 : left;
@@ -3965,19 +4824,26 @@ static void dashed_part(int n, bool closed) {
     dash.ends = ends;
     dash.on = on;
     if (!any) {
-        if (!closed && !ends && !pen.thin && !unnoticed) /* all of it is in a gap */
-            kept_end();
+        if (!at_border(n - 1)) /* all of it is in a gap */
+            part_in_gap(closed, on, ends);
         return;
     }
 
-    if (pen.thin) { /* not with this dash */
-        kept.first_dash = kept.first = kept.last_dash;
+    if (pen.thin) {
+        kept.first_dash = first;
+        kept.last_dash = before;
+        kept.dashes = true;
         keep_line(&kept.last_dash);
+        if (!closed || !on)
+            keep_first_dash();
+        else
+            kept.last_dash = first;
         return;
     }
 
     kept.first_dash = first;
     kept.last_dash = before;
+    kept.dashes = true;
     if (unnoticed) {
         keep_dashes(&first, &before);
         return;
@@ -3988,25 +4854,25 @@ static void dashed_part(int n, bool closed) {
 
     /* The original library joins the first dash of a closed path even if it starts elsewhere, because the path begins
        with a gap. */
-    if (closed && reaches) {
+    if (closed && reaches && !pen.loop) {
         if (begins && !on) {
-            cap(first.a, &first, false, pgx_v.cap0);
+            cap_of_dash(first.a, &first, false, pgx_v.cap0);
         } else {
             keep_dashes(&first, &before);
         }
 
-        join(&before, &first, false);
+        join_dashes(&before, &first, false);
         kept.last_dash = first;
         return;
     }
 
     /* Also if the path ends in a gap: then the cap gets drawn twice, which is visible with translucent colours only.
        Shapes get it even if a dash or gap ends just there. */
-    if ((!ends || pen.loop) && !closed)
-        cap(before.b, &before, true, pgx_v.cap1);
-    cap(first.a, &first, false, pgx_v.cap0);
+    if (pen.loop || pen.ring || (!ends && !closed))
+        cap_of_dash(before.b, &before, true, pgx_v.cap1);
+    cap_of_dash(first.a, &first, false, pgx_v.cap0);
     if ((pen.loop || closing == CLOSED_BY_POLYGON) && reaches && n > 2) {
-        join(&before, &first, false);
+        join_dashes(&before, &first, false);
         kept.last_dash = first;
     }
 }
@@ -4025,53 +4891,53 @@ static PGX_RARE void kept_start(bool dashed) {
         return;
     }
 
-    const float h = pen.h;
     if (kept.shape == KEPT_POINT)
-        cap(kept.line.a, &kept.line, false, pgx_v.cap0);
-    else if (pgx_v.cap0 == PGX_VG_CAP_SQUARE)
-        piece((const point[4]){{-h, 0}, {0, 0}, {0, 0}, {-h, 0}}, 4, LONG_SIDES | START_SIDE);
+        cap_of_dash(kept.line.a, &kept.line, false, pgx_v.cap0);
 }
 
 static PGX_RARE void kept_end(void) {
-    const float h = pen.h;
     if (kept.shape == KEPT_LINE)
         cap(kept.line.b, &kept.line, true, pgx_v.cap1);
     else if (kept.shape == KEPT_POINT)
         cap_of_point(kept.line.a, kept.line.n.x);
-    else if (pgx_v.cap1 == PGX_VG_CAP_SQUARE)
-        piece((const point[4]){{0, 0}, {h, 0}, {h, 0}, {0, 0}}, 4, LONG_SIDES | END_SIDE);
 }
 
 static PGX_RARE void kept_caps(void) {
+    const bool near = g.near;
+    g.near = true; /* they can lie outside of the box around this path */
     kept_start(false);
     kept_end();
     keep_nothing();
+    g.near = near;
 }
 
-static bool same_line(const segment_t* a, const segment_t* b) {
-    return a->a.x == b->a.x && a->a.y == b->a.y && a->b.x == b->b.x && a->b.y == b->b.y && a->n.x == b->n.x
-           && a->n.y == b->n.y;
+/* A part without any dash gets the caps and the corner of the last one that had some. */
+static PGX_RARE void part_in_gap(bool closed, bool on, bool ends) {
+    const bool by_close = closed && closing != CLOSED_BY_POLYGON;
+    if (unnoticed || !kept.dashes)
+        return;
+
+    const bool near = g.near;
+    g.near = true;
+    if (!by_close || !on) {
+        if (!by_close && !ends && !pen.thin)
+            kept_end();
+        keep_first_dash();
+        if (!pen.thin)
+            kept_start(true);
+    }
+
+    if (closed && (on || ends)) {
+        if (!pen.thin && !pen.outside) /* it has no lines any more behind the border of a path that got cut */
+            join_dashes(&kept.last_dash, &kept.first_dash, false);
+        kept.last_dash = kept.first_dash;
+    }
+
+    g.near = near;
 }
 
 static PGX_RARE void dashed_point(bool closed) {
-    if (unnoticed)
-        return;
-
-    if (!closed || closing == CLOSED_BY_POLYGON) {
-        if (!dash.ends)
-            kept_end();
-
-        kept.first = kept.first_dash;
-        keep_line(&kept.first_dash);
-        kept_start(true);
-    }
-
-    if (!closed)
-        return;
-
-    if (!(pgx_v.join == PGX_VG_JOIN_MITER && same_line(&kept.last_dash, &kept.first_dash)))
-        join(&kept.last_dash, &kept.first_dash, false);
-    kept.last_dash = kept.first_dash;
+    part_in_gap(closed, true, dash.ends);
 }
 
 /* The corner from a to b in a path that got cut. A miter is calculated from the lines u and v, which are others there.
@@ -4079,6 +4945,9 @@ static PGX_RARE void dashed_point(bool closed) {
 static void cut_join(const segment_t* a, const segment_t* b, const segment_t* u, const segment_t* v, bool smooth) {
     point tip[4];
     if (!smooth && pgx_v.join == PGX_VG_JOIN_MITER) {
+        if (same_line(u, v))
+            return;
+
         if (miter(u, v, tip)) {
             piece(tip, 4, OUTER_SIDES);
             return;
@@ -4107,19 +4976,21 @@ static PGX_RARE void cut_part(int n, bool closed) {
             if (pending)
                 body(&last, end_side);
             if (count == 2)
-                second_join(&first, &last, smooth, false);
+                second_join(&first, &last, false);
             pending = false;
             count = 0;
             continue;
         }
 
-        segment_t s = segment(stored(i - 1), stored(i));
+        segment_t s = segment(leaving(i - 1), stored(i));
         smooth = inside_curve(i - 1);
         if (pending) {
             body(&last, 0);
-            if (straight(&last, &s))
+            if (straight(&last, &s)) {
                 s.m = last.n;
-            else
+                pen.apart = s.a;
+                s.a = last.b;
+            } else
                 cut_join(&last, &s, count == 1 ? &first : &last, &s, smooth);
         }
 
@@ -4134,6 +5005,7 @@ static PGX_RARE void cut_part(int n, bool closed) {
             const float x = s.a.x - first.b.x, y = s.a.y - first.b.y;
             if (straight(&first, &s)) {
                 s.m = covers(&s, first.a) ? (point){-first.n.x, -first.n.y} : first.n;
+                pen.apart = s.a;
                 s.a = first.b; /* even if that is somewhere else */
             } else if (smooth || x * x + y * y <= 1)
                 join(&first, &s, smooth);
@@ -4150,8 +5022,9 @@ static PGX_RARE void cut_part(int n, bool closed) {
         return;
     }
 
+    smooth = count == 1 && pen.stays && pgx_v.join != PGX_VG_JOIN_ROUND;
     if (corner && pending)
-        cut_join(&last, &first, count == 1 ? &first : &last, count == 1 ? &last : &first, count == 1 && pen.stays);
+        cut_join(&last, &first, count == 1 ? &first : &last, count == 1 ? &last : &first, smooth);
     if (pending)
         body(&last, corner ? 0 : end_side);
 
@@ -4162,7 +5035,7 @@ static PGX_RARE void cut_part(int n, bool closed) {
         sides = START_SIDE;
     body(&first, sides);
     if (count == 2)
-        second_join(&first, &last, smooth, closed);
+        second_join(&first, &last, pen.stays);
 
     kept.first = first;
     if (pen.stays)
@@ -4174,16 +5047,39 @@ static PGX_RARE void cut_part(int n, bool closed) {
         kept_caps();
 }
 
+/* of a part whose lines all have no length */
+PGX_INLINE point lone_point(void) {
+    return pen.stays ? pen.point : stored(0);
+}
+
+/* of a part, if the pattern begins again there */
+PGX_INLINE void dashes_anew(void) {
+    if (pgx_v.dash_reset && dash.total > 0) {
+        dash.phase = dash.first;
+        dash.left = 0;
+        dash.ends = true;
+    }
+}
+
 static void stroke_part(bool closed) {
     int n = pgx_v.npts;
-    const bool dashed = dash.total > 0 && !pen.thin;
+    const bool dashed = dash.total > 0;
+    bool added = false;
+    if (closed && n == 1 && pen.drew && !dashed) { /* even this can add up to a line */
+        if (!store(pen.origin, false))
+            return;
+
+        n = pgx_v.npts;
+        added = n > 1;
+    }
+
     if (!n || (n == 1 && !dashed && (closed || !pen.drew)) || (n == 1 && !closed && !pen.drew)) { /* only a move */
         pgx_v.npts = 0;
         if (!n || dash.total > 0)
             return;
 
         if (pen.drew || (closed && closing != CLOSED_BY_POLYGON))
-            keep_point(stored(0));
+            keep_point(lone_point());
         else if (!closed && pen.open && pen.thin)
             keep_nothing();
         else if (!closed && pen.open)
@@ -4191,28 +5087,30 @@ static void stroke_part(bool closed) {
         return;
     }
 
+    dashes_anew();
     if (n == 1) { /* a point: only its caps */
         pgx_v.npts = 0;
-        if (pen.thin) {
-            if (!(dash.total > 0))
-                keep_nothing();
-            return;
-        }
-
-        if (dashed) {
+        if (dash.total > 0) {
             dashed_point(closed);
             return;
         }
 
-        keep_point(stored(0));
+        if (pen.thin) {
+            keep_nothing();
+            return;
+        }
+
+        keep_point(lone_point());
         kept_caps();
         return;
     }
 
-    if (closed) {
-        const point a = stored(0), b = stored(n - 1);
+    if (closed && !added) {
+        if (dash.total > 0)
+            dash.curve = dash.curve && closing == CLOSED_BY_POLYGON && !cutting();
+        const point a = pen.origin, b = leaving(n - 1);
         if (a.x != b.x || a.y != b.y) {
-            if (!store(a, false))
+            if (!store(a, dash.curve && dash.total > 0))
                 return;
 
             n = pgx_v.npts; /* not one more if it is almost the same point */
@@ -4220,24 +5118,54 @@ static void stroke_part(bool closed) {
             pen.stays = true; /* closed with a line without length */
             pen.point = a;
         }
+
+        if (closed_again) {
+            pen.stays = true;
+            pen.point = a;
+        }
     }
 
     if (dash.total > 0) {
-        if (pgx_v.dash_reset) {
-            dash.phase = dash.first;
-            dash.left = 0;
-        }
-
         dashed_part(n, closed && closing != CLOSED_BY_POLYGON); /* like there */
     } else if (pen.thin) {
         thin_part(n, closed);
     } else if (pen.cut) {
         cut_part(n, closed);
     } else {
-        whole_part(n, closed && n > 2);
+        whole_part(n, closed);
     }
 
     pgx_v.npts = 0;
+}
+
+/* A path that is given up at an arc without direction: what the original library has drawn of this part by then. The
+   first line would have come at the end, and the last one with the next one. */
+static PGX_RARE void unfinished_part(void) {
+    const int n = pgx_v.npts;
+    pgx_v.npts = 0;
+    if (n < 2 || pen.cut)
+        return;
+
+    if (dash.total > 0) {
+        dashes_anew();
+        dashed_part(n, false);
+        return;
+    }
+
+    if (pen.thin) {
+        thin_part(n, false);
+        return;
+    }
+
+    const point start = stored(0);
+    segment_t before = segment(start, stored(1));
+    for (int i = 1; i < n - 1; i++) {
+        segment_t s = segment(leaving(i), stored(i + 1));
+        corner_after(&before, &s, i, start);
+        if (i < n - 2)
+            body(&s, 0);
+        before = s;
+    }
 }
 
 /* Without vector unit the original library transforms thin lines before it divides them into chords and dashes. */
@@ -4257,7 +5185,13 @@ static void stroke_move(point p) {
 
 static void stroke_line(point p) {
     pen.drew = true;
-    store(placed(p), false);
+    if (!(dash.total > 0)) {
+        store(placed(p), false);
+        return;
+    }
+
+    dash.curve = dash.curve && in_polyline;
+    store(placed(p), dash.curve);
 }
 
 static void stroke_quad(point a, point e) {
@@ -4265,7 +5199,8 @@ static void stroke_quad(point a, point e) {
         return;
 
     pen.drew = true;
-    divide_quad(stored(pgx_v.npts - 1), placed(a), placed(e), pgx_v.quality & 1 ? 0.25f : 0.125f, 0);
+    dash.curve |= dash.total > 0;
+    divide_quad(leaving(pgx_v.npts - 1), placed(a), placed(e), pgx_v.quality & 1 ? 1 : 0.5f, 0);
     curve_ends();
 }
 
@@ -4274,7 +5209,16 @@ static void stroke_cubic(point a, point b, point e) {
         return;
 
     pen.drew = true;
-    divide_cubic(arc_again ? placed(arc_from) : stored(pgx_v.npts - 1), placed(a), placed(b), placed(e), 0);
+    dash.curve |= dash.total > 0;
+    point from = leaving(pgx_v.npts - 1);
+    if (arc_again) {
+        const point p = placed(arc_from);
+        if ((p.x != from.x || p.y != from.y) && !pen.stays)
+            (void)jump_to(p);
+        from = p;
+    }
+
+    divide_cubic(from, placed(a), placed(b), placed(e), 0);
     curve_ends();
 }
 
@@ -4291,17 +5235,14 @@ static void stroke_close(void) {
 
 /* A line without length, which the next caps are drawn at. */
 static void stroke_closed_twice(point p) {
-    if (!(dash.total > 0))
+    if (!(dash.total > 0)) {
         keep_point(placed(p));
-    else if (!pen.thin && dash.on)
-        dashed_point(true);
-    else if (!pen.thin && !unnoticed) {
-        kept.first = kept.first_dash;
-        keep_line(&kept.first_dash);
-        kept_start(true);
-        if (dash.ends)
-            dashed_point(true);
+    } else {
+        pen.outside = cutting() && !in_window(p);
+        part_in_gap(true, dash.on, dash.ends);
+        pen.outside = false;
     }
+
     pen.open = false;
 }
 
@@ -4334,10 +5275,12 @@ float pgx_v_stroke_grow(const float* m, float width) {
 /* The part of the target that a translucent stroke can reach. In the original library this is a little more than the
    lines need, but long miters are cut off. */
 static void stroke_frame(const float* box, const float* m, float width, float* r) {
+    const bool fine = pen.fine || (pgx_v.lettering && width <= 1);
+    if (fine)
+        width = 1;
     const float kx = pixel_along(row_x(m)), ky = pixel_along(row_y(m)), h = 0.5f * width;
-    const float caps = pgx_v.cap0 != PGX_VG_CAP_BUTT || pgx_v.cap1 != PGX_VG_CAP_BUTT ? width + 1 : 0;
-    const float x = pgx_i_dev.vg ? h + caps + kx : (h + caps + 1) * kx,
-                y = pgx_i_dev.vg ? h + caps + ky : (h + caps + 1) * ky;
+    const float caps = (pgx_v.cap0 != PGX_VG_CAP_BUTT || pgx_v.cap1 != PGX_VG_CAP_BUTT) && !fine ? width + 1 : 0;
+    const float x = PGX_I_VG ? h + caps + kx : (h + caps + 1) * kx, y = PGX_I_VG ? h + caps + ky : (h + caps + 1) * ky;
 
     r[0] = (float)pgx_i_floor(box[0]) - x;
     r[1] = (float)pgx_i_floor(box[1]) - y;
@@ -4345,14 +5288,44 @@ static void stroke_frame(const float* box, const float* m, float width, float* r
     r[3] = (float)pgx_i_ceil(box[3]) + y;
 }
 
+/* pgx_vg_draw_line() */
+static bool single_line(const pgx_v_shape* s) {
+    return s->ns == 2 && s->seg[0] == PGX_VG_PRIM_MOVE && s->seg[1] == PGX_VG_PRIM_LINE && s->nd >= 4 && s->sx == 1
+           && s->sy == 1 && s->ox == 0 && s->oy == 0 && !cutter.matrix;
+}
+
+/* what whole_part() does for it; false if it is too short to be one */
+static bool stroke_single_line(const float* d) {
+    const point a = placed((point){d[0], d[1]}), b = placed((point){d[2], d[3]});
+    const float dx = b.x - a.x, dy = b.y - a.y;
+    if (!(dx * dx + dy * dy > 1e-5f))
+        return false;
+
+    const segment_t s = segment(a, b);
+    body(&s, START_SIDE | END_SIDE);
+    pen.stays = false;
+    pen.drew = true;
+
+    return true;
+}
+
 static void stroke(const pgx_v_shape* s, const float* m, float width) {
-    static const sink k = {stroke_move,        stroke_line,         stroke_quad, stroke_cubic, stroke_close,
-                           stroke_border,      stroke_border_close, 0,           stroke_blank, 0,
-                           stroke_closed_twice};
+    static const sink k = {stroke_move,         stroke_line,
+                           stroke_quad,         stroke_cubic,
+                           stroke_close,        stroke_border,
+                           stroke_border_close, 0,
+                           stroke_blank,        0,
+                           stroke_closed_twice, 0};
+    if (!PGX_I_VG && !pen.thin && !cutter.matrix && !pgx_v.lettering && !pen.outline) {
+        /* There the points have been transformed already. */
+        pgx_v.last_moves = false;
+        pgx_v.last_kept = true;
+    }
+
     const bool was_placed = pen.placed;
     take_matrix(geometry(m));
     pen.placed |= cutter.matrix && !pen.thin;
-    g.quick = pgx_i_dev.vg && g.flat && !g.cut;
+    g.quick = PGX_I_VG && g.flat && !g.cut;
     pen.width = width;
     pen.h = pen.hx = pen.hy = 0.5f * width;
     if (pen.placed && !pen.thin) {
@@ -4379,7 +5352,8 @@ static void stroke(const pgx_v_shape* s, const float* m, float width) {
     const size_t entries = pgx_v.dashes & ~(size_t)1;
     for (size_t i = 0; i < entries; i++)
         dash.total += pgx_v.dash[i];
-    if (dash.total > 0) {
+    if (dash.total > 0) { /* otherwise the lines would never end */
+        dash.total = pgx_v.dash_total;
         dash.scale = pen.placed || (pen.thin && !g.quick) ? 1 : pgx_i_maxf(row_x(m), row_y(m));
         if (!(dash.total * dash.scale * FINEST > 1))
             dash.total = 0;
@@ -4393,16 +5367,31 @@ static void stroke(const pgx_v_shape* s, const float* m, float width) {
             dash.phase = fmodf(dash.phase, dash.total);
         dash.first = dash.phase;
         dash.ends = dash.on = true;
+        pgx_i_clear(&kept, sizeof kept);
     }
 
+    keep_nothing();
+    kept.dashes = false;
     pgx_v.npts = 0;
     pen.open = true;
     pen.drew = pen.cut = false;
+    if (single_line(s) && !pgx_v.dashes && !pen.thin && pgx_v.cap0 == PGX_VG_CAP_BUTT && pgx_v.cap1 == PGX_VG_CAP_BUTT
+        && stroke_single_line(s->data)) {
+        if (!g.framed)
+            matrix_off();
+        pen.placed = was_placed;
+        return;
+    }
+
     if (!walk(s, &k))
         pgx_v_error(PGX_VG_ERR_INVALID_VERTEX_DATA);
     unnoticed = false;
-    stroke_part(false);
-    matrix_off();
+    if (gave_up)
+        unfinished_part();
+    else
+        stroke_part(false);
+    if (!g.framed)
+        matrix_off();
     pen.placed = was_placed;
 }
 
@@ -4423,20 +5412,100 @@ static PGX_RARE void user_operands(bool lookup) {
 /* Without vector unit the original library sets clip rectangles of its own for the quadrants of a conical gradient, and
    for shapes that need no stencil the one of the program does not count, except for rings. */
 PGX_INLINE bool clip_ignored(const pgx_v_paint* q) {
-    return !pgx_i_dev.vg && q && q->type == PGX_VG_PAINT_GRAD_CONICAL && !q->exact;
+    return !PGX_I_VG && q && q->type == PGX_VG_PAINT_GRAD_CONICAL && !q->exact;
 }
 
+/* Shapes without stencil, in the pieces of the original library */
+typedef enum shape_kind_e {
+    SHAPE_DISC,
+    SHAPE_CIRCLE,
+    SHAPE_ELLIPSE,
+    SHAPE_ROUNDED,
+    SHAPE_RING,
+    SHAPE_QUAD,
+    SHAPE_FRAME,
+    SHAPE_OUTLINE
+} shape_kind_t;
+
+static PGX_THREAD_LOCAL struct shape_s {
+    shape_kind_t kind;
+    float x, y, w, h; /* the middle of round shapes, the upper left corner of a rounded rectangle */
+    float rx, ry;
+    float from, to; /* angles of a ring */
+    float width;
+    uint8_t cap0, cap1;
+    const point* corners;    /* of a quad */
+    const pgx_v_shape* path; /* of an outline */
+    const float* matrix;
+    bool thin;
+    bool closed;  /* ring */
+    bool as_path; /* an outline that the original library draws like any path */
+} shape;
+
 /* paint a shape without stencil: everything up to the draw commands */
+/* Nearly always it is a colour, painted over what is there: then this does what the long way in start_direct() would,
+   with one look at the list. */
+static bool plainly(const pgx_v_paint* q, float alpha) {
+    const uint32_t mode = pgx_v.blend;
+    if (!q || q->type != PGX_VG_PAINT_COLOR || pgx_i.no_plain || !(q->opacity > 0) || !(alpha > 0))
+        return false;
+    if (mode != PGX_BL_SRC_OVER && !((mode == PGX_BL_SRC || mode == PGX_BL_SIMPLE) && opaque(q, alpha)))
+        return false;
+
+    uint32_t* w = pgx_i_room(16);
+    if (!w)
+        return false;
+
+    const uint32_t code = CODE(PGX_I_PLAIN_AT);
+    pgx_i_keep(&w, PGX_REG_CONST(0), 0);
+    pgx_i_keep(&w, PGX_REG_CONST(1), 0);
+    pgx_i_keep_code(&w, code);
+    if (!PGX_I_VG) {
+        pgx_i_keep(&w, PGX_REG_CONST(2), 0x80808080u);
+        pgx_i_keep(&w, PGX_REG_CONST(3), 0x20202020u);
+    }
+
+    pgx_i_keep(&w, PGX_REG_ROP, PGX_BL_SRC_OVER);
+    pgx_i_keep(&w, PGX_REG_DRAW_COLOR, colour_of(q, alpha));
+    pgx_i_end(w);
+
+    return true;
+}
+
 static bool start_direct(const float* box, const float* m, float grow, const pgx_v_paint* q, float alpha,
                          bool unclipped) {
     painting p;
     if (enter())
         return false;
     g.fanless = true;
+    g.lines = PGX_I_VG && shape.kind == SHAPE_OUTLINE && shape.thin;
+    g.shape = true;
     g.unclipped = unclipped;
+    /* Without vector unit the original library sets the clip rectangle of the program again after thin pieces of round
+       corners. That ends a temporary one even if nothing of the shape is visible. */
+    g.anyway = !PGX_I_VG && pgx_i.temp_clip && (shape.kind == SHAPE_ROUNDED || shape.kind == SHAPE_ELLIPSE);
     const bool drawn = visible(box, m, grow);
-    g.unclipped = g.fanless = false;
-    if (!drawn || !ready_paint(q) || !paint(q, m, alpha, &p)) {
+    g.unclipped = g.fanless = g.lines = g.shape = g.anyway = false;
+    if (drawn && plainly(q, alpha)) {
+        matrix_off();
+        take_matrix(m);
+        g.quick = false;
+        return true;
+    }
+
+    /* Even if nothing is visible the original library leaves its blend mode behind, and looks at the paint first. */
+    const bool colour = q && (q->type == PGX_VG_PAINT_COLOR || pgx_v_plain(q));
+    if (!drawn && colour) {
+        if (q->type != PGX_VG_PAINT_COLOR)
+            (void)ready_paint(q);
+        leave();
+        /* thin translucent outlines are paths there, except for lines */
+        if (q->opacity > 0 && !pgx_i.keep_state && !(shape.kind == SHAPE_OUTLINE && !width_first))
+            leave_mode();
+        return false;
+    }
+
+    if ((!drawn && lacks_gradient(q)) || !ready_paint(q) || !paint(q, m, alpha, &p)) {
         leave();
         return false;
     }
@@ -4446,7 +5515,7 @@ static bool start_direct(const float* box, const float* m, float grow, const pgx
     if (pgx_v.blend & PGX_BLOP_SRC_PREMULT && !p.texel) { /* rounded by the GPU in the original library */
         if (!(alpha < 1))
             p.fill = scale_alpha(q->color, pgx_i_minf(1, q->opacity));
-        else if (q->plain)
+        else if (pgx_v_plain(q))
             p.fill = (p.fill & 0xff000000u) | (scale_all(q->color, alpha) & 0xffffffu);
         p.premultiply = p.fill >> 24 != 255;
     }
@@ -4476,6 +5545,11 @@ static bool start_direct(const float* box, const float* m, float grow, const pgx
         pgx_i_set(PGX_REG_ROP_COLOR, p.color); /* the original library takes the opacity for it */
     if (!p.texel)
         pgx_i_set(PGX_REG_DRAW_COLOR, p.fill);
+    if (!drawn) {
+        leave_drawn(q, true);
+        return false;
+    }
+
     matrix_off();
     take_matrix(m);
     g.quick = false;
@@ -4486,11 +5560,11 @@ static bool start_direct(const float* box, const float* m, float grow, const pgx
 /* Lines not wider than a pixel: one pixel wide, with less alpha. The vector unit draws lines and curves like that
    itself. */
 static bool thin_quads(void) {
-    return pen.outline && (g.direct || !g.aa);
+    return pen.outline && !pen.seamless && (g.direct || !g.aa);
 }
 
 static point thin_place(point p) {
-    return thin_quads() ? moved(p) : p;
+    return thin_quads() || pgx_v.projected ? moved(p) : p;
 }
 
 static void thin_move(point p) {
@@ -4501,7 +5575,7 @@ static void thin_to(point p) {
     const point from = g.p;
     g.p = p;
     if (!thin_quads()) {
-        float_piece((const point[2]){from, p}, 2, PGX_DRAW_THIN_LINE | g.aa);
+        float_piece((const point[2]){from, p}, 2, tiled(PGX_DRAW_THIN_LINE) | g.aa);
         return;
     }
 
@@ -4512,7 +5586,11 @@ static void thin_to(point p) {
         return;
 
     const float nx = -0.5f * dy / l, ny = 0.5f * dx / l;
-    float v[24] = {from.x + nx, from.y + ny, p.x + nx, p.y + ny, p.x - nx, p.y - ny, from.x - nx, from.y - ny};
+    const float corner[8] = {from.x + nx, from.y + ny, p.x + nx,    p.y + ny,
+                             p.x - nx,    p.y - ny,    from.x - nx, from.y - ny};
+    float v[24]; /* room for cutting, which is not cleared */
+    for (int i = 0; i < 8; i++)
+        v[i] = corner[i];
     place(v, 4, g.aa);
 }
 
@@ -4524,7 +5602,7 @@ static void thin_quad(point a, point e) {
     a = thin_place(a);
     e = thin_place(e);
     const point v[3] = {g.p, a, e};
-    float_piece(v, 3, PGX_DRAW_THIN_QUADRATIC | g.aa);
+    float_piece(v, 3, tiled(PGX_DRAW_THIN_QUADRATIC) | g.aa);
     g.p = e;
 }
 
@@ -4532,8 +5610,8 @@ static void thin_cubic(point a, point b, point e) {
     a = thin_place(a);
     b = thin_place(b);
     e = thin_place(e);
-    const point v[4] = {g.p, a, b, e};
-    float_piece(v, 4, PGX_DRAW_THIN_CUBIC | g.aa);
+    const point v[4] = {arc_again ? thin_place(arc_from) : g.p, a, b, e};
+    float_piece(v, 4, tiled(PGX_DRAW_THIN_CUBIC) | g.aa);
     g.p = e;
 }
 
@@ -4551,13 +5629,16 @@ static void thin_close(void) {
 }
 
 static void add_thin(const pgx_v_shape* s, const float* m) {
-    static const sink k = {thin_move,   thin_line,         thin_quad, thin_cubic, thin_close,
-                           thin_border, thin_border_close, 0,         0,          0};
-    if (pgx_i_dev.vg && !pgx_v.dashes && !g.cut && affine(m)) {
+    static const sink k = {thin_move,         thin_line, thin_quad, thin_cubic, thin_close, thin_border,
+                           thin_border_close, 0,         0,         0,          0,          0};
+    if (PGX_I_VG && !pgx_v.dashes && !g.cut && (affine(m) || pgx_v.projected)) {
         take_matrix(geometry(m));
-        if (!thin_quads())
+        if (!thin_quads() && !pgx_v.projected)
             vertex_matrix(geometry(m));
-        if (!walk(s, &k))
+        if (single_line(s)) {
+            thin_move((point){s->data[0], s->data[1]});
+            thin_line((point){s->data[2], s->data[3]});
+        } else if (!walk(s, &k))
             pgx_v_error(PGX_VG_ERR_INVALID_VERTEX_DATA);
         matrix_off();
         return;
@@ -4572,6 +5653,8 @@ static void add_thin(const pgx_v_shape* s, const float* m) {
 /* Programs of strokes that need no stencil. The pieces are painted one over the other, and the ROP only smoothes their
    edges. The colour is already multiplied by its alpha if the mode asks for that; like in the original library, that
    happens again here unless the mode is "source over". */
+static const pgx_word over = {LO_OUT, HI_END | HI(1, 1, 0, 3, 0, 0, 2, 1, 4, 0, 0)};
+
 static void direct_program(uint32_t mode, bool opaque) {
     const uint32_t fs = mode & 15, fd = mode >> 8 & 15;
     const bool again = mode & PGX_BLOP_SRC_PREMULT && (fs != PGX_BF_ONE || fd != PGX_BF_INVSRCALPHA);
@@ -4587,7 +5670,6 @@ static void direct_program(uint32_t mode, bool opaque) {
     }
 
     if (fs == PGX_BF_ONE && fd == PGX_BF_INVSRCALPHA) { /* nearly always */
-        static const pgx_word over = {LO_OUT, HI_END | HI(1, 1, 0, 3, 0, 0, 2, 1, 4, 0, 0)};
         pgx_i_code(CODE_PRELOAD(0, 1, 1) | CODE(pgx_i_program(&over, 1)));
         return;
     }
@@ -4606,8 +5688,6 @@ static void direct_program(uint32_t mode, bool opaque) {
     pgx_i_code(CODE_PRELOAD(0, 1, 1) | CODE(pgx_i_program(w, n)));
 }
 
-/* The original library paints one colour without stencil if the lines are thin, or if it does no harm that pieces
-   overlap. alpha: of a thin line. False: it needs the stencil. */
 /* Does a rectangle in the coordinates of the path lie beside what can be drawn? */
 static PGX_RARE bool beside(const float* r, const float* m, float margin) {
     const float w = 0.5f * (r[2] - r[0]), h = 0.5f * (r[3] - r[1]);
@@ -4619,22 +5699,159 @@ static PGX_RARE bool beside(const float* r, const float* m, float margin) {
            || c.y - y >= (float)pgx_i_min(pgx_i.clip[3], pgx_i.tex[0].h);
 }
 
-/* The original library decides with the frame of the line and a margin of three pixels whether a line is visible, so
-   long miters can be missing at the border. Near it that decides here too. */
-static PGX_RARE bool visible_at_border(const float* box, const float* m, float width, bool found) {
-    float frame[4];
-    stroke_frame(box, m, width, frame);
-    if (beside(frame, m, 3))
-        return false;
+/* How far the original library takes a line to reach when it looks for its place on the screen. A line that is thin
+   after the matrix counts as one pixel, in the coordinates of the path, and has no ends. */
+static float reach_of_line(const float* m, float width) {
+    float x = width, y = width;
+    bool scaled = PGX_I_VG || width <= 1 || cutter.matrix;
+    if (pgx_v.lettering)
+        scaled = false;
+    if (scaled) {
+        x *= row_x(m);
+        y *= row_y(m);
+    }
 
-    const float pixel = pixel_along(pgx_i_minf(row_x(m), row_y(m)));
+    const float most = pgx_i_maxf(x, y);
+    const bool even = fabsf(x - y) <= 1e-5f * (PGX_I_VG ? pgx_i_minf(x, y) : most);
+    if (even ? x < 1 || (x <= 1 && y <= 1) : x <= 1 && y <= 1)
+        return 0.5f;
 
-    return found || visible(frame, m, 4 * pixel);
+    const float line = PGX_I_VG || width <= 1 ? width : most;
+    const bool ends = pgx_v.cap0 != PGX_VG_CAP_BUTT || pgx_v.cap1 != PGX_VG_CAP_BUTT;
+
+    return ends ? 0.5f * line + (line + 1) : 0.5f * line;
 }
 
+/* the box of the original library around a shape on the screen: x0, y0, x1, y1 */
+static void screen_box(const float* box, const float* m, uint8_t rule, float width, float* r) {
+    float grow = rule == PGX_VG_STROKE ? reach_of_line(m, width) : 0.5f, x = 4, y = 1;
+
+    const bool upright = m[1] == 0 && m[3] == 0;
+    float grow_y = grow;
+    if (pgx_v.has_global || !upright || m[0] != 1 || m[4] != 1 || m[2] != 0 || m[5] != 0) {
+        const float kx = pixel_along(upright ? fabsf(m[0]) : row_x(m)),
+                    ky = pixel_along(upright ? fabsf(m[4]) : row_y(m));
+        x = 4 * kx;
+        y = 4 * ky;
+        if (!PGX_I_VG) {
+            grow_y = grow * ky;
+            grow *= kx;
+        } else if (!(upright ? fabsf(m[4]) > 0.001f : row_y(m) > 0.001f)) {
+            x = 4;
+        }
+    }
+
+    const float b[4] = {(float)pgx_i_floor(box[0]) - grow - x, (float)pgx_i_floor(box[1]) - grow_y - y,
+                        (float)pgx_i_ceil(box[2]) + grow + x, (float)pgx_i_ceil(box[3]) + grow_y + y};
+    for (int i = 0; i < 2; i++) {
+        const float* n = m + 3 * i;
+        const float u0 = n[0] * b[0], u1 = n[0] * b[2], v0 = n[1] * b[1], v1 = n[1] * b[3];
+        r[i] = pgx_i_minf(u0, u1) + pgx_i_minf(v0, v1) + n[2];
+        r[2 + i] = pgx_i_maxf(u0, u1) + pgx_i_maxf(v0, v1) + n[2];
+    }
+}
+
+/* Near the border the box of the original library decides whether a line is visible, so long miters can be missing
+   there. */
+static PGX_RARE bool visible_at_border(const float* box, const float* m, float width, bool found) {
+    float r[4];
+    screen_box(box, m, PGX_VG_STROKE, pgx_v.width, r);
+    if (r[2] <= (float)pgx_i.clip[0] || r[3] <= (float)pgx_i.clip[1]
+        || r[0] >= (float)pgx_i_min(pgx_i.clip[2], pgx_i.tex[0].w)
+        || r[1] >= (float)pgx_i_min(pgx_i.clip[3], pgx_i.tex[0].h))
+        return false;
+
+    stroke_frame(box, m, width, r);
+
+    return found || visible(r, m, width + 8 * pixel_along(pgx_i_minf(row_x(m), row_y(m))));
+}
+
+/* The lines of letters are as wide on the screen whatever the matrix is, so in the units of the font each direction has
+   its own width. */
+static bool letter_visible(const float* box, const float* m, float width) {
+    const float grow = 0.5f * width * (pgx_v.join == PGX_VG_JOIN_MITER ? pgx_i_maxf(1.5f, pgx_v.miter) : 1.5f);
+    const float x = grow / pgx_i_maxf(1e-6f, row_x(m)), y = grow / pgx_i_maxf(1e-6f, row_y(m));
+    const float wider[4] = {box[0] - x, box[1] - y, box[2] + x, box[3] + y};
+
+    return visible(wider, m, 0);
+}
+
+static PGX_RARE bool beside_target(const float* box, const float* m, uint8_t rule, float width) {
+    float r[4];
+    screen_box(box, m, rule, width, r);
+
+    return r[2] <= 0 || r[3] <= 0 || r[0] >= (float)pgx_v.w || r[1] >= (float)pgx_v.h;
+}
+
+PGX_RARE bool pgx_v_beside_target(const float* box, const float* m) {
+    return beside_target(box, m, PGX_VG_FILL_NON_ZERO, 0);
+}
+
+/* ---- what the cutter leaves of a path, for the buffers of the application */
+static void count(uint32_t numbers) {
+    cut_segments++;
+    cut_numbers += numbers;
+}
+
+static void count_point(point p) {
+    (void)p;
+    count(2);
+}
+
+static void count_quad(point a, point p) {
+    (void)a;
+    (void)p;
+    count(4);
+}
+
+static void count_cubic(point a, point b, point p) {
+    (void)a;
+    (void)b;
+    (void)p;
+    count(6);
+}
+
+static void count_close(void) {
+    count(0);
+}
+
+static const sink count_sink = {count_point, count_point, count_quad, count_cubic, count_close, count_point,
+                                count_close, 0,           0,          0,           0,           0};
+
+/* A path outside the target is not drawn, but the original library reports its arcs without length nevertheless. */
+static PGX_RARE void check_arcs(const pgx_v_shape* s, const float* box, const float* m, uint8_t rule, float width) {
+    if (s->ns <= 32) { /* faster than to find out whether it is beside the target */
+        size_t i = 0;
+        for (; i + 4 <= s->ns; i += 4) { /* four at once: a byte of zero is an arc */
+            uint32_t codes;
+            memcpy(&codes, s->seg + i, 4);
+            codes = (codes & 0x01010101u * PGX_VG_PRIM_MASK) ^ 0x01010101u * PGX_VG_PRIM_ARC;
+            if ((codes - 0x01010101u) & 0x80808080u)
+                break;
+        }
+
+        while (i < s->ns && (s->seg[i] & PGX_VG_PRIM_MASK) != PGX_VG_PRIM_ARC)
+            i++;
+        if (i == s->ns)
+            return;
+    }
+
+    if (!pgx_i.cl || pgx_i.cl->flags & PGX_CL_FULL || beside_target(box, geometry(m), rule, width))
+        return;
+
+    for (size_t i = 0; i < s->ns; i++)
+        if (kind_of(s->seg[i]) == PGX_VG_PRIM_ARC) {
+            path_matrix = identity;
+            walk(s, &count_sink);
+            return;
+        }
+}
+
+/* The original library paints one colour without stencil if the lines are thin, or if it does no harm that pieces
+   overlap. alpha: of a thin line. False: it needs the stencil. */
 static bool stroke_directly(const pgx_v_shape* s, const float* box, const float* m, float width, const pgx_v_paint* q,
                             bool thin_line, float alpha) {
-    if (!q || q->type != PGX_VG_PAINT_COLOR || pgx_v.masking)
+    if (!q || q->type != PGX_VG_PAINT_COLOR || pgx_v_masks())
         return false;
 
     uint32_t colour = scale_alpha(q->color, pgx_i_minf(1, q->opacity));
@@ -4646,10 +5863,11 @@ static bool stroke_directly(const pgx_v_shape* s, const float* box, const float*
         return true;
 
     g.fanless = thin_line;
-    g.lines = thin_line && pgx_i_dev.vg && !pgx_v.dashes;
+    g.lines = thin_line && PGX_I_VG && !pgx_v.dashes;
     bool drawn = q->opacity > 0;
     if (drawn) {
-        drawn = visible(box, geometry(m), pgx_v_stroke_grow(m, width));
+        drawn = pgx_v.lettering ? letter_visible(box, geometry(m), width)
+                                : visible(box, geometry(m), pgx_v_stroke_grow(m, width));
         if ((!drawn || !g.inside) && !pgx_v.exact_thin && !cutter.matrix && affine(m))
             drawn = visible_at_border(box, m, thin_line ? width / alpha : width, drawn);
     }
@@ -4657,20 +5875,48 @@ static bool stroke_directly(const pgx_v_shape* s, const float* box, const float*
     g.fanless = g.lines = false;
     if (!drawn) {
         leave();
+        check_arcs(s, box, m, PGX_VG_STROKE, width);
         return true;
+    }
+
+    if (!g.cut) { /* the box may come from the program and be too small, which hides nothing here */
+        for (int i = 0; i < 4; i++) {
+            g.box[i] = g.clip[i];
+            g.guard[i] = (float)g.clip[i] + (i < 2 ? -4.0f : 4.0f);
+        }
     }
 
     if (mode & PGX_BLOP_SRC_PREMULT)
         colour = scale_rgb(colour);
     if (thin_line)
         colour = scale_all(colour, alpha);
-    pgx_i_set(PGX_REG_CONST(0), 0); /* the programs take their zero from here */
-    pgx_i_set(PGX_REG_DRAW_COLOR, colour);
-    pgx_i_set(PGX_REG_MATMULT, PGX_MATMULT_TRANSLATE);
-    if (pgx_v.blend & (OPERATIONS | TARGET_KEYS) && (mode & 0xf0f) != PGX_BL_SRC_OVER) {
+
+    /* nearly always the program is one word; then its registers follow at once */
+    const bool keyed = (pgx_v.blend & PGX_BLOP_SRC_CKEY) != 0,
+               operations = pgx_v.blend & (OPERATIONS | TARGET_KEYS) && ((mode & 0xf0f) != PGX_BL_SRC_OVER || keyed),
+               simple = !operations && (mode & 0xf0f) == PGX_BL_SRC_OVER && !(opaque && !thin_line);
+    const uint32_t code = simple ? CODE_PRELOAD(0, 1, 1) | CODE(pgx_i_program(&over, 1)) : 0;
+    uint32_t* w = pgx_i_room(12);
+    if (w) {
+        uint32_t known = pgx_i.known[PGX_REG_DRAW_COLOR / 128];
+        pgx_i_keep(&w, PGX_REG_CONST(0), 0); /* the programs take their zero from here */
+        pgx_i_keep_in(&known, &w, PGX_REG_DRAW_COLOR, colour);
+        pgx_i_keep_in(&known, &w, PGX_REG_MATMULT, PGX_MATMULT_TRANSLATE);
+        if (simple) {
+            uint32_t programs = pgx_i.known[PGX_REG_ROP / 128];
+            pgx_i_keep_in(&programs, &w, PGX_REG_ROP, 1);
+            pgx_i_keep_code_in(&known, &programs, &w, code);
+            pgx_i.known[PGX_REG_ROP / 128] = programs;
+        }
+
+        pgx_i.known[PGX_REG_DRAW_COLOR / 128] = known;
+        pgx_i_end(w);
+    }
+
+    if (operations) {
         user_operands(false);
         pgx_i_foreign_blend(pgx_v.blend | PGX_BLOP_NO_USE_ROPBL, PGX_NOTEX);
-    } else
+    } else if (!simple)
         direct_program(mode, opaque && !thin_line && (mode & 0xf0f) == PGX_BL_SRC_OVER);
     matrix_off();
     if (thin_line)
@@ -4678,6 +5924,8 @@ static bool stroke_directly(const pgx_v_shape* s, const float* box, const float*
     else
         stroke(s, m, width);
     leave_drawn(q, true);
+    if (!pgx_i.keep_state)
+        pgx_i.left_blend &= ~PGX_BLOP_SRC_PREMULT; /* the colour had it already */
 
     return true;
 }
@@ -4691,7 +5939,6 @@ static uint32_t result(uint32_t old) {
 
     if (e & PGX_VG_ERR_NO_RADIAL_ENABLED) { /* from the next shape on it is a colour like any other */
         g.reported->type = PGX_VG_PAINT_COLOR;
-        g.reported->plain = false;
     }
 
     return e & ~PGX_VG_ERR_NO_RADIAL_ENABLED; /* only pgx_vg_get_error() tells that */
@@ -4722,46 +5969,21 @@ static bool beyond(const float* r) {
     return r[0] < RANGE_MIN || r[1] < RANGE_MIN || r[2] > RANGE_MAX || r[3] > RANGE_MAX;
 }
 
-/* the box of the original library around a shape on the screen: x0, y0, x1, y1 */
-static void screen_box(const float* box, const float* m, uint8_t rule, float width, float* r) {
-    float grow = 0.5f, x = 4, y = 1;
-    if (rule == PGX_VG_STROKE) {
-        grow = 0.5f * width;
-        if (pgx_v.cap0 != PGX_VG_CAP_BUTT || pgx_v.cap1 != PGX_VG_CAP_BUTT)
-            grow += width + 1;
-    }
-
-    const bool upright = m[1] == 0 && m[3] == 0;
-    float grow_y = grow;
-    if (!upright || m[0] != 1 || m[4] != 1 || m[2] != 0 || m[5] != 0) {
-        const float kx = pixel_along(upright ? fabsf(m[0]) : row_x(m)),
-                    ky = pixel_along(upright ? fabsf(m[4]) : row_y(m));
-        x = 4 * kx;
-        y = 4 * ky;
-        if (!pgx_i_dev.vg) {
-            grow_y = grow * ky;
-            grow *= kx;
-        }
-    }
-
-    const float b[4] = {(float)pgx_i_floor(box[0]) - grow - x, (float)pgx_i_floor(box[1]) - grow_y - y,
-                        (float)pgx_i_ceil(box[2]) + grow + x, (float)pgx_i_ceil(box[3]) + grow_y + y};
-    for (int i = 0; i < 2; i++) {
-        const float* n = m + 3 * i;
-        const float u0 = n[0] * b[0], u1 = n[0] * b[2], v0 = n[1] * b[1], v1 = n[1] * b[3];
-        r[i] = pgx_i_minf(u0, u1) + pgx_i_minf(v0, v1) + n[2];
-        r[2 + i] = pgx_i_maxf(u0, u1) + pgx_i_maxf(v0, v1) + n[2];
-    }
-}
-
 /* Saves the exact calculation for nearly everything: is the box within the range with more than enough room around it?
  */
 static bool well_within(const float* box, const float* m, uint8_t rule, float width) {
+    const float line = rule == PGX_VG_STROKE ? 1.5f * width + 2 : 2;
+    if (only_moves(m)) {
+        const float far = 70 + 19 * line, x0 = RANGE_MIN + far - m[2], y0 = RANGE_MIN + far - m[5],
+                    size = RANGE_MAX - RANGE_MIN - 2 * far;
+        return box[0] > x0 && box[1] > y0 && box[2] < x0 + size && box[3] < y0 + size;
+    }
+
     const float a = fabsf(m[0]), b = fabsf(m[1]), c = fabsf(m[3]), d = fabsf(m[4]);
     if (!(b <= 8 * (c + d) && c <= 8 * (a + b)))
         return false;
 
-    const float line = rule == PGX_VG_STROKE ? 1.5f * width + 2 : 2, room = 70 + (17 + a + b + c + d) * line;
+    const float room = 70 + (17 + a + b + c + d) * line;
     const float w = 0.5f * (box[2] - box[0]), h = 0.5f * (box[3] - box[1]), x = box[0] + w, y = box[1] + h;
     const float cx = m[0] * x + m[1] * y + m[2], cy = m[3] * x + m[4] * y + m[5];
     const float ex = a * w + b * h, ey = c * w + d * h, middle = 0.5f * (RANGE_MIN + RANGE_MAX);
@@ -4771,26 +5993,31 @@ static bool well_within(const float* box, const float* m, uint8_t rule, float wi
     return fabsf(cx - middle) + ex < most && fabsf(cy - middle) + ey < most;
 }
 
-static bool out_of_range(const float* box, const float* m, uint8_t rule, float width) {
+/* seen: the box of the shape on the screen, if it leaves the range */
+static bool leaves_range(const float* box, const float* m, uint8_t rule, float width, float* seen) {
     if (well_within(box, m, rule, width) || !affine(m))
         return false;
-    if ((m[0] == 0 && m[1] == 0) || (m[3] == 0 && m[4] == 0))
-        return false; /* nothing is visible */
 
-    float r[4];
-    screen_box(box, m, rule, width, r);
+    screen_box(box, m, rule, width, seen);
 
-    return beyond(r) && refused(r);
+    return beyond(seen);
+}
+
+static bool out_of_range(const float* box, const float* m, uint8_t rule, float width) {
+    float seen[4];
+
+    return leaves_range(box, m, rule, width, seen) && refused(seen);
 }
 
 /* See fill_nowhere(): then something lies outside of the box, which shows in the pixels right at it. */
 PGX_INLINE bool begins_empty(const pgx_v_shape* s) {
-    return !pgx_i_dev.vg && s->ns && (s->seg[0] & PGX_VG_PRIM_MASK) >= PGX_VG_PRIM_POLYGON && !cutter.matrix && s->nd
-           && s->data[0] < 2;
+    return !PGX_I_VG && s->ns && kind_of(s->seg[0]) >= PGX_VG_PRIM_POLYGON && !cutter.matrix && s->nd && s->data[0] < 2;
 }
 
 PGX_INLINE void draw(const pgx_v_shape* s, const float* box, const float* m, const pgx_v_paint* q, uint8_t rule) {
     float width = pgx_v.width;
+    unseen = q && pgx_v_plain(q) && beside_target(box, geometry(m), rule, width);
+
     if (rule == PGX_VG_STROKE) {
         float alpha = 1;
         bool thin_line = false;
@@ -4804,26 +6031,52 @@ PGX_INLINE void draw(const pgx_v_shape* s, const float* box, const float* m, con
             }
         }
 
-        if ((alpha < 1 && !thin_line) || !stroke_directly(s, box, m, width, q, thin_line, alpha)) {
+        if ((alpha < 1 && !thin_line) || pgx_i.compressed || !stroke_directly(s, box, m, width, q, thin_line, alpha)) {
             const bool cut_off = !pgx_v.exact_thin && affine(m);
             float frame[4];
             if (cut_off)
                 stroke_frame(box, geometry(m), cutter.matrix ? cut_width(m, width) : width, frame);
 
-            if (pgx_v_begin(cut_off ? frame : box, geometry(m), cut_off ? 0 : pgx_v_stroke_grow(m, width), q,
-                            PGX_VG_STROKE)) {
+            line_box = box;
+            const bool begun = pgx_v_begin(cut_off ? frame : box, geometry(m),
+                                           cut_off ? 0 : pgx_v_stroke_grow(m, width), q, PGX_VG_STROKE);
+            line_box = 0;
+
+            if (begun) {
                 start_adding();
                 if (thin_line)
                     add_thin(s, m);
                 else
                     stroke(s, m, width);
-                pgx_v_end(PGX_VG_STROKE, q, m, pgx_v.exact_thin || (thin_line && q->plain) ? alpha : 1);
-            }
+                pgx_v_end(PGX_VG_STROKE, q, m,
+                          pgx_v.exact_thin || (thin_line && (pgx_v_plain(q) || q->type == PGX_VG_PAINT_COLOR)) ? alpha
+                                                                                                               : 1);
+            } else
+                check_arcs(s, box, m, rule, width);
         }
     } else if (pgx_v_begin(box, geometry(m), begins_empty(s) ? 1 / pgx_v_scale(m) : 0, q, rule)) {
         pgx_v_add_fill(s, geometry(m));
         pgx_v_end(rule, q, m, 1);
-    }
+    } else
+        check_arcs(s, box, m, rule, width);
+}
+
+/* picogfx does not store what is left, so it needs no buffer. But as in the original library a path is only drawn if it
+   would fit into the one that the application has bound. */
+static PGX_RARE bool fits_buffer(const pgx_v_shape* s) {
+    if (!pgx_v.cut_buffer || pgx_v.exact_paths)
+        return true;
+
+    cut_segments = cut_numbers = 0;
+    walk(s, &count_sink);
+    if (cut_segments <= pgx_v.cut_segments && cut_numbers <= pgx_v.cut_numbers)
+        return true;
+
+    /* If it may allocate one, the original library does so and forgets the other. */
+    if (pgx_v.cut_alloc)
+        pgx_v.cut_buffer = false;
+
+    return pgx_v.cut_alloc;
 }
 
 /* A path beyond the range of the GPU, see the cutter */
@@ -4831,30 +6084,79 @@ static PGX_RARE void draw_cut(const pgx_v_shape* s, const float* m, const pgx_v_
     const float half = 0.5f * pgx_v.width;
     float box[4];
 
+    /* What is left of the path has no matrix in the original library, and with the vector unit neither has a locked
+       paint. */
+    pgx_v.last_moves = false;
+    own_paint = PGX_I_VG ? identity : matrix_left();
     cutter.matrix = m;
     cutter.low = half - 507;
     cutter.high = 1531 - half;
-    if (pgx_v_bounds(s, box))
-        draw(s, box, m, q, rule);
-    else
+    if (!pgx_v_bounds(s, box))
         pgx_v_error(PGX_VG_ERR_INVALID_VERTEX_DATA);
+    else if (!fits_buffer(s))
+        pgx_v_error(PGX_VG_ERR_BAD_BUFFER);
+    else
+        draw(s, box, m, q, rule);
     cutter.matrix = 0;
+    own_paint = 0;
 }
 
-uint32_t pgx_v_draw(const pgx_v_shape* s, const float* box, const float* m, const pgx_v_paint* q, uint8_t rule) {
+/* What the setters accept without a word, like those of the original library: 0 = can be drawn */
+uint32_t pgx_v_check(const pgx_v_paint* q) {
+    if (!q)
+        return pgx_v_error(PGX_VG_ERR_BAD_HANDLE);
+    if (pgx_v.rule == PGX_VG_STROKE && !(pgx_v.width > 0))
+        return pgx_v_error(PGX_VG_ERR_INVALID_STROKE_WIDTH);
+    if (!(q->opacity > 0))
+        return pgx_v_error(PGX_VG_ERR_INVALID_OPACITY);
+
+    return 0;
+}
+
+/* the other way round for shapes that are no paths; only one of two errors is reported */
+static uint32_t check_shape(const pgx_v_paint* q) {
+    return q && !(q->opacity > 0) ? pgx_v_error(PGX_VG_ERR_INVALID_OPACITY) : pgx_v_check(q);
+}
+
+bool pgx_v_well_within(const float* box, const float* m, float width) {
+    return well_within(box, m, pgx_v.rule, width);
+}
+
+bool pgx_v_refuses(const float* box, const float* m, float width) {
+    const bool refusal = out_of_range(box, m, pgx_v.rule, width);
+    cutter.due = false;
+
+    return refusal;
+}
+
+/* of a file, which does not need a path */
+uint32_t pgx_v_draw_checked(const pgx_v_shape* s, const float* box, const float* m, const pgx_v_paint* q) {
+    const uint32_t error = pgx_v_check(q);
+    if (error)
+        return error;
+
+    pgx_v_remember(m);
+
+    return pgx_v_draw(s, box, m, q, pgx_v.rule);
+}
+
+/* The stencil fits. */
+PGX_INLINE uint32_t draw_checked(const pgx_v_shape* s, const float* box, const float* m, const pgx_v_paint* q,
+                                 uint8_t rule) {
     const bool far_away = far_shape;
     far_shape = false;
-
     if (pgx_v.blend & PGX_BLOP_SRC_CKEY && q && q->type == PGX_VG_PAINT_COLOR && q->color == pgx_i.constant[2])
         return 0;
 
     uint32_t old = pgx_v.error;
     pgx_v.error = 0;
-    cutter.due = false;
+    cutter.due = gave_up = false;
     if (!pgx_v.lettering && !far_away && out_of_range(box, m, rule, pgx_v.width))
         return result(old);
 
-    if (cutter.due && !pgx_v.exact_paths)
+    if (cutter.due && rule > PGX_VG_FILL_NON_ZERO)
+        pgx_v_error(PGX_VG_ERR_INVALID_FILL_RULE);
+    else if (cutter.due && !pgx_v.exact_paths)
         draw_cut(s, m, q, rule);
     else
         draw(s, box, m, q, rule);
@@ -4862,82 +6164,87 @@ uint32_t pgx_v_draw(const pgx_v_shape* s, const float* box, const float* m, cons
     return result(old);
 }
 
-/* Shapes without stencil, in the pieces of the original library */
-typedef enum shape_kind_e {
-    SHAPE_DISC,
-    SHAPE_CIRCLE,
-    SHAPE_ELLIPSE,
-    SHAPE_ROUNDED,
-    SHAPE_RING,
-    SHAPE_QUAD,
-    SHAPE_FRAME,
-    SHAPE_OUTLINE
-} shape_kind_t;
+static uint32_t draw_fitting(const pgx_v_shape* s, const float* box, const float* m, const pgx_v_paint* q,
+                             uint8_t rule) {
+    return draw_checked(s, box, m, q, rule);
+}
 
-static PGX_THREAD_LOCAL struct shape_s {
-    shape_kind_t kind;
-    float x, y, w, h; /* the middle of round shapes, the upper left corner of a rounded rectangle */
-    float rx, ry;
-    float from, to; /* angles of a ring */
-    float width;
-    uint8_t cap0, cap1;
-    const point* corners;    /* of a quad */
-    const pgx_v_shape* path; /* of an outline */
-    const float* matrix;
-    bool thin;
-    bool closed; /* ring */
-} shape;
+uint32_t pgx_v_draw(const pgx_v_shape* s, const float* box, const float* m, const pgx_v_paint* q, uint8_t rule) {
+    if (pgx_i.cl && !stencil_fits()) {
+        far_shape = false;
+        return no_stencil(); /* also for what would not need it, like in the original library */
+    }
+
+    return draw_fitting(s, box, m, q, rule);
+}
 
 #define ROUND                                                                                                          \
     0.55228f /* where the control points of a quarter of a circle are, with the digits of the original library */
 
-/* a quarter of an ellipse from a to e, seen from its middle o; c: the corner of the rectangle around it */
-static void quarter(point o, point a, point c, point e) {
-    const float k = ROUND;
-    const point b = {a.x + k * (c.x - a.x), a.y + k * (c.y - a.y)}, d = {e.x + k * (c.x - e.x), e.y + k * (c.y - e.y)};
-    point m = moved(o);
-    const point p0 = moved(a), p1 = moved(b), p2 = moved(d), p3 = moved(e);
-
-    if (pgx_i_dev.vg) {
+/* a quarter of an ellipse from p0 to p3, seen from its middle m; p1, p2: the control points between them; all after
+   the matrix */
+static void quarter_between(point m, point p0, point p1, point p2, point p3, bool same_centre) {
+    if (PGX_I_VG) {
         uint32_t* w = pgx_i_room(22);
         if (!w)
             return;
 
-        if (shape.kind == SHAPE_ELLIPSE) /* the original library cuts the centre to whole numbers only here */
-            m = (point){(float)(int)m.x, (float)(int)m.y};
+        if (!same_centre) {
+            if (shape.kind == SHAPE_ELLIPSE) /* the original library cuts the centre to whole numbers only here */
+                m = (point){(float)(int)m.x, (float)(int)m.y};
 
-        w[0] = PGX_REG_FAN_X + 0x21cu; /* the same as a float */
-        w[1] = pgx_i_bits(m.x);
-        w[2] = PGX_REG_FAN_Y + 0x204u;
-        w[3] = pgx_i_bits(m.y);
-        w = float_vertex(w + 4, 0, p0);
+            w[0] = PGX_REG_FAN_X + 0x21cu; /* the same as a float */
+            w[1] = pgx_i_bits(m.x);
+            w[2] = PGX_REG_FAN_Y + 0x204u;
+            w[3] = pgx_i_bits(m.y);
+            w += 4;
+        }
+
+        w = float_vertex(w, 0, p0);
         w = float_vertex(w, 1, p1);
         w = float_vertex(w, 2, p2);
         w = float_vertex(w, 3, p3);
         w[0] = PGX_CMD_HOLD | PGX_REG_DRAW_CMD;
-        w[1] = PGX_DRAW_FAN_CUBIC | (g.aa & PGX_AA_E0);
+        w[1] = tiled(PGX_DRAW_FAN_CUBIC) | (g.aa & PGX_AA_E0);
         pgx_i_end(w + 2);
         return;
     }
 
     fan_to_start(m);
+    /* the corner there is not rounded, unlike all others */
+    g.fan[0] = (float)(int32_t)(m.x * 65536) / 65536;
+    g.fan[1] = (float)(int32_t)(m.y * 65536) / 65536;
+    g.fan_cut = true;
     halve_cubic(p0, p1, p2, p3, 0);
 }
 
-static void ellipse_pieces(void) {
-    const point o = {shape.x, shape.y};
-    const float x0 = o.x - shape.rx, x1 = o.x + shape.rx, y0 = o.y - shape.ry, y1 = o.y + shape.ry;
-    const point right = {x1, o.y}, bottom = {o.x, y1}, left = {x0, o.y}, top = {o.x, y0};
+/* c: the corner of the rectangle around it */
+static void quarter(point o, point a, point c, point e) {
+    const float k = ROUND;
+    const point b = {a.x + k * (c.x - a.x), a.y + k * (c.y - a.y)}, d = {e.x + k * (c.x - e.x), e.y + k * (c.y - e.y)};
+    quarter_between(moved(o), moved(a), moved(b), moved(d), moved(e), false);
+}
 
-    quarter(o, right, (point){x1, y1}, bottom);
-    quarter(o, bottom, (point){x0, y1}, left);
-    quarter(o, left, (point){x0, y0}, top);
-    quarter(o, top, (point){x1, y0}, right);
+static void ellipse_pieces(void) {
+    const point o = {shape.x, shape.y}, middle = moved(o);
+    const float x0 = o.x - shape.rx, x1 = o.x + shape.rx, y0 = o.y - shape.ry, y1 = o.y + shape.ry;
+    const point right = moved((point){x1, o.y}), bottom = moved((point){o.x, y1});
+    const point left = moved((point){x0, o.y}), top = moved((point){o.x, y0});
+
+    /* from the middle, as another way rounds differently */
+    const float kx = ROUND * shape.rx, ky = ROUND * shape.ry;
+    const float xa = o.x - kx, xb = o.x + kx, ya = o.y - ky, yb = o.y + ky;
+
+    quarter_between(middle, right, moved((point){x1, yb}), moved((point){xb, y1}), bottom, false);
+    quarter_between(middle, bottom, moved((point){xa, y1}), moved((point){x0, yb}), left, true);
+    quarter_between(middle, left, moved((point){x0, ya}), moved((point){xa, y0}), top, true);
+    quarter_between(middle, top, moved((point){xb, y0}), moved((point){x1, ya}), right, true);
 }
 
 static void rounded_pieces(void) {
-    const float x0 = shape.x, x1 = x0 + shape.rx, x3 = x0 + shape.w, x2 = x3 - shape.rx;
-    const float y0 = shape.y, y1 = y0 + shape.ry, y3 = y0 + shape.h, y2 = y3 - shape.ry;
+    /* The sides are calculated from the middles of the corners, like in the original library. */
+    const float x1 = shape.x + shape.rx, x2 = shape.x + (shape.w - shape.rx), x0 = x1 - shape.rx, x3 = x2 + shape.rx;
+    const float y1 = shape.y + shape.ry, y2 = shape.y + (shape.h - shape.ry), y0 = y1 - shape.ry, y3 = y2 + shape.ry;
     const point a = {x1, y1}, b = {x2, y1}, c = {x2, y2}, d = {x1, y2}; /* the middles of the corners */
     const point top[4] = {{x1, y0}, {x2, y0}, b, a}, right[4] = {{x3, y1}, {x3, y2}, c, b};
     const point bottom[4] = {{x2, y3}, {x1, y3}, d, c}, left[4] = {{x0, y2}, {x0, y1}, a, d};
@@ -4984,12 +6291,10 @@ static void ring_pieces(void) {
 
     if (shape.cap0 == PGX_VG_CAP_ROUND)
         ring_cap(shape.from, shape.cap0, false);
-    if (shape.closed)
+    if (shape.to > shape.from)
         pgx_i_arc(shape.x, shape.y, shape.rx, shape.width, shape.from, shape.to, start, end, g.aa != 0);
     if (shape.cap1 == PGX_VG_CAP_ROUND)
         ring_cap(shape.to, shape.cap1, true);
-    if (!shape.closed && shape.to > shape.from)
-        pgx_i_arc(shape.x, shape.y, shape.rx, shape.width, shape.from, shape.to, start, end, g.aa != 0);
 }
 
 /* A conical gradient has its own matrix in each quadrant, so the ring is divided there. The original library takes the
@@ -5000,7 +6305,7 @@ static void ring_quadrants(const pgx_v_paint* q, bool closed) {
     int quadrant = pgx_i_floor(shape.from / 90);
     float from = shape.from;
 
-    quadrant_matrix(q, quadrant & 3);
+    set_quadrant(q, quadrant & 3);
     if (shape.cap0 == PGX_VG_CAP_ROUND)
         ring_cap(from, shape.cap0, false);
 
@@ -5011,7 +6316,7 @@ static void ring_quadrants(const pgx_v_paint* q, bool closed) {
 
     for (int n = parts; n > 0 && from < shape.to; n--) {
         const float to = pgx_i_minf(90 * (float)(quadrant + 1), shape.to);
-        quadrant_matrix(q, quadrant & 3);
+        set_quadrant(q, quadrant & 3);
         pgx_i_arc(shape.x, shape.y, shape.rx, shape.width, from, to, start, end, g.aa != 0);
         from = to;
         quadrant++;
@@ -5020,12 +6325,8 @@ static void ring_quadrants(const pgx_v_paint* q, bool closed) {
     if (shape.cap1 != PGX_VG_CAP_ROUND)
         return;
 
-    quadrant_matrix(q, pgx_i_floor(shape.to / 90) & 3);
+    set_quadrant(q, pgx_i_floor(shape.to / 90) & 3);
     ring_cap(shape.to, shape.cap1, true);
-}
-
-static bool only_moves(const float* m) {
-    return m[0] == 1 && m[1] == 0 && m[3] == 0 && m[4] == 1;
 }
 
 static void shape_pieces(void) {
@@ -5052,17 +6353,18 @@ static void shape_pieces(void) {
         break;
     case SHAPE_OUTLINE:
         pen.outline = true;
+        /* an ellipse; a rounded rectangle has a line there */
+        pen.seamless =
+            (!shape.thin || shape.as_path) && shape.path->ns > 2 && shape.path->seg[2] == PGX_VG_PRIM_BEZIER_CUBIC;
         if (shape.thin)
             add_thin(shape.path, shape.matrix);
         else {
-            pen.placed = !only_moves(shape.matrix);
-            /* an ellipse; a rounded rectangle has a line there */
-            pen.seamless = shape.path->ns > 2 && shape.path->seg[2] == PGX_VG_PRIM_BEZIER_CUBIC;
+            pen.placed = true; /* before the curves are divided, like in the original library */
             stroke(shape.path, shape.matrix, shape.width);
-            pen.placed = pen.seamless = false;
+            pen.placed = false;
         }
 
-        pen.outline = false;
+        pen.outline = pen.seamless = false;
         break;
     case SHAPE_QUAD:
         piece(shape.corners, 4, PGX_AA_ALL);
@@ -5071,9 +6373,17 @@ static void shape_pieces(void) {
 }
 
 static uint32_t draw_shape(const float* box, const float* m, float grow, const pgx_v_paint* q, float alpha) {
-    const uint32_t old = pgx_v.error;
+    const uint32_t old = pgx_v.error, blend = pgx_v.blend;
     pgx_v.error = 0;
-    if (!start_direct(box, m, grow, q, alpha, shape.kind != SHAPE_RING && clip_ignored(q)))
+    if (pgx_i.overdraw)
+        pgx_v.blend = PGX_BL_ADD;
+
+    const bool drawn = start_direct(box, m, grow, q, alpha, shape.kind != SHAPE_RING && clip_ignored(q));
+    pgx_v.blend = blend;
+    if (!PGX_I_VG && pgx_i.temp_clip && shape.kind == SHAPE_ROUNDED && pgx_v.rule == PGX_VG_FILL_NON_ZERO)
+        pgx_set_clip_pop();
+
+    if (!drawn)
         return result(old);
 
     g.direct = true;
@@ -5083,7 +6393,7 @@ static uint32_t draw_shape(const float* box, const float* m, float grow, const p
     else if (shape.kind == SHAPE_RING)
         ring_quadrants(q, shape.closed);
     else
-        draw_quadrants(q, shape_pieces);
+        draw_quadrants(q, false, shape_pieces);
     g.direct = false;
 
     leave_drawn(q, true);
@@ -5092,19 +6402,70 @@ static uint32_t draw_shape(const float* box, const float* m, float grow, const p
 }
 
 static bool one_colour_only(const pgx_v_paint* q) {
-    return q->type == PGX_VG_PAINT_COLOR || q->plain;
+    return q->type == PGX_VG_PAINT_COLOR || pgx_v_plain(q);
+}
+
+/* Is the shape drawn as a path, which is cut, as large coordinates are enabled? */
+static bool cut_as_path(const float* box, const float* m, bool line) {
+    if (!pgx_v.cut_large || pgx_v.exact_paths)
+        return false;
+
+    const float grow = line ? 0.5f * pgx_v.width : 0;
+    float r[4];
+    if (pgx_v.projected) {
+        for (int i = 0; i < 4; i++) {
+            const point p =
+                apply(m, box[i & 1 ? 2 : 0] + (i & 1 ? grow : -grow), box[i & 2 ? 3 : 1] + (i & 2 ? grow : -grow));
+            if (beyond((const float[4]){p.x, p.y, p.x, p.y}))
+                return true;
+        }
+
+        return false;
+    }
+
+    for (int i = 0; i < 2; i++) {
+        const float* n = m + 3 * i;
+        const float u0 = n[0] * (box[0] - grow), u1 = n[0] * (box[2] + grow), v0 = n[1] * (box[1] - grow),
+                    v1 = n[1] * (box[3] + grow);
+        r[i] = pgx_i_minf(u0, u1) + pgx_i_minf(v0, v1) + n[2];
+        r[2 + i] = pgx_i_maxf(u0, u1) + pgx_i_maxf(v0, v1) + n[2];
+    }
+
+    return beyond(r);
+}
+
+/* the matrix of a shape */
+static void shape_total(pgx_matrix3x3_t m, float* r) {
+    pgx_v_total(m ? &m[0][0] : 0, r);
+    pgx_v.projected = !affine(pgx_v.last);
+    if (pgx_v.projected)
+        pgx_i_copy(r + 6, pgx_v.last + 6, 3 * sizeof *r);
 }
 
 static bool paints_directly(const float* m, const pgx_v_paint* q, const float* box) {
-    if (pgx_v.masking_shapes || !affine(m) || !q || (q->type == PGX_VG_PAINT_GRAD_CONICAL && q->exact))
+    if (pgx_v.masking == PGX_V_MASKING_ALL || !q || (q->type == PGX_VG_PAINT_GRAD_CONICAL && q->exact))
         return false;
 
+    /* The original library divides by the last row of the matrix in lines, rectangles, circles and ellipses as long as
+       it draws them without the stencil, wherever that leads. In everything else it leaves that row out. */
+    if (!affine(m)) {
+        far_shape = false;
+        return pgx_v.projected;
+    }
+
     /* no coordinates that would have to be cut */
+    if (only_moves(m)) {
+        far_shape = !(box[0] + m[2] > -DIRECT && box[1] + m[5] > -DIRECT && box[2] + m[2] < DIRECT
+                      && box[3] + m[5] < DIRECT && box[0] <= box[2] && box[1] <= box[3]);
+        if (!far_shape)
+            return true;
+    }
+
     const float w = 0.5f * (box[2] - box[0]), h = 0.5f * (box[3] - box[1]), x = box[0] + w, y = box[1] + h;
     const float far_x = fabsf(m[0] * x + m[1] * y + m[2]) + fabsf(m[0]) * w + fabsf(m[1]) * h;
     const float far_y = fabsf(m[3] * x + m[4] * y + m[5]) + fabsf(m[3]) * w + fabsf(m[4]) * h;
 
-    far_shape = !(far_x < GUARD && far_y < GUARD);
+    far_shape = !(far_x < DIRECT && far_y < DIRECT);
 
     return !far_shape;
 }
@@ -5118,10 +6479,15 @@ static bool premultiplies(const pgx_v_paint* q) {
     return q->type != PGX_VG_PAINT_COLOR && pgx_v.blend & PGX_BLOP_SRC_PREMULT;
 }
 
-/* The best quality goes through the stencil for all but rectangles. So does everything in the original library as long
-   as there is a dash pattern, although only strokes use it. */
+/* The best quality goes through the stencil for all but rectangles and lines. So do compressed targets, which then get
+   whole blocks. */
+static bool through_stencil(void) {
+    return pgx_v.quality & PGX_VG_QUALITY_MAXIMUM || pgx_i.compressed;
+}
+
+/* In the original library a dash pattern sends fills through the stencil too, although only strokes use it. */
 static bool fills_directly(const float* m, const pgx_v_paint* q, const float* box) {
-    return !pgx_v.dashes && !(pgx_v.quality & PGX_VG_QUALITY_MAXIMUM) && !premultiplies(q) && direct(m, q, box);
+    return !pgx_v.dashes && !through_stencil() && !premultiplies(q) && direct(m, q, box);
 }
 
 static void round_shape(shape_kind_t kind, float x, float y, float rx, float ry) {
@@ -5132,13 +6498,53 @@ static void round_shape(shape_kind_t kind, float x, float y, float rx, float ry)
     shape.ry = ry;
 }
 
+/* a matrix that makes everything one point */
+static bool leaves_nothing(const float* m) {
+    return m[0] == 0 && m[1] == 0 && m[3] == 0 && m[4] == 0;
+}
+
 uint32_t pgx_vg_draw_path(PGX_VG_PATH_HANDLE path, PGX_VG_PAINT_HANDLE paint_) {
     const pgx_v_path* p = path;
     float m[9];
-    if (!p || !paint_)
+    if (!p)
         return pgx_v_error(PGX_VG_ERR_BAD_HANDLE);
-    if (!p->s.ns || !p->s.nd) /* the original library has no name for this either */
-        return pgx_v_error(PGX_VG_ERR_INVALID_VERTEX_DATA | (p->s.ns ? 0 : PGX_VG_ERR_DRAW_OUT_OF_BOUNDS));
+
+    if (!paint_)
+        return pgx_v_error(PGX_VG_ERR_BAD_HANDLE);
+
+    /* The original library refuses a box beyond 16 bits, however small the matrix makes it. */
+    const float* b = p->box;
+    const uint32_t large = 0x46fffe00u << 1; /* 32767, without sign */
+    const bool beyond_16_bits = (pgx_i_bits(b[0]) << 1 > large || pgx_i_bits(b[1]) << 1 > large
+                                 || pgx_i_bits(b[2]) << 1 > large || pgx_i_bits(b[3]) << 1 > large)
+                                && (b[0] < -32768 || b[1] < -32768 || b[2] > 32767 || b[3] > 32767) && !pgx_v.cut_large
+                                && !pgx_v.exact_paths;
+    const bool empty = !p->s.ns || !p->s.nd, no_width = pgx_v.rule == PGX_VG_STROKE && !(pgx_v.width > 0),
+               invisible = !(((const pgx_v_paint*)paint_)->opacity > 0);
+    if (no_width || invisible)
+        return pgx_v_error((no_width ? PGX_VG_ERR_INVALID_STROKE_WIDTH : 0)
+                           | (invisible ? PGX_VG_ERR_INVALID_OPACITY : 0)
+                           | (beyond_16_bits && !empty ? PGX_VG_ERR_COORDS_OUT_OF_RANGE : 0));
+    if (empty)
+        return pgx_v_error(PGX_VG_ERR_INVALID_VERTEX_DATA
+                           | (p->box[2] < p->box[0] ? PGX_VG_ERR_DRAW_OUT_OF_BOUNDS : 0));
+    if (pgx_v.rule > PGX_VG_FILL_NON_ZERO) {
+        pgx_v_total(p->m, m); /* it counts as the shape before the next one nevertheless */
+        if (beyond_16_bits)
+            return pgx_v_error(PGX_VG_ERR_COORDS_OUT_OF_RANGE);
+        if (leaves_nothing(m))
+            return 0;
+
+        if (pgx_v_refuses(b, m, 0))
+            return PGX_VG_ERR_COORDS_OUT_OF_RANGE;
+
+        return pgx_v_beside_target(b, m) ? 0 : pgx_v_error(PGX_VG_ERR_INVALID_FILL_RULE);
+    }
+
+    if (pgx_i.cl && !stencil_fits())
+        return no_stencil();
+    if (beyond_16_bits)
+        return pgx_v_error(PGX_VG_ERR_COORDS_OUT_OF_RANGE);
 
     pgx_v_total(p->m, m);
     if (pgx_v.perspective && m[8] > 0 && m[8] != 1) {
@@ -5148,7 +6554,7 @@ uint32_t pgx_vg_draw_path(PGX_VG_PATH_HANDLE path, PGX_VG_PAINT_HANDLE paint_) {
         m[8] = 1;
     }
 
-    return pgx_v_draw(&p->s, p->box, m, paint_, pgx_v.rule);
+    return draw_fitting(&p->s, p->box, m, paint_, pgx_v.rule);
 }
 
 uint32_t pgx_vg_draw_path_perspective(PGX_VG_PATH_HANDLE path, PGX_VG_PAINT_HANDLE paint) {
@@ -5167,15 +6573,18 @@ static bool translucent(const pgx_v_paint* q) {
 
 static bool strokes_directly(const float* m, const pgx_v_paint* q, const float* box, bool overlaps, bool* thin,
                              float* alpha) {
-    if (pgx_v.exact_thin || (overlaps && premultiplies(q)) || !q)
+    if (pgx_v.exact_thin || !q)
         return false;
 
     *thin = thin_line_width(m, pgx_v.width, alpha);
+    if (overlaps && (pgx_i.compressed || premultiplies(q)))
+        return false;
+
     if (!*thin)
         *alpha = 1;
 
     /* The original library does not lower the alpha of gradients and textures for thin lines here. */
-    if (q->type != PGX_VG_PAINT_COLOR && !q->plain)
+    if (q->type != PGX_VG_PAINT_COLOR && !pgx_v_plain(q))
         *alpha = 1;
 
     const bool clear = translucent(q);
@@ -5183,49 +6592,162 @@ static bool strokes_directly(const float* m, const pgx_v_paint* q, const float* 
         && (pgx_v.blend & 0xf0f) == PGX_BL_SRC_OVER)
         return false; /* the operations do not act then, like for a path */
 
+    /* A path as well, where the opacity only lowers the alpha. */
+    if (*thin && clear && overlaps && q->type != PGX_VG_PAINT_COLOR && (pgx_v.blend & 0xf0f) == PGX_BL_SRC_OVER)
+        return false;
+
+    /* Without vector unit a path is only thin if it was so before the matrix. */
+    if (!PGX_I_VG && *thin && clear && overlaps && pgx_v.width > 1 && (pgx_v.blend & 0xf0f) == PGX_BL_SRC_OVER)
+        return false;
+
+    float seen[4];
+    if (*thin && clear && overlaps && leaves_range(box, m, PGX_VG_STROKE, pgx_v.width, seen))
+        return false; /* a path for the original library, which may be refused */
+
     return ((*thin && !(clear && overlaps && pgx_v.blend & PGX_BLOP_SRC_PREMULT)) || !overlaps || !clear
             || (pgx_v.blend & 0xf0f) != PGX_BL_SRC_OVER)
            && paints_directly(m, q, box);
 }
 
+/* without the last row, for what the original library draws as a path */
+static PGX_RARE const float* flattened(const float* m, float* r) {
+    pgx_i_copy(r, m, 6 * sizeof *r);
+    r[6] = r[7] = 0;
+    r[8] = 1;
+    pgx_v.projected = false;
+
+    return r;
+}
+
 /* The outline of a shape as a path, for dashes. It ends at its start, but is not closed. */
-static uint32_t draw_dashed_outline(const pgx_v_shape* s, const float* box, const float* m, const pgx_v_paint* q) {
-    pen.loop = true;
-    const uint32_t error = pgx_v_draw(s, box, m, q, PGX_VG_STROKE);
+static uint32_t draw_as_path(const pgx_v_shape* s, const float* box, const float* m, const pgx_v_paint* q,
+                             uint8_t rule) {
+    if (rule > PGX_VG_FILL_NON_ZERO && pgx_v.dashes)
+        return pgx_v_error(PGX_VG_ERR_INVALID_FILL_RULE); /* otherwise nobody looks */
+
+    float t[9];
+    if (pgx_v.projected)
+        m = flattened(m, t);
+
+    pen.loop = pgx_v.dashes != 0;
+    const uint32_t error = pgx_v_draw(s, box, m, q, rule);
     pen.loop = false;
 
     return error;
 }
 
-/* A path that is the outline of one of the shapes. Without stencil the original library uses the join only at the start
-   of a rounded rectangle, as everything else meets without corners, and it transforms the points before it divides the
-   curves. */
-static uint32_t draw_outline(const pgx_v_shape* s, const float* box, const float* m, const pgx_v_paint* q,
-                             bool overlaps) {
+/* A path that is the outline of one of the shapes. path: the same for drawing with the stencil, which can begin
+   elsewhere. Without stencil the original library uses the join only at the start of a rounded rectangle, as everything
+   else meets without corners, and it transforms the points before it divides the curves. */
+static uint32_t draw_outline(const pgx_v_shape* s, const pgx_v_shape* path, const float* box, const float* m,
+                             const pgx_v_paint* q, bool overlaps) {
     float alpha;
-    if (!strokes_directly(m, q, box, overlaps, &shape.thin, &alpha))
-        return pgx_v_draw(s, box, m, q, PGX_VG_STROKE);
+    shape.thin = false;
+    if (!strokes_directly(m, q, box, overlaps, &shape.thin, &alpha)) {
+        pen.fine = shape.thin && overlaps && (PGX_I_VG || pgx_v.width <= 1);
+        const uint32_t error = draw_as_path(path, box, m, q, PGX_VG_STROKE);
+        pen.fine = false;
+
+        return error;
+    }
 
     shape.kind = SHAPE_OUTLINE;
-    shape.path = s;
+    /* as in the original library, which shows in the order */
+    shape.as_path = shape.thin && translucent(q) && (pgx_v.blend & 0xf0f) == PGX_BL_SRC_OVER;
+    shape.path = shape.as_path ? path : s;
+
+    float t[9];
+    if (shape.as_path && overlaps && pgx_v.projected)
+        m = flattened(m, t);
     shape.matrix = m;
     shape.width = pgx_v.width;
 
-    return draw_shape(box, m, pgx_v_stroke_grow(m, pgx_v.width), q, alpha);
+    width_first = !overlaps || !shape.as_path;
+    const uint32_t error = draw_shape(box, m, pgx_v_stroke_grow(m, pgx_i_maxf(pgx_v.width, 0)), q, alpha);
+    width_first = false;
+
+    return error;
 }
 
 /* Lines are the only shape without stencil for which the original library checks the range, and it does so without
    their width. */
-static bool line_refused(const float* box, const float* m, point a, point b) {
+static bool line_beyond(const float* m, const float* d) {
+    const point a = apply(m, d[0], d[1]), b = apply(m, d[2], d[3]);
     const float r[4] = {pgx_i_minf(a.x, b.x), pgx_i_minf(a.y, b.y), pgx_i_maxf(a.x, b.x), pgx_i_maxf(a.y, b.y)};
 
-    if (!beyond(r))
+    return beyond(r);
+}
+
+static bool line_refused(const float* box, const float* m, const float* d) {
+    if (!line_beyond(m, d))
         return false;
+    if (pgx_v.cut_large && !pgx_v.exact_paths) {
+        cutter.due = true;
+        return false;
+    }
 
     float seen[4];
     screen_box(box, m, PGX_VG_STROKE, pgx_v.width, seen);
 
     return refused(seen);
+}
+
+/* Nearly all lines are like that: of one colour, without caps and dashes, and only moved. The same as on the long way
+   through draw_outline(), but for what is outside of the clip rectangle, which is left to the GPU. */
+static bool plain_line(const float* d, const float* m, const pgx_v_paint* q) {
+    const bool thin = pgx_v.width <= 1;
+    const int* clip = pgx_i.clip;
+    if (!pgx_i.cl || pgx_i.overdraw || pgx_v.dashes || pgx_v.masking == PGX_V_MASKING_ALL || pgx_v.exact_thin
+        || pgx_v.lettering || cutter.matrix || !(pgx_v.width < 1000) || q->type != PGX_VG_PAINT_COLOR
+        || pgx_v.blend != PGX_BL_SRC_OVER || pgx_i.keep_state)
+        return false;
+    if (clip[0] >= clip[2] || clip[1] >= clip[3] || clip[2] > pgx_i.tex[0].w || clip[3] > pgx_i.tex[0].h
+        || clip[2] > (int)GUARD || clip[3] > (int)GUARD)
+        return false;
+    if (!only_moves(m) || !affine(m))
+        return false;
+
+    const point a = {d[0] + m[2], d[1] + m[5]}, b = {d[2] + m[2], d[3] + m[5]};
+    const float dx = b.x - a.x, dy = b.y - a.y, l = dx * dx + dy * dy;
+    if (!(l > 1e-5f))
+        return false;
+
+    (void)enter();
+    width_first = true;
+    const bool plain = plainly(q, thin ? pgx_v.width : 1);
+    width_first = false;
+    if (!plain) {
+        leave();
+        return false;
+    }
+
+    matrix_off();
+    take_matrix(m);
+    g.quick = false;
+    far_shape = false;
+    point n; /* half the width, across */
+    if (thin) {
+        const float k = pgx_i_sqrt(l);
+        n = (point){-0.5f * dy / k, 0.5f * dx / k};
+    } else {
+        const float h = 0.5f * pgx_v.width;
+        pen.width = pgx_v.width;
+        pen.h = pen.hx = pen.hy = h;
+        const segment_t s = segment(a, b);
+        n = (point){-s.n.y, s.n.x};
+        pen.open = pen.drew = true;
+        pen.stays = pen.cut = false;
+    }
+
+    const point v[4] = {{a.x + n.x, a.y + n.y}, {b.x + n.x, b.y + n.y}, {b.x - n.x, b.y - n.y}, {a.x - n.x, a.y - n.y}};
+    const uint32_t aa = pgx_v.quality & PGX_VG_QUALITY_NON_AA ? 0 : PGX_AA_ALL;
+    if (PGX_I_VG)
+        float_piece(v, 4, tiled(PGX_DRAW_QUAD) | aa);
+    else
+        pgx_i_poly(&v[0].x, 4, tiled(PGX_DRAW_QUAD) | aa);
+    leave_drawn(q, true);
+
+    return true;
 }
 
 uint32_t pgx_vg_draw_line(float x1, float y1, float x2, float y2, pgx_matrix3x3_t m, PGX_VG_PAINT_HANDLE q) {
@@ -5234,59 +6756,100 @@ uint32_t pgx_vg_draw_line(float x1, float y1, float x2, float y2, pgx_matrix3x3_
                 box[4] = {pgx_i_minf(x1, x2), pgx_i_minf(y1, y2), pgx_i_maxf(x1, x2), pgx_i_maxf(y1, y2)};
     const pgx_v_shape s = {seg, 2, d, 4, 1, 1, 0, 0};
     float t[9];
-    if (!q)
-        return pgx_v_error(PGX_VG_ERR_BAD_HANDLE);
+    const uint32_t refusal = check_shape(q);
+    if (refusal)
+        return refusal;
 
-    pgx_v_total(m ? &m[0][0] : 0, t);
+    const bool as_path = pgx_v.cap0 != PGX_VG_CAP_BUTT || pgx_v.cap1 != PGX_VG_CAP_BUTT;
+    if (!(pgx_v.width > 0) && as_path) /* whatever the rule is */
+        return pgx_v_error(PGX_VG_ERR_INVALID_STROKE_WIDTH);
+
+    shape_total(m, t);
+    if (!(pgx_v.width > 0) && line_beyond(t, d)) /* it is a path then */
+        return pgx_v_error(PGX_VG_ERR_INVALID_STROKE_WIDTH);
+    /* other paints give a line of one pixel then, as long as the shapes are to be filled */
+    if (pgx_v.width == 0 && ((const pgx_v_paint*)q)->type == PGX_VG_PAINT_COLOR)
+        return 0;
 
     /* With other ends the original library takes it for any other path. */
-    if (pgx_v.cap0 != PGX_VG_CAP_BUTT || pgx_v.cap1 != PGX_VG_CAP_BUTT)
-        return draw_dashed_outline(&s, box, t, q);
+    if (as_path)
+        return draw_as_path(&s, box, t, q, PGX_VG_STROKE);
 
-    if (line_refused(box, t, apply(t, x1, y1), apply(t, x2, y2)))
+    if (pgx_v.projected && !pgx_v.cut_large && line_beyond(t, d))
+        return draw_as_path(&s, box, t, q, PGX_VG_STROKE);
+
+    cutter.due = false;
+    if (line_refused(box, t, d))
         return pgx_v.cut_large ? PGX_VG_ERR_BAD_BUFFER : PGX_VG_ERR_COORDS_OUT_OF_RANGE;
+    if (pgx_v.width > 0 && !pgx_v.cut_large && line_beyond(t, d)) /* nothing of it is visible */
+        return draw_as_path(&s, box, t, q, PGX_VG_STROKE);
+    if (pgx_v.width == 0 && pgx_v_plain(q) && !only_moves(t)) {
+        /* only the error of the paint, as the alpha of its colour follows the width */
+        pgx_v_paint* p = q;
+        const float opacity = p->opacity;
+        p->opacity = 0;
+        const uint32_t error = draw_outline(&s, &s, box, t, q, false);
+        p->opacity = opacity;
 
-    return draw_outline(&s, box, t, q, false);
+        return error;
+    }
+
+    if (!cutter.due && plain_line(d, t, q)) {
+        const uint32_t old = pgx_v.error;
+        pgx_v.error = 0;
+        return result(old);
+    }
+
+    return cutter.due ? draw_as_path(&s, box, t, q, PGX_VG_STROKE) : draw_outline(&s, &s, box, t, q, false);
 }
 
 uint32_t pgx_vg_draw_rect(float x, float y, float w, float h, pgx_matrix3x3_t m, PGX_VG_PAINT_HANDLE q) {
     static const uint8_t seg[5] = {PGX_VG_PRIM_MOVE, PGX_VG_PRIM_HLINE, PGX_VG_PRIM_VLINE, PGX_VG_PRIM_HLINE,
                                    PGX_VG_PRIM_CLOSE};
-    const float d[5] = {x, y, x + w, y + h, x}, box[4] = {x, y, x + w, y + h};
+    const float d[5] = {x, y, x + w, y + h, x};
+    const float box[4] = {pgx_i_minf(x, d[2]), pgx_i_minf(y, d[3]), pgx_i_maxf(x, d[2]), pgx_i_maxf(y, d[3])};
     const pgx_v_shape s = {seg, 5, d, 5, 1, 1, 0, 0};
     float t[9];
-    if (!q)
-        return pgx_v_error(PGX_VG_ERR_BAD_HANDLE);
-    if (!(w > 0) || !(h > 0))
+    const uint32_t refusal = check_shape(q);
+    if (refusal)
+        return refusal;
+    if (w == 0 || h == 0)
         return pgx_v_error(PGX_VG_ERR_INVALID_ARGUMENTS);
 
-    pgx_v_total(m ? &m[0][0] : 0, t);
-    if (!pgx_v.dashes && direct(t, q, box)) {
+    shape_total(m, t);
+
+    const bool cut = cut_as_path(box, t, pgx_v.rule == PGX_VG_STROKE);
+    if (!pgx_v.dashes && !cut && direct(t, q, box)) {
         const point v[4] = {{x, y}, {x + w, y}, {x + w, y + h}, {x, y + h}};
         shape.kind = SHAPE_QUAD;
         shape.corners = v;
         return draw_shape(box, t, 0, q, 1);
     }
 
-    if (pgx_v.rule == PGX_VG_STROKE && !pgx_v.dashes && paints_directly(t, q, box)) {
+    if (pgx_v.rule == PGX_VG_STROKE && !pgx_v.dashes && !cut && paints_directly(t, q, box)) {
         float alpha = 1;
         const bool thin = thin_line_width(t, pgx_v.width, &alpha);
         round_shape(SHAPE_FRAME, x, y, 0, 0);
         shape.w = w;
         shape.h = h;
         shape.width = pgx_v.width;
-        return draw_shape(box, t, 0.5f * shape.width + 1, q, thin && one_colour_only(q) ? alpha : 1);
+        width_first = true;
+        const uint32_t error = draw_shape(box, t, 0.5f * shape.width + 1, q, thin && one_colour_only(q) ? alpha : 1);
+        width_first = false;
+
+        return error;
     }
 
-    if (pgx_v.dashes) {
+    if (pgx_v.dashes && !cut) {
         static const uint8_t around[5] = {PGX_VG_PRIM_MOVE, PGX_VG_PRIM_HLINE, PGX_VG_PRIM_VLINE, PGX_VG_PRIM_HLINE,
                                           PGX_VG_PRIM_VLINE};
         const float e[6] = {x, y, x + w, y + h, x, y};
         const pgx_v_shape o = {around, 5, e, 6, 1, 1, 0, 0};
         const uint8_t join = pgx_v.join;
         pgx_v.join = PGX_VG_JOIN_MITER; /* rectangles always have corners */
-        const uint32_t error =
-            pgx_v.rule == PGX_VG_STROKE ? draw_dashed_outline(&o, box, t, q) : pgx_v_draw(&o, box, t, q, pgx_v.rule);
+        pen.frame = true;
+        const uint32_t error = draw_as_path(&o, box, t, q, pgx_v.rule);
+        pen.frame = false;
         pgx_v.join = join;
         return error;
     }
@@ -5294,8 +6857,10 @@ uint32_t pgx_vg_draw_rect(float x, float y, float w, float h, pgx_matrix3x3_t m,
     const uint8_t join = pgx_v.join;
     const float miter = pgx_v.miter;
     pgx_v.join = PGX_VG_JOIN_MITER;
-    pgx_v.miter = 2;
-    const uint32_t error = pgx_v_draw(&s, box, t, q, pgx_v.rule);
+    if (!cut)
+        pgx_v.miter = 2;
+
+    const uint32_t error = draw_as_path(&s, box, t, q, pgx_v.rule);
     pgx_v.join = join;
     pgx_v.miter = miter;
 
@@ -5305,19 +6870,20 @@ uint32_t pgx_vg_draw_rect(float x, float y, float w, float h, pgx_matrix3x3_t m,
 uint32_t pgx_vg_draw_rounded_rect(float x, float y, float w, float h, float rx, float ry, pgx_matrix3x3_t m,
                                   PGX_VG_PAINT_HANDLE q) {
     float t[9];
-    if (!q)
-        return pgx_v_error(PGX_VG_ERR_BAD_HANDLE);
-    if (!(w > 0) || !(h > 0))
-        return pgx_v_error(PGX_VG_ERR_INVALID_ARGUMENTS);
+    const uint32_t refusal = check_shape(q);
+    if (refusal)
+        return refusal;
 
-    rx = pgx_i_minf(fabsf(rx), 0.5f * w);
-    ry = pgx_i_minf(fabsf(ry), 0.5f * h);
-    if (rx <= 0 || ry <= 0)
+    rx = pgx_i_minf(rx, 0.5f * w);
+    ry = pgx_i_minf(ry, 0.5f * h);
+    if (!(rx > 0) || !(ry > 0))
         return pgx_vg_draw_rect(x, y, w, h, m, q);
 
     const float box[4] = {x, y, x + w, y + h};
-    pgx_v_total(m ? &m[0][0] : 0, t);
-    if (fills_directly(t, q, box)) {
+    shape_total(m, t);
+
+    const bool cut = cut_as_path(box, t, pgx_v.rule == PGX_VG_STROKE);
+    if (!cut && fills_directly(t, q, box)) {
         shape.kind = SHAPE_ROUNDED;
         shape.x = x;
         shape.y = y;
@@ -5331,78 +6897,85 @@ uint32_t pgx_vg_draw_rounded_rect(float x, float y, float w, float h, float rx, 
     static const uint8_t seg[9] = {PGX_VG_PRIM_MOVE,         PGX_VG_PRIM_BEZIER_CUBIC, PGX_VG_PRIM_HLINE,
                                    PGX_VG_PRIM_BEZIER_CUBIC, PGX_VG_PRIM_VLINE,        PGX_VG_PRIM_BEZIER_CUBIC,
                                    PGX_VG_PRIM_HLINE,        PGX_VG_PRIM_BEZIER_CUBIC, PGX_VG_PRIM_CLOSE};
-    const float kx = ROUND * rx, ky = ROUND * ry, xr = x + w, yb = y + h, x1 = x + rx, x2 = x + (w - rx), y1 = y + ry,
-                y2 = y + (h - ry);
+    const float kx = ROUND * rx, ky = ROUND * ry, x1 = x + rx, x2 = x + (w - rx), y1 = y + ry, y2 = y + (h - ry),
+                xr = x2 + rx, yb = y2 + ry;
+    x = x1 - rx;
+    y = y1 - ry;
+    const float sides[4] = {x, y, xr, yb}; /* not always the same as box */
     const float d[29] = {x,  y1, x,       y1 - ky, x1 - kx, y,  x1, y,  x2,      x2 + kx, y, xr,      y1 - ky, xr, y1,
                          y2, xr, y2 + ky, x2 + kx, yb,      x2, yb, x1, x1 - kx, yb,      x, y2 + ky, x,       y2};
     const pgx_v_shape s = {seg, 9, d, 29, 1, 1, 0, 0};
-    if (pgx_v.dashes) {
-        /* dashes begin at the upper side */
-        static const uint8_t from_top[9] = {
-            PGX_VG_PRIM_MOVE,         PGX_VG_PRIM_HLINE,        PGX_VG_PRIM_BEZIER_CUBIC,
-            PGX_VG_PRIM_VLINE,        PGX_VG_PRIM_BEZIER_CUBIC, PGX_VG_PRIM_HLINE,
-            PGX_VG_PRIM_BEZIER_CUBIC, PGX_VG_PRIM_VLINE,        PGX_VG_PRIM_BEZIER_CUBIC};
-        const float e[30] = {x1,      y,       x2,      x2 + kx, y,  xr,      y1 - ky, xr,      y1, y2,
-                             xr,      y2 + ky, x2 + kx, yb,      x2, yb,      x1,      x1 - kx, yb, x,
-                             y2 + ky, x,       y2,      y1,      x,  y1 - ky, x1 - kx, y,       x1, y};
-        const pgx_v_shape o = {from_top, 9, e, 30, 1, 1, 0, 0};
-        return pgx_v.rule == PGX_VG_STROKE ? draw_dashed_outline(&o, box, t, q) : pgx_v_draw(&o, box, t, q, pgx_v.rule);
-    }
 
-    if (pgx_v.rule == PGX_VG_STROKE)
-        return draw_outline(&s, box, t, q, true);
+    /* Paths and dashes begin at the upper side. */
+    static const uint8_t from_top[10] = {PGX_VG_PRIM_MOVE,         PGX_VG_PRIM_HLINE,        PGX_VG_PRIM_BEZIER_CUBIC,
+                                         PGX_VG_PRIM_VLINE,        PGX_VG_PRIM_BEZIER_CUBIC, PGX_VG_PRIM_HLINE,
+                                         PGX_VG_PRIM_BEZIER_CUBIC, PGX_VG_PRIM_VLINE,        PGX_VG_PRIM_BEZIER_CUBIC,
+                                         PGX_VG_PRIM_CLOSE};
+    const float e[30] = {x1, y,  x2,      x2 + kx, y, xr,      y1 - ky, xr, y1, y2, xr,      y2 + ky, x2 + kx, yb, x2,
+                         yb, x1, x1 - kx, yb,      x, y2 + ky, x,       y2, y1, x,  y1 - ky, x1 - kx, y,       x1, y};
+    const pgx_v_shape o = {from_top, pgx_v.dashes && !cut ? 9 : 10, e, 30, 1, 1, 0, 0};
+    if (cut || pgx_v.rule != PGX_VG_STROKE)
+        return draw_as_path(&o, sides, t, q, pgx_v.rule);
 
-    return pgx_v_draw(&s, box, t, q, pgx_v.rule);
+    return pgx_v.dashes ? draw_as_path(&o, sides, t, q, PGX_VG_STROKE) : draw_outline(&s, &o, sides, t, q, true);
 }
 
-static uint32_t ellipse(float cx, float cy, float rx, float ry, const float* m, const pgx_v_paint* q) {
+static uint32_t round_path(float cx, float cy, float rx, float ry, const float* m, const pgx_v_paint* q, bool cut) {
     /* from the right end clockwise, which matters for dashes */
     static const uint8_t seg[6] = {PGX_VG_PRIM_MOVE,         PGX_VG_PRIM_BEZIER_CUBIC, PGX_VG_PRIM_BEZIER_CUBIC,
                                    PGX_VG_PRIM_BEZIER_CUBIC, PGX_VG_PRIM_BEZIER_CUBIC, PGX_VG_PRIM_CLOSE};
-    const float kx = ROUND * rx, ky = ROUND * ry, box[4] = {cx - rx, cy - ry, cx + rx, cy + ry};
+    const float ax = fabsf(rx), ay = fabsf(ry), box[4] = {cx - ax, cy - ay, cx + ax, cy + ay};
+    if (!cut && fills_directly(m, q, box)) {
+        round_shape(SHAPE_ELLIPSE, cx, cy, rx, ry);
+        return draw_shape(box, m, 0, q, 1);
+    }
+
+    const float kx = ROUND * rx, ky = ROUND * ry;
     const float d[26] = {cx + rx, cy,      cx + rx, cy + ky, cx + kx, cy + ry, cx,      cy + ry, cx - kx,
                          cy + ry, cx - rx, cy + ky, cx - rx, cy,      cx - rx, cy - ky, cx - kx, cy - ry,
                          cx,      cy - ry, cx + kx, cy - ry, cx + rx, cy - ky, cx + rx, cy};
     const pgx_v_shape s = {seg, 6, d, 26, 1, 1, 0, 0};
 
-    if (fills_directly(m, q, box)) {
-        round_shape(SHAPE_ELLIPSE, cx, cy, rx, ry);
-        return draw_shape(box, m, 0, q, 1);
-    }
-
-    if (pgx_v.rule == PGX_VG_STROKE) {
+    if (!cut && pgx_v.rule == PGX_VG_STROKE) {
         const pgx_v_shape open = {seg, 5, d, 26, 1, 1, 0, 0};
-        return pgx_v.dashes ? draw_dashed_outline(&open, box, m, q) : draw_outline(&s, box, m, q, true);
+        return pgx_v.dashes ? draw_as_path(&open, box, m, q, PGX_VG_STROKE) : draw_outline(&s, &s, box, m, q, true);
     }
 
-    return pgx_v_draw(&s, box, m, q, pgx_v.rule);
+    return draw_as_path(&s, box, m, q, pgx_v.rule);
 }
 
 uint32_t pgx_vg_draw_ellipse(float cx, float cy, float rx, float ry, pgx_matrix3x3_t m, PGX_VG_PAINT_HANDLE q) {
     float t[9];
-    if (!q)
-        return pgx_v_error(PGX_VG_ERR_BAD_HANDLE);
-    if (!(rx > 0) || !(ry > 0))
-        return pgx_v_error(PGX_VG_ERR_INVALID_ARGUMENTS);
+    const uint32_t refusal = check_shape(q);
+    if (refusal)
+        return refusal;
 
-    pgx_v_total(m ? &m[0][0] : 0, t);
+    shape_total(m, t);
 
-    return ellipse(cx, cy, rx, ry, t, q);
+    const float box[4] = {cx - fabsf(rx), cy - fabsf(ry), cx + fabsf(rx), cy + fabsf(ry)};
+
+    return round_path(cx, cy, rx, ry, t, q, cut_as_path(box, t, pgx_v.rule == PGX_VG_STROKE));
 }
 
 uint32_t pgx_vg_draw_circle(float cx, float cy, float r, pgx_matrix3x3_t m, PGX_VG_PAINT_HANDLE paint_) {
     const pgx_v_paint* q = paint_;
     float t[9], alpha = 1;
-    if (!q)
-        return pgx_v_error(PGX_VG_ERR_BAD_HANDLE);
-    if (!(r > 0))
-        return pgx_v_error(PGX_VG_ERR_INVALID_ARGUMENTS);
+    const uint32_t refusal = check_shape(q);
+    if (refusal)
+        return refusal;
 
-    pgx_v_total(m ? &m[0][0] : 0, t);
-    if (!only_moves(t))
-        return ellipse(cx, cy, r, r, t, q);
+    r = fabsf(r);
 
+    shape_total(m, t);
     const float box[4] = {cx - r, cy - r, cx + r, cy + r};
+    if (!only_moves(t))
+        return round_path(cx, cy, r, r, t, q, cut_as_path(box, t, pgx_v.rule == PGX_VG_STROKE));
+
+    /* The original library moves the circle twice for that decision. */
+    const float moved_box[4] = {box[0] + t[2], box[1] + t[5], box[2] + t[2], box[3] + t[5]};
+    if (cut_as_path(moved_box, t, pgx_v.rule == PGX_VG_STROKE))
+        return round_path(cx, cy, r, r, t, q, true);
+
     if (fills_directly(t, q, box)) {
         round_shape(SHAPE_DISC, cx, cy, r, r);
         return draw_shape(box, t, 0, q, 1);
@@ -5413,10 +6986,14 @@ uint32_t pgx_vg_draw_circle(float cx, float cy, float r, pgx_matrix3x3_t m, PGX_
     if (pgx_v.rule == PGX_VG_STROKE && !pgx_v.dashes && !clear && strokes_directly(t, q, box, true, &thin, &alpha)) {
         round_shape(SHAPE_CIRCLE, cx, cy, r, r);
         shape.width = pgx_v.width;
-        return draw_shape(box, t, 0.5f * pgx_i_maxf(shape.width, 1), q, alpha);
+        width_first = true;
+        const uint32_t error = draw_shape(box, t, 0.5f * pgx_i_maxf(shape.width, 1), q, alpha);
+        width_first = false;
+
+        return error;
     }
 
-    return ellipse(cx, cy, r, r, t, q);
+    return round_path(cx, cy, r, r, t, q, false);
 }
 
 /* Is the gap of a ring not wider than its line? For the original library it is closed then. */
@@ -5425,20 +7002,28 @@ static bool ring_closed(float r, float width, float span) {
 }
 
 /* The original library reports an arc whose ends are the same point, but only if it takes that point for visible. */
-static PGX_RARE uint32_t arc_without_length(const float* t, point p, int cap0, int cap1) {
-    const float around[4] = {p.x, p.y, p.x, p.y};
+static PGX_RARE uint32_t arc_without_length(const float* t, point p, const pgx_v_paint* q, int cap0, int cap1) {
+    const float around[4] = {floorf(p.x), floorf(p.y), ceilf(p.x), ceilf(p.y)}; /* like around every path */
     float frame[4];
     if (out_of_range(around, t, PGX_VG_STROKE, pgx_v.width))
         return pgx_v.error;
 
     const uint8_t old0 = pgx_v.cap0, old1 = pgx_v.cap1;
-    pgx_v.cap0 = (uint8_t)cap0;
-    pgx_v.cap1 = (uint8_t)cap1;
+    const bool thin = pgx_v.width <= 1;
+    pgx_v.cap0 = thin ? PGX_VG_CAP_BUTT : (uint8_t)cap0;
+    pgx_v.cap1 = thin ? PGX_VG_CAP_BUTT : (uint8_t)cap1;
     stroke_frame(around, t, pgx_i_maxf(pgx_v.width, 1), frame);
+    frame[0] -= 3; /* this far beside the target it still counts as visible there */
+    frame[2] += 3;
     pgx_v.cap0 = old0;
     pgx_v.cap1 = old1;
-    if (beside(frame, t, 0))
+    /* behind the stencil the clip rectangle does not matter for that */
+    if (through_stencil() ? beside_target(around, t, PGX_VG_STROKE, pgx_v.width) : beside(frame, t, 0))
         return 0;
+
+    if (pgx_i.temp_clip
+        && (through_stencil() || (pgx_v.width > 1 && translucent(q) && (pgx_v.blend & 0xf0f) == PGX_BL_SRC_OVER)))
+        pgx_set_clip_pop(); /* the stencil has been prepared by then */
 
     return pgx_v_error(PGX_VG_ERR_INVALID_ARC_DATA);
 }
@@ -5446,8 +7031,9 @@ static PGX_RARE uint32_t arc_without_length(const float* t, point p, int cap0, i
 static uint32_t ring_on(const float* t, float cx, float cy, float r, float a0, float a1, const pgx_v_paint* q, int cap0,
                         int cap1) {
     float alpha;
-    if (!q)
-        return pgx_v_error(PGX_VG_ERR_BAD_HANDLE);
+    const uint32_t refusal = check_shape(q);
+    if (refusal)
+        return refusal;
 
     const float width = pgx_v.width;
     /* the inner side does not pass the centre */
@@ -5459,12 +7045,15 @@ static uint32_t ring_on(const float* t, float cx, float cy, float r, float a0, f
     a1 = a1 < a0 ? from : a1 > from ? from + 360 : a1 + 360;
     a0 = from;
     const float span = a1 - a0;
-    const bool simple = !(pgx_v.quality & PGX_VG_QUALITY_MAXIMUM) && cap0 != PGX_VG_CAP_SQUARE
-                        && cap1 != PGX_VG_CAP_SQUARE && pgx_v.dashes < 2;
+    const bool simple =
+        !through_stencil() && cap0 != PGX_VG_CAP_SQUARE && cap1 != PGX_VG_CAP_SQUARE && pgx_v.dashes < 2;
 
     shape.closed = ring_closed(r, width, span);
 
-    if ((simple || shape.closed) && only_moves(t) && paints_directly(t, q, box)) {
+    /* The original library decides that with the matrix of the shape before the ring, too. */
+    const bool moved = own_paint && last_moves();
+    const bool cut = cut_as_path(box, moved ? pgx_v.last : t, true);
+    if (!cut && (simple || shape.closed) && only_moves(t) && paints_directly(t, q, box)) {
         round_shape(SHAPE_RING, cx + t[2], cy + t[5], r, r);
         shape.from = a0;
         shape.to = pgx_i_maxf(a0, a1); /* backwards there are only the caps */
@@ -5474,27 +7063,40 @@ static uint32_t ring_on(const float* t, float cx, float cy, float r, float a0, f
         /* like there */
         if (!pgx_v_thin(t, width, &alpha) || !one_colour_only(q) || pgx_v.rule != PGX_VG_STROKE)
             alpha = 1;
-        return draw_shape(box, t, width + 1, q, alpha);
+        width_first = true;
+        const uint32_t error = draw_shape(box, t, pgx_i_maxf(width, 0) + 1, q, alpha);
+        width_first = false;
+
+        return error;
+    }
+
+    if (!(width > 0)) /* whatever the rule is */
+        return pgx_v_error(PGX_VG_ERR_INVALID_STROKE_WIDTH);
+
+    if (own_paint) { /* As a path it has its own matrix, which is none. */
+        pgx_i_copy9(pgx_v.last, identity);
+        pgx_v.last_moves = false;
+        own_paint = identity;
     }
 
     if (!(a1 > a0)) {
         far_shape = false;
 
-        return arc_without_length(t, (point){cx + r * pgx_cos(a0), cy + r * pgx_sin(a0)}, cap0, cap1);
+        return arc_without_length(t, (point){cx + r * pgx_cos(a0), cy + r * pgx_sin(a0)}, q, cap0, cap1);
     }
 
     /* An arc is given by its ends. If they are almost the same point, it needs another one in between. */
-    const bool whole = span > 359;
+    const bool whole = span > 359 && !cut;
     const float middle = whole ? a0 + 180 : a1;
-    const uint8_t kind = span > 180 && !whole ? PGX_VG_PRIM_LCWARC : PGX_VG_PRIM_SCWARC;
+    const uint8_t kind = span > 180.0001f && !whole ? PGX_VG_PRIM_LCWARC : PGX_VG_PRIM_SCWARC;
     const uint8_t seg[4] = {PGX_VG_PRIM_MOVE, kind, PGX_VG_PRIM_SCWARC, PGX_VG_PRIM_CLOSE};
     const float d[12] = {cx + r * pgx_cos(a0),     cy + r * pgx_sin(a0),     r, r, 0,
                          cx + r * pgx_cos(middle), cy + r * pgx_sin(middle), r, r, 0,
                          cx + r * pgx_cos(a1),     cy + r * pgx_sin(a1)};
     if (d[0] == d[5] && d[1] == d[6]) /* so short that it got lost in the last digits */
-        return arc_without_length(t, (point){d[0], d[1]}, cap0, cap1);
+        return arc_without_length(t, (point){d[0], d[1]}, q, cap0, cap1);
 
-    const size_t parts = span >= 360 ? 4 : whole ? 3 : 2;
+    const size_t parts = !whole ? 2 : span >= 360 ? 4 : 3;
     const pgx_v_shape s = {seg, parts, d, whole ? 12 : 7, 1, 1, 0, 0};
 
     const uint8_t old0 = pgx_v.cap0, old1 = pgx_v.cap1;
@@ -5502,7 +7104,9 @@ static uint32_t ring_on(const float* t, float cx, float cy, float r, float a0, f
     pgx_v_bounds(&s, around);
     pgx_v.cap0 = (uint8_t)cap0;
     pgx_v.cap1 = (uint8_t)cap1;
+    pen.ring = pgx_v.dashes != 0;
     const uint32_t e = pgx_v_draw(&s, around, t, q, PGX_VG_STROKE);
+    pen.ring = false;
     pgx_v.cap0 = old0;
     pgx_v.cap1 = old1;
 
@@ -5514,14 +7118,15 @@ static uint32_t ring(float cx, float cy, float r, float a0, float a1, const pgx_
        matrix of the shape that was drawn before the ring. */
     const bool global = pgx_v.has_global;
     pgx_v.has_global = false;
-    ring_paint = pgx_v.last;
+    pgx_v.last_kept |= global;
+    own_paint = matrix_left();
 
     /* The original library brings only the start into the range of one turn: from 370 to 380 degrees is all but 10. */
     if (fabsf(a0) >= 360)
         a0 -= (float)(int)(a0 / 360) * 360;
 
     const uint32_t e = ring_on(identity, cx, cy, r, a0, a1, q, cap0, cap1);
-    ring_paint = 0;
+    own_paint = 0;
     pgx_v.has_global = global;
 
     return e;
@@ -5548,11 +7153,11 @@ uint32_t pgx_vg_draw_ring_generic(float cx, float cy, float r, float a0, float a
 
 /* ------------------------------------------------------------------ start */
 static void defaults(void) {
-    pgx_v.rule = PGX_VG_FILL_EVEN_ODD;
+    pgx_v.rule = PGX_VG_FILL_NON_ZERO;
     pgx_v.width = 1;
     pgx_v.miter = 4;
-    pgx_v.blend = PGX_BL_SRC_OVER | PGX_BLOP_SRC_PREMULT;
-    pgx_v.grad_size = PGX_VG_GRAD_QUALITY_FASTER;
+    pgx_v.blend = PGX_BL_SRC_OVER; /* for colours that are multiplied by alpha already */
+    pgx_v.grad_quality = PGX_VG_GRAD_QUALITY_FASTER;
     pgx_v.grad_accurate = false;
     pgx_i_copy9(pgx_v.last, identity);
     pgx_v.font_scale = 1;
@@ -5561,15 +7166,40 @@ static void defaults(void) {
 static void drop_stencil(void) {
     if (pgx_v.own_stencil && pgx_v.stencil.base_virt)
         pgx_buffer_destroy(&pgx_v.stencil);
-    memset(&pgx_v.stencil, 0, sizeof pgx_v.stencil);
+    pgx_v.stencil.base_virt = 0;
+    pgx_v.stencil.base_phys = 0;
+    pgx_v.stencil.size = 0;
     pgx_v.own_stencil = pgx_v.ready = false;
+}
+
+/* The original library wants multiples of 4. With others only shapes that need no stencil can be drawn. */
+static void check_size(int width, int height) {
+    const bool odd = (width | height) & 3;
+    pgx_v.given_w = width;
+    pgx_v.given_h = height;
+    pgx_v.fit_w = odd ? -1 : width;
+    pgx_v.fit_h = odd ? -1 : height;
+    if (odd)
+        pgx_v_error(PGX_VG_ERR_INVALID_STENCIL_SIZE);
+}
+
+static void limit_text(void) {
+    pgx_v.text_w = pgx_v.given_w;
+    pgx_v.text_h = pgx_v.given_h;
 }
 
 void pgx_vg_bind_stencil_prealloc(int width, int height, pgx_buffer_t bo) {
     drop_stencil();
+    check_size(width, height);
     width = (width + 3) & ~3;
     height = (height + 3) & ~3;
-    if (width <= 0 || height <= 0 || width > 0x7ffc || height > 0x7ffc) {
+    if (width <= 0 || height <= 0) { /* enough for what needs no stencil */
+        pgx_v.w = pgx_v.h = 0;
+        pgx_v.ready = true;
+        return;
+    }
+
+    if (width > 0x7ffc || height > 0x7ffc) {
         pgx_v_error(PGX_VG_ERR_INVALID_STENCIL_SIZE);
         return;
     }
@@ -5587,49 +7217,30 @@ void pgx_vg_bind_stencil_prealloc(int width, int height, pgx_buffer_t bo) {
 
 void pgx_vg_bind_stencil_pool(int width, int height, int pool) {
     drop_stencil();
-    int w = (width + 3) & ~3, h = (height + 3) & ~3;
-    if (width <= 0 || height <= 0 || w > 0x7ffc || h > 0x7ffc) {
-        pgx_v_error(PGX_VG_ERR_INVALID_STENCIL_SIZE);
-        return;
-    }
-
-    pgx_buffer_t b = pgx_buffer_create_pool(pool, w * h);
+    const int w = (width + 3) & ~3, h = (height + 3) & ~3;
+    pgx_buffer_t b = {0};
+    if (w > 0 && h > 0 && w <= 0x7ffc && h <= 0x7ffc)
+        b = pgx_buffer_create_pool(pool, w * h);
     if (b.base_virt)
         pgx_buffer_flush(&b); /* nothing in the data cache may be written over it later */
     pgx_vg_bind_stencil_prealloc(width, height, b);
-    pgx_v.own_stencil = pgx_v.ready;
+    pgx_v.own_stencil = b.base_virt != 0;
 }
 
 void pgx_vg_bind_stencil(int width, int height) {
     pgx_vg_bind_stencil_pool(width, height, 0);
 }
 
+/* Keeps the buffers, if this thread has some already. */
 void pgx_vg_thread_init(void) {
-    memset(&pgx_v, 0, sizeof pgx_v);
+    /* the buffers stay */
+    const size_t first = offsetof(pgx_v_context, lut);
+    pgx_i_clear((char*)&pgx_v + first, sizeof pgx_v - first);
+    limit_text();
     defaults();
 }
 
-void pgx_vg_init_stencil_pool(int width, int height, int pool) {
-    pgx_vg_deinit();
-    defaults();
-    pgx_vg_bind_stencil_pool(width, height, pool);
-}
-
-void pgx_vg_init_stencil_prealloc(int width, int height, pgx_buffer_t bo) {
-    pgx_vg_deinit();
-    defaults();
-    pgx_vg_bind_stencil_prealloc(width, height, bo);
-}
-
-void pgx_vg_init(int width, int height) {
-    pgx_vg_init_stencil_pool(width, height, 0);
-}
-
-void pgx_vg_reinit(void) {
-    pgx_i_forget();
-}
-
-void pgx_vg_deinit(void) {
+static void release(void) {
     drop_stencil();
     if (pgx_v.dist.base_virt)
         pgx_buffer_destroy(&pgx_v.dist);
@@ -5638,28 +7249,59 @@ void pgx_vg_deinit(void) {
     if (pgx_v.pts)
         pgx_host_free(pgx_v.pts);
     pgx_vg_grad_destroy(pgx_v.tsvg_grad);
-    memset(&pgx_v, 0, sizeof pgx_v);
+    pgx_i_clear(&pgx_v, sizeof pgx_v);
+}
+
+void pgx_vg_init_stencil_pool(int width, int height, int pool) {
+    release();
+    defaults();
+    pgx_vg_bind_stencil_pool(width, height, pool);
+    limit_text();
+}
+
+void pgx_vg_init_stencil_prealloc(int width, int height, pgx_buffer_t bo) {
+    release();
+    defaults();
+    pgx_vg_bind_stencil_prealloc(width, height, bo);
+    limit_text();
+}
+
+void pgx_vg_init(int width, int height) {
+    pgx_vg_init_stencil_pool((width + 3) & ~3, (height + 3) & ~3, 0);
+}
+
+void pgx_vg_reinit(void) {
+    pgx_i_forget();
+}
+
+void pgx_vg_deinit(void) {
+    release();
+    defaults();
+    pgx_v_error(PGX_VG_ERR_NO_INIT); /* for whatever is drawn afterwards */
 }
 
 /* ------------------------------------------------------------------ settings */
 uint32_t pgx_vg_set_global_matrix(pgx_matrix3x3_t m) {
-    if (!m)
-        return pgx_v_error(PGX_VG_ERR_INVALID_ARGUMENTS);
+    if (!m) {
+        pgx_v.has_global = false;
+        return 0;
+    }
 
     pgx_i_copy9(pgx_v.global, &m[0][0]);
+    if (!pgx_i_invertible(pgx_v.global))
+        return PGX_VG_ERR_NON_INVERTIBLE_MATRIX; /* only as a result, like the original */
+
     pgx_v.has_global = true;
     return 0;
 }
 
 void pgx_vg_reset_global_matrix(void) {
+    pgx_v.last_kept = pgx_v.has_global;
     pgx_v.has_global = false;
 }
 
 void pgx_vg_set_fill_rule(uint8_t r) {
-    if (r > PGX_VG_FILL_NON_ZERO)
-        pgx_v_error(PGX_VG_ERR_INVALID_FILL_RULE);
-    else
-        pgx_v.rule = r;
+    pgx_v.rule = r; /* only paths, text and shapes with dashes refuse others */
 }
 
 void pgx_vg_set_blend(uint32_t blend) {
@@ -5671,10 +7313,7 @@ void pgx_vg_set_quality(uint8_t quality) {
 }
 
 void pgx_vg_stroke_set_width(float width) {
-    if (!(width > 0))
-        pgx_v_error(PGX_VG_ERR_INVALID_STROKE_WIDTH);
-    else
-        pgx_v.width = width;
+    pgx_v.width = width; /* see pgx_v_check() */
 }
 
 void pgx_vg_stroke_set_cap_style(uint8_t a, uint8_t b) {
@@ -5706,32 +7345,41 @@ void pgx_vg_stroke_set_miter_limit(float l) {
     pgx_v.miter = l;
 }
 
-void pgx_vg_stroke_set_dash_pattern(const float* pattern, size_t n) {
-    pgx_v.dashes = 0;
-    if (!pattern)
-        return;
-
-    for (size_t i = 0; i < n; i++)
+static PGX_RARE void take_dashes(const float* pattern, size_t n) {
+    float total = 0;
+    for (size_t i = 0; i < n; i++) {
         if (!(pattern[i] >= 0 && pattern[i] < 1e30f)) {
             pgx_v_error(PGX_VG_ERR_INVALID_ARGUMENTS);
             return;
         }
+
+        if (i < (n & ~(size_t)1))
+            total += pattern[i];
+    }
+
     pgx_v.dash = pattern;
     pgx_v.dashes = n & ~(size_t)1;
+    pgx_v.dash_total = total;
 
     /* A single length is that of the dashes and of the gaps. */
     if (n == 1) {
         pgx_v.dash_pair[0] = pgx_v.dash_pair[1] = pattern[0];
         pgx_v.dash = pgx_v.dash_pair;
         pgx_v.dashes = 2;
+        pgx_v.dash_total = pattern[0] + pattern[0];
     }
 }
 
-void pgx_vg_stroke_set_dash_phase(float phase) {
-    if (fabsf(phase) < 1e30f)
-        pgx_v.dash_phase = phase;
-    else
+void pgx_vg_stroke_set_dash_pattern(const float* pattern, size_t n) {
+    pgx_v.dashes = 0;
+    if (pattern)
+        take_dashes(pattern, n);
+    else if (n)
         pgx_v_error(PGX_VG_ERR_INVALID_ARGUMENTS);
+}
+
+void pgx_vg_stroke_set_dash_phase(float phase) {
+    pgx_v.dash_phase = phase;
 }
 
 void pgx_vg_stroke_reset_dash_phase(uint8_t enable) {
@@ -5739,18 +7387,17 @@ void pgx_vg_stroke_reset_dash_phase(uint8_t enable) {
 }
 
 void pgx_vg_masking(uint8_t masking) {
-    pgx_v.masking = masking != 0;
-    pgx_v.masking_shapes = false;
+    pgx_v.masking = masking;
 }
 
 void pgx_vg_masking_all(uint8_t masking) {
-    pgx_v.masking = pgx_v.masking_shapes = masking != 0;
+    pgx_v.masking = masking ? PGX_V_MASKING_ALL : 0;
 }
 
 uint32_t pgx_vg_set_mask(pgx_img_obj_t* mask) {
     pgx_v.mask = 0; /* an unusable one replaces the old one, too */
     if (!mask)
-        return pgx_v_error(PGX_VG_ERR_INVALID_MASKING_OBJ);
+        return pgx_v_error(PGX_VG_ERR_INVALID_MASKING_FORMAT);
 
     switch (mask->format) {
     case PGX_A1:
@@ -5794,17 +7441,24 @@ uint32_t pgx_vg_bind_clip_coords_buffer(void* segs, uint32_t ns, void* data, uin
         return PGX_VG_ERR_INVALID_ARGUMENTS;
 
     pgx_v.cut_buffer = true;
+    pgx_v.cut_segments = ns;
+    pgx_v.cut_numbers = nd;
 
     return 0;
 }
 
 uint32_t pgx_vg_bind_clip_coords_buf(void* segs, uint32_t ns, void* data, uint32_t nd) {
-    (void)segs;
-    (void)ns;
-    (void)data;
-    (void)nd;
+    const pgx_buffer_t *s = segs, *d = data;
+    if (!s || !d || !s->base_virt || !d->base_virt)
+        return pgx_v_error(PGX_VG_ERR_BAD_BUFFER);
+    if (!ns || nd < sizeof(float))
+        return pgx_v_error(PGX_VG_ERR_INVALID_ARGUMENTS);
 
-    return pgx_v_error(PGX_VG_ERR_BAD_BUFFER); /* whatever it gets, as in the original library */
+    pgx_v.cut_buffer = true;
+    pgx_v.cut_segments = ns;
+    pgx_v.cut_numbers = nd / sizeof(float);
+
+    return 0;
 }
 
 void pgx_vg_unbind_clip_coords_buf(void) {
@@ -5824,23 +7478,42 @@ const pgx_buffer_t* pgx_vg_get_stencil(void) {
 }
 
 void pgx_vg_get_coord_limits(float* a, float* b) {
-    if (a)
-        *a = -1e9f;
-    if (b)
-        *b = 1e9f;
+    *a = -511;
+    *b = 1535;
 }
 
 /* ------------------------------------------------------------------ objects */
 PGX_VG_PATH_HANDLE pgx_vg_path_create(void) {
-    pgx_v_path* p = pgx_i_alloc(sizeof *p);
-    if (p)
+    pgx_v_path* p = pgx_host_malloc(sizeof *p);
+    if (!p)
+        pgx_i_error(PGX_ERR_OUT_OF_HOST_MEMORY);
+    else {
         pgx_vg_path_clear(p);
+        p->box[0] = p->box[1] = 0;
+        p->box[2] = p->box[3] = -1;
+    }
+
     return p;
 }
 
 void pgx_vg_path_destroy(PGX_VG_PATH_HANDLE p) {
     if (p)
         pgx_host_free(p);
+    else
+        pgx_v_error(PGX_VG_ERR_BAD_HANDLE);
+}
+
+static void whole_box(pgx_v_path* p) {
+    if (!p->s.ns) { /* an empty rectangle */
+        p->whole[0] = p->whole[1] = 65535;
+        p->whole[2] = p->whole[3] = -65535;
+        return;
+    }
+
+    p->whole[0] = (float)pgx_i_floor(p->box[0]);
+    p->whole[1] = (float)pgx_i_floor(p->box[1]);
+    p->whole[2] = (float)pgx_i_ceil(p->box[2]);
+    p->whole[3] = (float)pgx_i_ceil(p->box[3]);
 }
 
 void pgx_vg_path_clear(PGX_VG_PATH_HANDLE path) {
@@ -5854,12 +7527,23 @@ void pgx_vg_path_clear(PGX_VG_PATH_HANDLE path) {
     p->s.ns = 0;
     p->s.data = 0;
     p->s.nd = 0;
+    p->count = 0;
     p->s.sx = 1;
     p->s.sy = 1;
     p->s.ox = 0;
     p->s.oy = 0;
-    p->box[0] = p->box[1] = p->box[2] = p->box[3] = 0;
-    pgx_i_copy9(p->m, identity);
+    pgx_i_copy9(p->m, identity); /* the box remains, which shows in the error when it is drawn */
+    whole_box(p);
+}
+
+/* The segments decide how much data there is, as in the original library. A count that is too small is no error there.
+ */
+static void take_shape(pgx_v_path* p, size_t ns, const uint8_t* seg, size_t nd, const float* data) {
+    p->s.seg = seg;
+    p->s.ns = ns;
+    p->s.data = data;
+    p->s.nd = data ? SIZE_MAX / 8 : 0;
+    p->count = nd;
 }
 
 void pgx_vg_path_set_shape_and_bbox(PGX_VG_PATH_HANDLE path, const size_t ns, const uint8_t* seg, const size_t nd,
@@ -5870,27 +7554,43 @@ void pgx_vg_path_set_shape_and_bbox(PGX_VG_PATH_HANDLE path, const size_t ns, co
         return;
     }
 
-    if (!seg || (!data && nd)) {
+    if (!seg || !data || !bbox) {
+        pgx_v_error(PGX_VG_ERR_BAD_BUFFER);
+        return;
+    }
+
+    if (!ns || !nd) {
         pgx_v_error(PGX_VG_ERR_INVALID_ARGUMENTS);
         return;
     }
 
-    p->s.seg = seg;
-    p->s.ns = ns;
-    p->s.data = data;
-    p->s.nd = nd;
-    if (bbox) {
-        p->box[0] = bbox[0];
-        p->box[1] = bbox[1];
-        p->box[2] = bbox[2];
-        p->box[3] = bbox[3];
-    } else if (!pgx_v_bounds(&p->s, p->box) && nd) /* without data that is an error when it is drawn */
-        pgx_v_error(PGX_VG_ERR_INVALID_VERTEX_DATA);
+    take_shape(p, ns, seg, nd, data);
+    for (int i = 0; i < 4; i++)
+        p->box[i] = bbox[i];
+    whole_box(p);
 }
 
 void pgx_vg_path_set_shape(PGX_VG_PATH_HANDLE path, const size_t ns, const uint8_t* seg, const size_t nd,
                            const float* data) {
-    pgx_vg_path_set_shape_and_bbox(path, ns, seg, nd, data, 0);
+    pgx_v_path* p = path;
+    if (!p) {
+        pgx_v_error(PGX_VG_ERR_BAD_HANDLE);
+        return;
+    }
+
+    if (ns && (!seg || (!data && nd))) {
+        pgx_v_error(PGX_VG_ERR_INVALID_ARGUMENTS);
+        return;
+    }
+
+    take_shape(p, ns, seg, nd, data);
+    if (!pgx_v_bounds(&p->s, p->box) && nd)
+        pgx_v_error(PGX_VG_ERR_INVALID_VERTEX_DATA);
+    if (ns && p->box[0] > p->box[2]) /* without any point */
+        pgx_i_clear(p->box, sizeof p->box);
+    whole_box(p);
+    if (!nd) /* an error when it is drawn */
+        p->s.nd = 0;
 }
 
 void pgx_vg_path_set_matrix(PGX_VG_PATH_HANDLE path, pgx_matrix3x3_t m) {
@@ -5900,26 +7600,20 @@ void pgx_vg_path_set_matrix(PGX_VG_PATH_HANDLE path, pgx_matrix3x3_t m) {
         return;
     }
 
+    if (!m)
+        pgx_v_error(PGX_VG_ERR_BAD_HANDLE); /* and without matrix from here on */
     pgx_i_copy9(p->m, m ? &m[0][0] : identity);
 }
 
 void pgx_vg_path_get_bbox(PGX_VG_PATH_HANDLE path, float* min_x, float* min_y, float* max_x, float* max_y) {
     const pgx_v_path* p = path;
-    if (!p) {
-        pgx_v_error(PGX_VG_ERR_BAD_HANDLE);
+    if (!p)
         return;
-    }
 
-    if (!p->s.ns) { /* an empty rectangle */
-        *min_x = *min_y = 65535;
-        *max_x = *max_y = -65535;
-        return;
-    }
-
-    *min_x = (float)pgx_i_floor(p->box[0]);
-    *min_y = (float)pgx_i_floor(p->box[1]);
-    *max_x = (float)pgx_i_ceil(p->box[2]);
-    *max_y = (float)pgx_i_ceil(p->box[3]);
+    *min_x = p->whole[0];
+    *min_y = p->whole[1];
+    *max_x = p->whole[2];
+    *max_y = p->whole[3];
 }
 
 uint32_t pgx_vg_verify_path(PGX_VG_PATH_HANDLE path) {
@@ -5927,7 +7621,7 @@ uint32_t pgx_vg_verify_path(PGX_VG_PATH_HANDLE path) {
     if (!p)
         return PGX_VG_ERR_BAD_HANDLE;
 
-    for (size_t i = 0; i < p->s.nd; i++)
+    for (size_t i = 0; i < p->count; i++)
         if ((pgx_i_bits(p->s.data[i]) & 0x7fffffffu) > 0x7f800000u)
             return PGX_VG_ERR_INVALID_ARGUMENTS;
 
@@ -5936,10 +7630,11 @@ uint32_t pgx_vg_verify_path(PGX_VG_PATH_HANDLE path) {
 
 void pgx_v_paint_init(pgx_v_paint* q) {
     q->type = PGX_VG_PAINT_COLOR;
-    q->plain = false;
     q->wrap = 0;
     q->grad = 0;
     q->g[0] = q->g[1] = q->g[2] = q->g[3] = 0;
+    q->numbers = PGX_V_LINE;
+    q->centre.x = q->centre.y = 0;
     q->tex = q->indices = 0;
     q->locked = q->exact = false; /* the header of the original library says locked, but it is not */
     q->color = 0xff000000u;
@@ -5955,15 +7650,20 @@ void pgx_v_paint_init(pgx_v_paint* q) {
     }
 
 PGX_VG_PAINT_HANDLE pgx_vg_paint_create(void) {
-    pgx_v_paint* q = pgx_i_alloc(sizeof *q);
+    pgx_v_paint* q = pgx_host_malloc(sizeof *q);
     if (q)
         pgx_v_paint_init(q);
+    else
+        pgx_v_error(PGX_VG_ERR_BAD_HANDLE); /* like the original library */
+
     return q;
 }
 
 void pgx_vg_paint_destroy(PGX_VG_PAINT_HANDLE q) {
     if (q)
         pgx_host_free(q);
+    else
+        pgx_v_error(PGX_VG_ERR_BAD_HANDLE);
 }
 
 void pgx_vg_paint_clear(PGX_VG_PAINT_HANDLE paint_) {
@@ -5971,11 +7671,8 @@ void pgx_vg_paint_clear(PGX_VG_PAINT_HANDLE paint_) {
 }
 
 void pgx_vg_paint_set_type(PGX_VG_PAINT_HANDLE paint_, uint8_t type) {
-    PAINT if (type > PGX_VG_PAINT_GRAD_CONICAL) pgx_v_error(PGX_VG_ERR_INVALID_PAINT_TYPE);
-    else {
-        q->plain = type == PGX_VG_PAINT_GRAD_RADIAL && !pgx_i_dev.radial && !pgx_v.radial_table;
-        q->type = type;
-    }
+    PAINT if (PGX_LIKELY(type <= PGX_VG_PAINT_GRAD_CONICAL)) q->type = type;
+    else pgx_v_error(PGX_VG_ERR_INVALID_PAINT_TYPE);
 }
 
 void pgx_vg_paint_lock_tran_to_path(PGX_VG_PAINT_HANDLE paint_, int locked) {
@@ -5987,16 +7684,21 @@ void pgx_vg_paint_set_paint_color(PGX_VG_PAINT_HANDLE paint_, uint32_t rgba) {
 }
 
 void pgx_vg_paint_set_opacity(PGX_VG_PAINT_HANDLE paint_, float o) {
-    PAINT if (!(o >= 0 && o <= 1)) pgx_v_error(PGX_VG_ERR_INVALID_OPACITY);
-    else q->opacity = o;
+    PAINT q->opacity = o; /* see pgx_v_check() */
 }
 
 void pgx_vg_paint_set_stroke_width(PGX_VG_PAINT_HANDLE paint_, float w) {
-    PAINT pgx_vg_stroke_set_width(w);
+    (void)paint_; /* not even looked at by the original library */
+    pgx_vg_stroke_set_width(w);
 }
 
 void pgx_vg_paint_set_tex_matrix(PGX_VG_PAINT_HANDLE paint_, pgx_matrix3x3_t m) {
-    PAINT pgx_i_copy9(q->tm, m ? &m[0][0] : identity);
+    PAINT
+
+    /* without an inverse the matrix is used as it is, as in the original library */
+    pgx_i_copy9(q->tm, m ? &m[0][0] : identity);
+    if (pgx_mat3x3_invert((float (*)[3])q->tm))
+        pgx_v_error(PGX_VG_ERR_NON_INVERTIBLE_MATRIX);
 }
 
 void pgx_vg_paint_set_tex(PGX_VG_PAINT_HANDLE paint_, pgx_img_obj_t* tex) {
@@ -6007,7 +7709,7 @@ void pgx_vg_paint_set_tex(PGX_VG_PAINT_HANDLE paint_, pgx_img_obj_t* tex) {
 void pgx_vg_paint_set_lut_tex(PGX_VG_PAINT_HANDLE paint_, pgx_img_obj_t* palette, pgx_img_obj_t* indices) {
     PAINT
     if (!palette || !indices) {
-        pgx_v_error(PGX_VG_ERR_BAD_HANDLE);
+        pgx_v_error(PGX_VG_ERR_BAD_BUFFER);
         return;
     }
 
@@ -6027,9 +7729,10 @@ void pgx_vg_paint_set_lut_tex(PGX_VG_PAINT_HANDLE paint_, pgx_img_obj_t* palette
     }
 }
 
-static void set_gradient(void* paint_, void* grad, float a, float b, float c, float d, int mode) {
+static void set_gradient(void* paint_, void* grad, float a, float b, float c, float d, int mode, int numbers) {
     PAINT
     q->grad = grad;
+    q->numbers = (uint8_t)numbers;
     q->g[0] = a;
     q->g[1] = b;
     q->g[2] = c;
@@ -6040,38 +7743,59 @@ static void set_gradient(void* paint_, void* grad, float a, float b, float c, fl
 
 void pgx_vg_paint_set_grad_linear(PGX_VG_PAINT_HANDLE q, PGX_VG_GRAD_HANDLE grad, float x0, float y0, float x1,
                                   float y1, pgx_tex_mode_t mode) {
-    set_gradient(q, grad, x0, y0, x1, y1, mode);
+    /* beside a line there is nothing without colour, like in the original library */
+    const uint32_t wrap = ((uint32_t)mode & PGX_TEX_MIRROR) == PGX_TEX_BORDER ? (uint32_t)mode & 1 : (uint32_t)mode;
+    set_gradient(q, grad, x0, y0, x1, y1, (int)wrap, PGX_V_LINE);
+}
+
+static void set_cone(void* paint_, void* grad, float cx, float cy, int mode, bool exact) {
+    PAINT
+    q->grad = grad;
+    q->numbers = PGX_V_CONE;
+    q->centre.x = cx;
+    q->centre.y = cy;
+    q->wrap = (uint8_t)(mode & 0xf);
+    q->exact = exact;
 }
 
 void pgx_vg_paint_set_grad_conical(PGX_VG_PAINT_HANDLE q, PGX_VG_GRAD_HANDLE grad, float cx, float cy,
                                    pgx_tex_mode_t mode) {
-    set_gradient(q, grad, cx, cy, 0, 0, mode);
+    set_cone(q, grad, cx, cy, mode, false);
 }
 
 void pgx_vg_paint_set_grad_conical_exact(PGX_VG_PAINT_HANDLE paint_, PGX_VG_GRAD_HANDLE grad, float cx, float cy,
                                          pgx_tex_mode_t mode) {
-    set_gradient(paint_, grad, cx, cy, 0, 0, mode);
-    if (paint_)
-        ((pgx_v_paint*)paint_)->exact = true;
+    set_cone(paint_, grad, cx, cy, mode, true);
 }
 
 void pgx_vg_paint_set_grad_radial(PGX_VG_PAINT_HANDLE q, PGX_VG_GRAD_HANDLE grad, float x, float y, float r,
                                   pgx_tex_mode_t mode) {
-    set_gradient(q, grad, x, y, r, r, mode);
+    set_gradient(q, grad, x, y, r, r, mode, PGX_V_CIRCLES);
 }
 
 void pgx_vg_paint_set_grad_radial2(PGX_VG_PAINT_HANDLE q, PGX_VG_GRAD_HANDLE grad, float x, float y, float rx, float ry,
                                    pgx_tex_mode_t mode) {
-    set_gradient(q, grad, x, y, rx, ry, mode);
+    set_gradient(q, grad, x, y, rx, ry, mode, PGX_V_CIRCLES);
 }
 
 void pgx_vg_set_grad_quality(uint32_t quality, uint8_t algo) {
-    pgx_v.grad_size = quality < 2 ? 2 : quality > PGX_V_GRAD_MOST ? PGX_V_GRAD_MOST : (int)quality;
-    pgx_v.grad_accurate = algo == PGX_VG_GRAD_ACCURATE_ALGO;
+    pgx_v.grad_quality = quality;
+    if (algo <= PGX_VG_GRAD_ACCURATE_ALGO)
+        pgx_v.grad_accurate = algo;
 }
 
 PGX_VG_GRAD_HANDLE pgx_vg_grad_create(void) {
-    return pgx_i_alloc(sizeof(pgx_v_grad));
+    pgx_v_grad* q = pgx_host_malloc(sizeof *q);
+    if (!q) {
+        pgx_i_error(PGX_ERR_OUT_OF_HOST_MEMORY);
+        return 0;
+    }
+
+    /* not the stops, of which there are none yet: they would take most of the time */
+    q->n = 0;
+    pgx_i_clear((char*)q + offsetof(pgx_v_grad, bos), sizeof *q - offsetof(pgx_v_grad, bos));
+
+    return q;
 }
 
 void pgx_vg_grad_destroy(PGX_VG_GRAD_HANDLE grad) {
@@ -6079,7 +7803,7 @@ void pgx_vg_grad_destroy(PGX_VG_GRAD_HANDLE grad) {
     if (!q)
         return;
 
-    for (int i = 0; i < 4; i++) {
+    for (int i = 0; i < 4 && q->bo.base_virt; i++) { /* only if it was ever drawn */
         if (pgx_v.lut == &q->bos[i])
             pgx_v.lut = 0;
         if (q->bos[i].base_virt)
@@ -6154,6 +7878,22 @@ static void take_all_stops(pgx_v_grad* q, int n, const float* stops, const pgx_c
     q->way = PGX_V_GRAD_EXACT;
 }
 
+/* The original library draws the table at once and leaves it bound as the texture that the next blit reads. */
+static void draw_table(pgx_v_grad* q) {
+    if (enter())
+        return;
+
+    for (int i = 0; i < 4; i++)
+        g.clip[i] = pgx_i.clip[i];
+    if (table(q, false)) {
+        pgx_i.tex[1] = (pgx_i_tex){(uint32_t)q->bo.base_phys, PGX_RGBA8888, 0, q->size, 1, 0};
+        pgx_i.color = pgx_i.shadow[PGX_REG_DRAW_COLOR / 4];
+    }
+
+    g.left = 0;
+    leave();
+}
+
 static void set_stops(pgx_v_grad* q, int n, const float* stops, const pgx_color_var_t* colors, bool accurate,
                       bool exact) {
     if (!q) {
@@ -6161,21 +7901,25 @@ static void set_stops(pgx_v_grad* q, int n, const float* stops, const pgx_color_
         return;
     }
 
-    if (n < 1 || n > PGX_VG_PAINT_MAX_GRAD_STOPS || !stops || !colors) {
+    if (n > PGX_VG_PAINT_MAX_GRAD_STOPS || (n > 0 && (!stops || !colors))) {
         pgx_v_error(PGX_VG_ERR_INVALID_GRAD_STOPS);
         return;
     }
 
-    if (!exact && (accurate ? stops[0] != 0 || stops[n - 1] != 1 : stops[0] <= 0 && (n == 1 || stops[n - 1] > 1)))
+    if (n > 0 && !exact
+        && (accurate ? stops[0] != 0 || stops[n - 1] != 1 : stops[0] <= 0 && (n == 1 || stops[n - 1] > 1)))
         table_before(q);
 
-    if (exact)
+    if (exact && n > 0)
         take_all_stops(q, n, stops, colors);
     else
         take_stops(q, n, stops, colors, accurate);
 
-    q->size = pgx_v.grad_size ? pgx_v.grad_size : (int)PGX_VG_GRAD_QUALITY_FASTER;
+    const uint32_t size = pgx_v.ready ? pgx_v.grad_quality : PGX_VG_GRAD_QUALITY_FASTER;
+    q->size = size < 2 ? 2 : size > PGX_V_GRAD_MOST ? PGX_V_GRAD_MOST : (int)size;
     q->changed = true;
+    if (!exact && !pgx_i.keep_state && pgx_i.cl)
+        draw_table(q);
 }
 
 void pgx_vg_grad_set(PGX_VG_GRAD_HANDLE grad, int n, float* stops, pgx_color_var_t* colors) {

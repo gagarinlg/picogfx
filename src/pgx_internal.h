@@ -9,6 +9,9 @@
 #include <math.h>
 #include <string.h>
 
+#if PGX_GPU != PGX_GPU_AUTO && (PGX_GPU & ~PGX_GPU_U5G || !(PGX_GPU & PGX_GPU_KNOWN))
+#error "PGX_GPU has to be PGX_GPU_AUTO, PGX_GPU_H7RS, PGX_GPU_U5G or PGX_GPU_KNOWN with features"
+#endif
 #ifndef PGX_THREAD_LOCAL
 #define PGX_THREAD_LOCAL /* e.g. _Thread_local, if several threads build command lists */
 #endif
@@ -21,6 +24,7 @@
 #define PGX_CL_OWNED      8u  /* the structure was allocated by the library */
 #define PGX_CL_PREALLOC   16u /* in memory of the user */
 #define PGX_CL_FULL       32u /* something did not fit; closed until the next rewind */
+#define PGX_CL_BENT       64u /* begins without counting on 0, 0, 1 in the last row of the matrix */
 
 typedef struct pgx_word_s {
     uint32_t lo, hi;
@@ -55,8 +59,10 @@ typedef struct pgx_i_context_s {
     int imem_next, imem_last; /* where the next program goes, where the last one that was asked for begins */
     bool no_plain;            /* a program of full length has overwritten the resident word */
     bool bent;                /* the last row of the matrix is not 0, 0, 1 */
+    bool row_kept;            /* "row" is that of the matrix which the submitted lists have left */
     bool blend_since;         /* a blend mode with texture has been set after the last translation */
     bool keep_state;          /* pgx_keep_state() */
+    bool compressed;          /* there has been a target whose blocks have to be drawn as a whole, for good */
     bool matrix_off; /* a fill has switched the whole matrix to translation only, or a command of the user may have */
 
     uint32_t lost;
@@ -75,13 +81,23 @@ typedef struct pgx_i_context_s {
     uint32_t aa, flags, hidden; /* flags: or-ed into every draw command, for culling and gradients; hidden: direction
                                    that is not drawn */
     int gradient;
-    float grad[3][4]; /* start, dx, dy */
-    float tri[6];     /* the last triangle */
+    float grad[3][4]; /* start, dx, dy; only valid after pgx_i_grad_ready() */
+    int grad_fx[3][4];
+    bool grad_is_fx; /* the values are in grad_fx[], not yet in grad[] */
+    float tri[6];    /* the last triangle */
     int overdraw;
-    bool composed; /* a shape of several parts is being drawn; its gradient begins at ox, oy */
+    bool temp_clip; /* the GPU has another rectangle than clip[], see pgx_set_clip_temp() */
+    bool composed;  /* a shape of several parts is being drawn; its gradient begins at ox, oy */
     int ox, oy;
     int clips[8][4], clip_n; /* pgx_clip_push(); up to here state of the user, beginning at "lost" */
     uint32_t epoch;          /* grows whenever a list begins or is bound */
+
+    /* Programs that the user has loaded with raw commands. The library puts its own ones elsewhere than the original
+       library does, so it may overwrite words that would have stayed there. */
+    pgx_word own[32];
+    uint32_t own_words, own_gone; /* which words of own[] are valid, and no longer in the program memory */
+    uint32_t own_at;              /* the next word of a raw command */
+    uint32_t own_ptr;             /* the program of the user that the end of a list has overwritten, or 0 */
 } pgx_i_context;
 
 /* Words of a program that are written in one piece: two of these fit into the smallest sector of a circular list. */
@@ -89,17 +105,37 @@ typedef struct pgx_i_context_s {
 
 typedef struct pgx_i_device_s {
     pgx_ringbuffer_t* rb;
-    int next;     /* ring entry after the prepared one, in words */
-    int slots;    /* jobs that fit into the ring */
-    int32_t seen; /* number of a job that was done; later ones may be done as well */
+    int next;         /* ring entry after the prepared one, in words */
+    int slots;        /* jobs that fit into the ring */
+    int32_t seen;     /* number of a job that was done; later ones may be done as well */
+    int extra;        /* entries without a number of their own that may still be waiting ... */
+    int32_t extra_id; /* ... the last of them after this job */
     uint32_t config, configh;
+#if PGX_GPU == PGX_GPU_AUTO
     int words; /* program words */
-    bool vg, radial, ready;
-    uint32_t starts; /* calls of pgx_init(): memory from before the last one is gone */
+    bool vg, radial;
+#endif
+    bool ready;
+    const void* bent; /* whose lists have left a matrix with perspective behind, or 0 */
+    uint32_t starts;  /* calls of pgx_init(): memory from before the last one is gone */
 } pgx_i_device;
 
 extern PGX_THREAD_LOCAL pgx_i_context pgx_i;
 extern pgx_i_device pgx_i_dev;
+
+#define PGX_I_TILES     (1u << 30) /* order of the pixels in DRAW_CMD, 7.1 */
+#define PGX_I_TILES_2X2 (3u << 30)
+
+/* What the variants of the GPU differ in. With constants the compiler leaves out the code for the other ones. */
+#if PGX_GPU == PGX_GPU_AUTO
+#define PGX_I_VG     pgx_i_dev.vg
+#define PGX_I_RADIAL pgx_i_dev.radial
+#define PGX_I_WORDS  pgx_i_dev.words
+#else
+#define PGX_I_VG     ((PGX_GPU & PGX_GPU_VG) != 0)
+#define PGX_I_RADIAL ((PGX_GPU & PGX_GPU_RADIAL) != 0)
+#define PGX_I_WORDS  (PGX_GPU & PGX_GPU_32_WORDS ? 32 : 16)
+#endif
 
 void pgx_i_error(uint32_t e);
 void pgx_i_forget(void); /* the contents of the registers are unknown from here on */
@@ -111,6 +147,8 @@ void pgx_i_clip(int x0, int y0, int x1, int y1);
 /* what the registers can hold of a rectangle */
 void pgx_i_clip_corners(int c[4], int32_t x, int32_t y, uint32_t w, uint32_t h);
 void pgx_i_cmd(uint32_t reg, uint32_t value); /* always written */
+/* State that is set while no list is bound goes directly to the GPU, as in the original library. */
+void pgx_i_without_list(uint32_t reg, uint32_t value);
 /* pgx_i_set(): left out if the register holds the value already */
 void pgx_i_set_any(uint32_t reg, uint32_t value);
 int pgx_i_done(int32_t id);
@@ -118,25 +156,20 @@ void pgx_i_close(pgx_cmdlist_t* cl);                                  /* finish 
 void pgx_i_factor(uint32_t f, int s, int d, int* colour, int* alpha); /* pgx_state.c */
 /* bring back what every list finds and leaves behind: the resident word, the last row of the matrix */
 void pgx_i_settle(void);
+void pgx_i_own_gone(void);
+void pgx_i_own_back(uint32_t codeptr);
 int pgx_i_program(const pgx_word* w, int n);           /* load if necessary, returns the address */
 void pgx_i_code(uint32_t ptr);                         /* CODEPTR, both of them if there are two */
 void pgx_i_restore(uint32_t what);                     /* give back state in "lost" */
 void pgx_i_foreign_blend(uint32_t mode, pgx_tex_t fg); /* without changing the blend mode of the user */
 void pgx_i_blend_left(uint32_t mode);
 void pgx_i_tex_regs(int unit, const pgx_i_tex* t);
-void pgx_i_draw(uint32_t cmd); /* restore, gradient, DRAW_CMD */
-void pgx_i_matrix(const float m[9]);
-void pgx_i_whole_matrix(void); /* only if pgx_i_translated() */
-
-/* The library has set a translation and left out the other elements of the matrix. They are missing as soon as somebody
-   else writes matrix registers. */
-static inline bool pgx_i_translated(void) {
-    return !pgx_i.matrix_off && pgx_i.shadow[PGX_REG_MATMULT / 4] == PGX_MATMULT_TRANSLATE;
-}
 
 void pgx_i_blend_letters(void);
 void pgx_i_scaling(float a, float c, float e, float f);
+void pgx_i_scaled_rect(float a, float c, float e, float f, int x0, int y0, int x1, int y1);
 void pgx_i_translate(float x, float y);
+void pgx_i_grad_ready(void);
 void pgx_i_gradient_regs(void);
 void pgx_i_gradient(int x, int y);    /* x, y: first pixel of what comes next */
 bool pgx_i_compose(float x, float y); /* a shape of several parts begins, x, y: its upper left corner */
@@ -186,7 +219,7 @@ void* pgx_i_alloc(size_t n); /* zeroed */
 /* The most frequent program, r0 to texture 0, is always in the last word: pgx_init() loads it, and no list ends without
    it. */
 #define PGX_I_PLAIN    {LO_OUT, HI_END | HI_R0}
-#define PGX_I_PLAIN_AT ((uint32_t)pgx_i_dev.words - 1)
+#define PGX_I_PLAIN_AT ((uint32_t)PGX_I_WORDS - 1)
 
 #define CODE(start) (0x141f0000u | (uint32_t)(start))
 #define CODE_PRELOAD(t, pixel, d)                                                                                      \
@@ -220,17 +253,49 @@ static inline uint32_t pgx_i_yx(int x, int y) {
 
 #define PGX_CL_TAIL 4 /* words a grown list needs for the jump to its next piece */
 #if defined(__GNUC__)
-#define PGX_INLINE static inline __attribute__((always_inline))
-#define PGX_RARE   __attribute__((noinline)) /* keeps long branches that are seldom taken out of the short ones */
+#define PGX_INLINE    static inline __attribute__((always_inline))
+#define PGX_RARE      __attribute__((noinline)) /* keeps long branches that are seldom taken out of the short ones */
+#define PGX_LIKELY(x) __builtin_expect(!!(x), 1)
+/* In one of two short branches: keeps the compiler from calculating both, which costs more than the jump. */
+#define PGX_I_BRANCH  __asm__ volatile("")
 #else
 #define PGX_INLINE static inline
 #define PGX_RARE
+#define PGX_LIKELY(x) (x)
+#define PGX_I_BRANCH  (void)0
 #endif
 /* contiguous space, not yet taken; 0 = list full */
 PGX_INLINE uint32_t* pgx_i_room(int words) {
     const pgx_cmdlist_t* cl = pgx_i.cl;
     return cl && cl->offset + words + PGX_CL_TAIL <= cl->size ? (uint32_t*)cl->bo.base_virt + cl->offset
                                                               : pgx_i_more(words);
+}
+
+/* Entries of a palette; the GPU repeats them, as indices of less than 8 bits arrive stretched. */
+PGX_INLINE int pgx_i_palette_size(uint32_t format) {
+    switch (format) {
+    case PGX_L1:
+    case PGX_L1LE:
+        return 2;
+    case PGX_L2:
+    case PGX_L2LE:
+        return 4;
+    case PGX_L4:
+    case PGX_L4LE:
+        return 16;
+    default:
+        return 256;
+    }
+}
+
+void pgx_i_draw(uint32_t cmd); /* restore, gradient, DRAW_CMD */
+void pgx_i_matrix(const float m[9]);
+void pgx_i_whole_matrix(void); /* only if pgx_i_translated() */
+
+/* The library has set a translation and left out the other elements of the matrix. They are missing as soon as somebody
+   else writes matrix registers. */
+static inline bool pgx_i_translated(void) {
+    return !pgx_i.matrix_off && pgx_i.shadow[PGX_REG_MATMULT / 4] == PGX_MATMULT_TRANSLATE;
 }
 
 /* The same for functions that only set state. Without a list they report nothing, like those of the original library;
@@ -300,6 +365,42 @@ PGX_INLINE void pgx_i_keep(uint32_t** p, uint32_t reg,
     pgx_i_put(p, reg, value);
 }
 
+/* The same for many registers in a row that belong to one word of pgx_i.known: that is kept in a variable of the
+   caller, as the compiler cannot know that the list does not overwrite it. Not for registers that change others. */
+PGX_INLINE void pgx_i_keep_in(uint32_t* known, uint32_t** p, uint32_t reg, uint32_t value) {
+    const uint32_t bit = 1u << (reg / 4 & 31);
+    if (*known & bit && pgx_i.shadow[reg / 4] == value)
+        return;
+
+    pgx_i.shadow[reg / 4] = value;
+    *known |= bit;
+    pgx_i_put(p, reg, value);
+}
+
+/* Both program pointers. Writing CODEPTR sets the other one as well, so that one is only needed if the first was left
+   out. others, programs: the words of pgx_i.known with CODEPTR and CODEPTR2, see pgx_i_keep_in(). */
+PGX_INLINE void pgx_i_keep_code_in(uint32_t* others, uint32_t* programs, uint32_t** p, uint32_t ptr) {
+    const uint32_t bit = 1u << (PGX_REG_CODEPTR / 4 & 31), second = 1u << (PGX_REG_CODEPTR2 / 4 & 31);
+    if (!(*others & bit) || pgx_i.shadow[PGX_REG_CODEPTR / 4] != ptr) {
+        *others |= bit;
+        *programs |= second;
+        pgx_i.shadow[PGX_REG_CODEPTR / 4] = ptr;
+        pgx_i.shadow[PGX_REG_CODEPTR2 / 4] = ptr;
+        pgx_i_put(p, PGX_REG_CODEPTR, ptr);
+    } else if (PGX_I_VG && (!(*programs & second) || pgx_i.shadow[PGX_REG_CODEPTR2 / 4] != ptr)) {
+        *programs |= second;
+        pgx_i.shadow[PGX_REG_CODEPTR2 / 4] = ptr;
+        pgx_i_put(p, PGX_REG_CODEPTR2, ptr);
+    }
+}
+
+PGX_INLINE void pgx_i_keep_code(uint32_t** p, uint32_t ptr) {
+    uint32_t others = pgx_i.known[PGX_REG_CODEPTR / 128], programs = pgx_i.known[PGX_REG_CODEPTR2 / 128];
+    pgx_i_keep_code_in(&others, &programs, p, ptr);
+    pgx_i.known[PGX_REG_CODEPTR / 128] = others;
+    pgx_i.known[PGX_REG_CODEPTR2 / 128] = programs;
+}
+
 PGX_INLINE void pgx_i_end(const uint32_t* p) {
     pgx_i.cl->offset = (int)(p - (const uint32_t*)pgx_i.cl->bo.base_virt);
 }
@@ -309,8 +410,10 @@ PGX_INLINE void pgx_i_set_known(uint32_t reg, uint32_t value) {
         return;
 
     uint32_t* p = pgx_i_room_state(2); /* a new list may begin here, after which nothing is known */
-    if (!p)
+    if (!p) {
+        pgx_i_without_list(reg, value);
         return;
+    }
 
     pgx_i_note(reg, value);
     p[0] = reg;
@@ -323,6 +426,78 @@ PGX_INLINE void pgx_i_set_known(uint32_t reg, uint32_t value) {
 #else
 #define pgx_i_set(reg, value) pgx_i_set_any(reg, value)
 #endif
+/* Nothing of what the library may still have to restore or has left behind concerns this register, and drawing does not
+   begin with it either. Then a write from outside needs no preparation. */
+PGX_INLINE bool pgx_i_undisturbed(uint32_t reg) {
+    if (!(pgx_i.lost | pgx_i.left))
+        return true;
+    if (reg == PGX_REG_DIRTY_MIN || reg == PGX_REG_BURST_SIZE || reg == PGX_REG_INTERRUPT || reg == PGX_REG_BYPASS(0)
+        || reg == PGX_REG_BYPASS(1) || reg == PGX_REG_CLID || reg == PGX_REG_CLIP2MIN || reg == PGX_REG_CLIP2MAX
+        || (reg >= PGX_REG_DEPTH(0) && reg <= PGX_REG_DEPTH(5)) || reg == PGX_REG_DEPTH_RANGE(0)
+        || reg == PGX_REG_DEPTH_RANGE(1) || reg == PGX_REG_CONFIG || reg == PGX_REG_CONST(4) || reg == PGX_REG_CONST(5))
+        return true;
+    if (pgx_i.left_blend)
+        return false;
+    if (reg == PGX_REG_ROP)
+        return true;
+    if (reg == PGX_REG_MATMULT)
+        return !(pgx_i.lost & PGX_LOST_ROW);
+    if (reg == PGX_REG_ROP_COLOR || reg == PGX_REG_DST_KEY)
+        return !((pgx_i.lost | pgx_i.left) & PGX_LOST_CONST);
+
+    return (reg == PGX_REG_CODEPTR || reg == PGX_REG_CODEPTR2) && !pgx_i.lost;
+}
+
+/* pgx_cl_add_cmd() for a constant register, of which the compiler leaves a few instructions. */
+PGX_INLINE void pgx_i_command(uint32_t reg, uint32_t value) {
+    const bool matrix = reg >= PGX_REG_MATRIX(0) && reg <= PGX_REG_MATRIX(8);
+    const bool program = reg >= PGX_REG_IMEM_ADDR && reg <= PGX_REG_IMEM_HIGH;
+    const bool list = reg == PGX_REG_CMDADDR || reg == PGX_REG_CMDSIZE || reg >= 0x10000u;
+    if (matrix || program || list || !pgx_i.cl || !pgx_i_undisturbed(reg)
+        || (reg == PGX_REG_MATMULT && pgx_i_translated())) {
+        pgx_cl_add_cmd(reg, value);
+        return;
+    }
+
+    if (reg == PGX_REG_MATMULT)
+        pgx_i.matrix_off = true;
+    if (reg == PGX_REG_ROP)
+        pgx_i.rop = value;
+    if (reg == PGX_REG_CODEPTR)
+        pgx_i.prog_const0 |= PGX_RAW_CODE;
+    if (pgx_i_filtered(reg))
+        pgx_i_note(reg, value);
+
+    uint32_t* p = pgx_i_room(2);
+    if (!p)
+        return;
+
+    p[0] = reg;
+    p[1] = value;
+    pgx_i.cl->offset += 2;
+}
+
+/* The same for several registers; only for those that pgx_i_undisturbed() always accepts. */
+PGX_INLINE void pgx_i_commands(const uint32_t* reg, const uint32_t* value, int n) {
+    if (!pgx_i.cl) {
+        for (int i = 0; i < n; i++)
+            pgx_cl_add_cmd(reg[i], value[i]);
+        return;
+    }
+
+    uint32_t* p = pgx_i_room(2 * n);
+    if (!p)
+        return;
+
+    for (int i = 0; i < n; i++) {
+        if (pgx_i_filtered(reg[i]))
+            pgx_i_note(reg[i], value[i]);
+        pgx_i_put(&p, reg[i], value[i]);
+    }
+
+    pgx_i_end(p);
+}
+
 /* The matrix registers are written by pgx_i_translate() and pgx_i_matrix() only, which avoid the side effects of MM02.
    It has none if the command before it is not a write to MM12. p: next command; at the start of a piece of the list the
    one before is not known. */
@@ -382,6 +557,8 @@ void pgx_i_plain_disc(float x, float y, float r, bool smooth);
 void pgx_i_ring(float x, float y, float r, float w, bool smooth);
 /* first, last: these ends are smooth */
 void pgx_i_arc(float x, float y, float r, float w, float a, float b, bool first, bool last, bool smooth);
+
+bool pgx_i_invertible(const float* m); /* would pgx_mat3x3_invert() succeed? */
 
 /* a matrix; d and s may be the same */
 PGX_INLINE void pgx_i_copy9(float* d, const float* s) {
@@ -446,6 +623,20 @@ PGX_INLINE float pgx_i_maxf(float a, float b) {
     return a > b ? a : b;
 }
 #endif
+/* towards zero; too large values become the largest one, and what is no number 0 */
+PGX_INLINE int pgx_i_whole(float f) {
+#if defined(__GNUC__) && defined(__ARM_FP) && __ARM_FP & 4 && !defined(__SOFTFP__)
+    __asm("vcvt.s32.f32 %0, %0" : "+t"(f));
+    return (int)pgx_i_bits(f);
+#else
+    if (f >= 2147483648.0f)
+        return 0x7fffffff;
+    if (f < -2147483648.0f)
+        return -0x7fffffff - 1;
+    return f != f ? 0 : (int)f;
+#endif
+}
+
 PGX_INLINE int pgx_i_round(float f) {
     return pgx_i_floor(f + 0.5f);
 }
@@ -498,7 +689,7 @@ PGX_INLINE uint32_t* pgx_i_strip_words(uint32_t* p, bool odd, float ax, float ay
 #define PGX_I_BUSY 0x0f000001u /* r3.a = r0.a */
 
 PGX_INLINE void pgx_i_busy(pgx_word* w, int n) {
-    if (w->hi == 0 && (n == 3 || (n == 2 && pgx_i_dev.vg)))
+    if (w->hi == 0 && (n == 3 || (n == 2 && PGX_I_VG)))
         w->hi = PGX_I_BUSY;
 }
 

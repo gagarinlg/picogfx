@@ -77,12 +77,12 @@ static bytes root(const void* buffer) {
     if (p && !((uintptr_t)p & 3) && !memcmp(p + 4, "TSVG", 4))
         return p + u32(p);
 
-    pgx_v_error(PGX_VG_ERR_EMPTY_TSVG);
+    pgx_v_error(p ? PGX_VG_ERR_EMPTY_TSVG : PGX_VG_ERR_BAD_BUFFER);
     return 0;
 }
 
 void pgx_vg_tsvg_disable_feature(uint32_t feature) {
-    pgx_v.tsvg_off = feature;
+    pgx_v.tsvg_off |= feature;
 }
 
 void pgx_vg_get_tsvg_resolution(const void* buffer, uint32_t* width, uint32_t* height) {
@@ -97,9 +97,9 @@ void pgx_vg_get_tsvg_resolution(const void* buffer, uint32_t* width, uint32_t* h
 /* All gradients of all files use one object. Its colours are written by the GPU between the shapes. */
 static bool gradient(bytes t, pgx_v_paint* q) {
     bytes stops = target(t, 8), colors = target(t, 9);
-    uint32_t n = length(stops) < length(colors) ? length(stops) : length(colors);
+    const uint32_t n = length(colors); /* without any it goes from black to white */
     pgx_color_var_t c[PGX_VG_PAINT_MAX_GRAD_STOPS];
-    if (!n || n > PGX_VG_PAINT_MAX_GRAD_STOPS) {
+    if (length(stops) < n || n > PGX_VG_PAINT_MAX_GRAD_STOPS) {
         pgx_v_error(PGX_VG_ERR_INVALID_GRAD_STOPS);
         return false;
     }
@@ -112,21 +112,21 @@ static bool gradient(bytes t, pgx_v_paint* q) {
         c[i] = (pgx_color_var_t){(float)(v & 255), (float)(v >> 8 & 255), (float)(v >> 16 & 255), (float)(v >> 24)};
     }
 
-    pgx_vg_grad_set(pgx_v.tsvg_grad, (int)n, (float*)(uintptr_t)floats(stops), c);
+    pgx_vg_grad_set(pgx_v.tsvg_grad, (int)n, stops ? (float*)(uintptr_t)floats(stops) : 0, c);
     q->grad = pgx_v.tsvg_grad;
     q->wrap = (uint8_t)(byte(t, 7, 0) & 0xf); /* with the filter bits, like the original library */
     if (field(t, 10) && byte(t, 10, 1) == 0) {
         q->type = PGX_VG_PAINT_GRAD_RADIAL;
+        q->numbers = PGX_V_CIRCLES;
         q->g[0] = number(t, 4, 0);
         q->g[1] = number(t, 5, 0);
         q->g[2] = number(t, 6, 0.5f);
         q->g[3] = number(t, 11, 0.5f);
-        if (!pgx_i_dev.radial && !pgx_v.radial_table) { /* the original library then paints it black */
-            q->plain = true;
+        if (pgx_v_plain(q)) /* the original library then paints it black */
             q->color = 0xff000000u;
-        }
     } else {
         q->type = PGX_VG_PAINT_GRAD_LINEAR;
+        q->numbers = PGX_V_LINE;
         if ((q->wrap & PGX_TEX_MIRROR) == PGX_TEX_BORDER)
             q->wrap &= 1;
         for (uint32_t i = 0; i < 4; i++)
@@ -174,7 +174,9 @@ static void stroke_style(bytes t) {
 
     const bytes d = target(t, 3), n = field(t, 4);
     pgx_v.dashes = 0;
-    if (d && n && u32(n)) {
+    if (!d && n && u32(n)) {
+        pgx_v_error(PGX_VG_ERR_INVALID_ARGUMENTS);
+    } else if (d && n && u32(n)) {
         const uint32_t k = u32(n);
         pgx_vg_stroke_set_dash_pattern(floats(d), k < length(d) ? k : length(d));
         pgx_v.dash_phase = number(t, 5, 0);
@@ -182,22 +184,30 @@ static void stroke_style(bytes t) {
     }
 }
 
+/* Does a path have everything that the original library asks for? */
+static bool complete(bytes seg, bytes data, bytes box) {
+    const uint32_t error = !seg || !data || !box           ? PGX_VG_ERR_BAD_BUFFER
+                           : !length(seg) || !length(data) ? PGX_VG_ERR_INVALID_ARGUMENTS
+                                                           : 0;
+    if (error)
+        pgx_v_error(error | PGX_VG_ERR_INVALID_VERTEX_DATA);
+
+    return !error;
+}
+
 static void draw(bytes s, const float* outer, pgx_v_paint* q, bool apart) {
     float m[9];
     bytes p = target(s, 0), d = target(s, 4), x = target(s, 5);
-    if (p) {
-        bytes seg = target(p, 0), data = target(p, 1), box = target(p, 3);
+    bytes seg = p ? target(p, 0) : 0, data = p ? target(p, 1) : 0, box = p ? target(p, 3) : 0;
+    if (p && complete(seg, data, box)) {
         float own[4];
-        if (!seg || !length(seg))
-            return;
-
-        const pgx_v_shape c = {seg + 4, length(seg), data ? floats(data) : own, length(data), 1, 1, 0, 0};
+        const pgx_v_shape c = {seg + 4, length(seg), floats(data), length(data), 1, 1, 0, 0};
         if (length(box) >= 4)
             memcpy(own, floats(box), sizeof own);
         else if (!pgx_v_bounds(&c, own))
             pgx_v_error(PGX_VG_ERR_INVALID_VERTEX_DATA);
         matrix(p, 2, outer, m);
-        pgx_v_draw(&c, own, m, q, pgx_v.rule);
+        pgx_v_draw_checked(&c, own, m, q);
     }
 
     if (d) {
@@ -252,8 +262,8 @@ static void draw(bytes s, const float* outer, pgx_v_paint* q, bool apart) {
         q->locked = false;
         if (!apart && pgx_v.rule != PGX_VG_STROKE)
             pgx_v.rule = PGX_VG_FILL_NON_ZERO; /* whatever the file says */
-        pgx_v_text(q, string, number(x, 0, 0),
-                   number(x, 1, 0) - (float)pgx_vg_get_ascender_pt() + pgx_v.font->ascender * pgx_v.font_scale, m);
+        pgx_v_text(q, string, number(x, 0, 0), number(x, 1, 0) - (float)pgx_vg_get_ascender_pt(),
+                   apart ? 1e30f : (float)pgx_v.text_w, apart ? 1e30f : (float)pgx_v.text_h, 0, m);
         pgx_i_copy9(pgx_v.global, global);
         pgx_v.has_global = had_global;
     }
@@ -266,8 +276,13 @@ static void draw_file(const void* buffer, bool apart) {
         return;
 
     float outer[9], global[9];
-    pgx_v_total(0, global);
-    matrix(r, 3, global, outer);
+    static const float none[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
+    pgx_i_copy9(global, none);
+    if (pgx_v.has_global) /* without its last row, like everywhere */
+        for (int i = 0; i < 6; i++)
+            global[i] = pgx_v.global[i];
+
+    const bool moved = matrix(r, 3, global, outer) && memcmp(floats(target(r, 3)), none, sizeof none) != 0;
     const uint32_t blend = pgx_v.blend;
     const uint8_t rule = pgx_v.rule;
     pgx_v.blend = PGX_BL_SRC_OVER | PGX_BLOP_SRC_PREMULT;
@@ -295,6 +310,8 @@ static void draw_file(const void* buffer, bool apart) {
 
     pgx_v.blend = blend;
     pgx_v.rule = rule;
+    if (moved && !pgx_v.has_global) /* The original library uses the global matrix for that and switches it off now. */
+        pgx_v.last_kept = true;
 }
 
 void pgx_vg_draw_tsvg(const void* buffer) {
@@ -302,6 +319,7 @@ void pgx_vg_draw_tsvg(const void* buffer) {
 }
 
 void pgx_vg_draw_tsvg_isolated(const void* buffer) {
+    (void)pgx_vg_get_ascender_pt(); /* now the scale of the font is that of its size */
     const pgx_v_context old = pgx_v;
     draw_file(buffer, true);
 
@@ -314,7 +332,7 @@ void pgx_vg_draw_tsvg_isolated(const void* buffer) {
     pgx_v.dash_pair[0] = old.dash_pair[0];
     pgx_v.dash_pair[1] = old.dash_pair[1];
     pgx_v.dashes = old.dashes;
+    pgx_v.dash_total = old.dash_total;
     pgx_v.dash_phase = old.dash_phase;
-    pgx_v.font_size = old.font_size;
     pgx_v.font_scale = old.font_scale;
 }

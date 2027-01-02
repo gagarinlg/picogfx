@@ -11,6 +11,9 @@ static nema_ringbuffer_t rb;
 nema_cmdlist_t CL;
 
 static void* take(int n) {
+    if (n < 0)
+        return 0;
+
     void* p = heap + top;
     top = (top + (uint32_t)n + 63) & ~63u;
     return top > sizeof heap ? 0 : p;

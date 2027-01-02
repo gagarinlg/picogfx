@@ -2,7 +2,7 @@
 /* Copyright (c) 2026 Malte Langermann */
 /* picogfx - open driver library for the Nema pico GPU (ST: GPU2D, NeoChrom, NeoChromVG).
  *
- * Works on both known variants of the core and finds out at run time which one it has:
+ * Works on both known variants of the core and finds out at run time which one it has, unless PGX_GPU is set:
  *   STM32H7S7 / H7R7   16 program words, no vector unit
  *   STM32U5G9 / U5F9   32 program words, vector unit
  *
@@ -44,6 +44,22 @@ extern "C" {
 #endif
 #endif
 
+/* The GPU that the library is compiled for. By default it finds out at run time what the GPU can do. If that is known,
+   code for anything else can be left out: pgx_gpu_option() in pgx_ext.h tells the setting that fits. Only src/ has to
+   be compiled with it. Other chips than those named here can be described by their features, for example as
+   (PGX_GPU_KNOWN | PGX_GPU_RADIAL) or 0x102; there is no such chip to test that with. */
+#define PGX_GPU_VG     0x001 /* vector unit, CONFIGH bit 9 */
+#define PGX_GPU_RADIAL 0x002 /* radial gradients, CONFIGH bit 8 */
+#define PGX_GPU_32_WORDS                                                                                               \
+    0x004 /* programs of 32 words instead of 16. No register tells it; it is assumed with PGX_GPU_VG */
+#define PGX_GPU_KNOWN 0x100         /* what is not named is not there */
+#define PGX_GPU_AUTO  0x200         /* found out by pgx_init() */
+#define PGX_GPU_H7RS  PGX_GPU_KNOWN /* STM32H7R7, H7S7 */
+#define PGX_GPU_U5G   (PGX_GPU_KNOWN | PGX_GPU_VG | PGX_GPU_RADIAL | PGX_GPU_32_WORDS) /* STM32U5F9, U5G9 */
+#ifndef PGX_GPU
+#define PGX_GPU PGX_GPU_AUTO
+#endif
+
 #define PGX_VERSION_MAJOR 1
 #define PGX_VERSION_MINOR 0
 #define PGX_VERSION_PATCH 0
@@ -67,6 +83,7 @@ extern "C" {
 #define PGX_ERR_INVALID_CL_ALIGMENT      0x00004000u /* spelling as in the original */
 #define PGX_ERR_NO_INIT                  0x00008000u
 #define PGX_ERR_INVALID_SECTORED_CL_SIZE 0x00010000u
+#define PGX_ERR_OTHER_GPU                0x80000000u /* not in the original: compiled for another one, see PGX_GPU */
 /* All errors since the last call, or 0. The call clears them. MUTEX_INIT is for the platform code;
    the library never sets it. DRIVER_FAILURE: a list could not be submitted, as waiting for room in the job ring failed.
    pgx_cl_wait() and pgx_wait_idle() report a failure only with their result. */
@@ -115,7 +132,9 @@ int pgx_mutex_unlock(int mutex_id);
 /* Called from pgx_sys_init() with a ring whose .bo is filled in. */
 int pgx_rb_init(pgx_ringbuffer_t* rb, int reset);
 
-/* A simple allocator for the platform code: first fit, up to 4 pools. */
+/* A simple allocator for the platform code: first fit, up to 8 pools. The blocks are aligned to 16
+   bytes, or as given. With reset = 0 a pool that is in the memory already is used as it is. pgx_virt2phys() and
+   pgx_phys2virt() return 0 for addresses outside of all pools. */
 int pgx_malloc_init_pool(int pool, void* base_virt, uintptr_t base_phys, int size, int reset);
 int pgx_malloc_init_pool_aligned(int pool, void* base_virt, uintptr_t base_phys, int size, int reset, int alignment);
 void* pgx_malloc_pool(int pool, int size);
@@ -166,9 +185,9 @@ void pgx_cl_destroy(pgx_cmdlist_t* cl);
 void pgx_cl_rewind(pgx_cmdlist_t* cl); /* start again at the beginning; only when the GPU has finished it */
 void pgx_cl_bind(pgx_cmdlist_t* cl);   /* following commands go into this list */
 /* Never full: filled parts are submitted automatically. The sectored version keeps the GPU busy while the CPU goes on.
-   At most 16 sectors. If waiting for the GPU fails, nothing more is drawn until pgx_cl_rewind().
-   Submit a circular list before another one: a part of its commands may be on the way already, and what the other list
-   sets then applies to the rest. */
+   More than two sectors need 512 bytes each, or there will be fewer; the list must divide evenly. If waiting for the
+   GPU fails, nothing more is drawn until pgx_cl_rewind(). Submit a circular list before another one: a part of its
+   commands may be on the way already, and what the other list sets then applies to the rest. */
 void pgx_cl_bind_circular(pgx_cmdlist_t* cl);
 void pgx_cl_bind_sectored_circular(pgx_cmdlist_t* cl, int sectors);
 void pgx_cl_unbind(void);
@@ -204,7 +223,7 @@ typedef uint8_t pgx_tex_mode_t;
 typedef struct pgx_img_obj_t_ {
     pgx_buffer_t bo;
     uint16_t w, h;
-    int stride;     /* bytes per line; negative = calculated */
+    int stride;     /* bytes per line; -1 = calculated */
     uint32_t color; /* not used, see pgx_set_tex_color() */
     uint8_t format;
     uint8_t sampling_mode;
@@ -292,7 +311,7 @@ typedef struct pgx_img_obj_t_ {
 #define PGX_TEX_LEFT_HANDED  (0x1U << 6) /* no effect found */
 
 /* Width and height up to 2048 for sources that are scaled or turned, since texture coordinates have 12 bits before the
-   point. The stride is a 16-bit number of bytes for the GPU: 65535 at most. Negative: calculated from the width. */
+   point. The stride is a 16-bit number of bytes for the GPU: 65535 at most. -1: calculated from the width. */
 void pgx_bind_tex(pgx_tex_t texid, uintptr_t addr_gpu, uint32_t width, uint32_t height, pgx_tex_format_t format,
                   int32_t stride, pgx_tex_mode_t wrap_mode);
 /* TEX0 */
@@ -612,8 +631,8 @@ void pgx_transition_fade_zoom(pgx_tex_t initial, pgx_tex_t final, uint32_t blend
    hardware) */
 void pgx_brk_enable(void);
 void pgx_brk_disable(void);
-int pgx_brk_add(void); /* returns the number of the breakpoint */
-int pgx_brk_wait(int brk_id);
+int pgx_brk_add(void);        /* returns the number of the breakpoint */
+int pgx_brk_wait(int brk_id); /* 0 or less: for any. Returns the number of the one reached, 0 = switched off */
 void pgx_brk_continue(void);
 void pgx_ext_hold_enable(uint32_t hold_id); /* 0..3 */
 void pgx_ext_hold_disable(uint32_t hold_id);

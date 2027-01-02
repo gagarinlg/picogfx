@@ -259,7 +259,7 @@ static const pgx_word code_old_from_ycbcr[13] = {
     { 0x000c0000u, 0x01041a04u },  /* r1 = r1*C0 + r3 */
     { 0x000c0002u, 0x80074c14u },  /* o = r2*1 - r1; o.a = r0.a; out */
 };
-#define START_old_from_ycbcr (CODE_PRELOAD(1, 0, 0) | CODE(0))
+#define START_old_from_ycbcr (CODE_PRELOAD(1, 1, 0) | CODE(0))
 
 static const pgx_word code_old_median[8] = {
     { 0x100c109bu, 0x00000000u },  /* r2 = tex1[r1]; step +x */
@@ -273,7 +273,7 @@ static const pgx_word code_old_median[8] = {
 };
 #define START_old_median (CODE_PRELOAD(1, 1, 0) | CODE(0))
 
-static const pgx_word code_old_sharpen[14] = {
+static const pgx_word code_old_sharpen[17] = {
     { 0x000c10bbu, 0x00000000u },  /* r0 = tex1[r1]; step -x */
     { 0x000c0000u, 0x03075014u },  /* r3 = r0*1 - r2 */
     { 0x000c0000u, 0x02074414u },  /* r2 = r2*1 - r0 */
@@ -282,8 +282,11 @@ static const pgx_word code_old_sharpen[14] = {
     { 0x000c0000u, 0x02075014u },  /* r2 = r0*1 - r2 */
     { 0x100c109bu, 0x0300980cu },  /* r3 = r2 + r3; r2 = tex1[r1]; step +x */
     { 0x000c0000u, 0x02074414u },  /* r2 = r2*1 - r0 */
-    { 0x100c10dbu, 0x03075614u },  /* r3 = r3*1 - r2; r2 = tex1[r1]; step y/2 */
-    { 0x100c1089u, 0x00000000u },  /* r2 = tex1[r1] */
+    { 0x100c1089u, 0x03075614u },  /* r3 = r3*1 - r2; r2 = tex1[r1] */
+    { 0x000c0000u, 0x02075014u },  /* r2 = r0*1 - r2 */
+    { 0x100c10dbu, 0x0300980cu },  /* r3 = r2 + r3; r2 = tex1[r1]; step y/2 */
+    { 0x000c0000u, 0x02074414u },  /* r2 = r2*1 - r0 */
+    { 0x100c1089u, 0x03075614u },  /* r3 = r3*1 - r2; r2 = tex1[r1] */
     { 0x000c0000u, 0x02075014u },  /* r2 = r0*1 - r2 */
     { 0x100c10cbu, 0x0300980cu },  /* r3 = r2 + r3; r2 = tex1[r1]; step -y */
     { 0x000c0000u, 0x02074414u },  /* r2 = r2*1 - r0 */

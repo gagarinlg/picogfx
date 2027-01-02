@@ -38,7 +38,7 @@ typedef float pgx_vg_float_t;
 #define PGX_VG_ERR_NO_RADIAL_ENABLED      0x00000020U /* no unit for them, see pgx_vg_enable_radial_gradients() */
 #define PGX_VG_ERR_NO_BOUND_CL            0x00000040U
 #define PGX_VG_ERR_INVALID_ARGUMENTS      0x00000080U
-#define PGX_VG_ERR_INVALID_ARC_DATA       0x00000100U /* a ring without length. In paths such an arc becomes a line */
+#define PGX_VG_ERR_INVALID_ARC_DATA       0x00000100U /* arc without length; its path is not painted */
 #define PGX_VG_ERR_CL_FULL                0x00000200U
 #define PGX_VG_ERR_DRAW_OUT_OF_BOUNDS     0x00000400U /* a path without segments */
 #define PGX_VG_ERR_INVALID_MASKING_OBJ    0x00000800U
@@ -78,12 +78,13 @@ void pgx_vg_bind_stencil_prealloc(int width, int height, pgx_buffer_t stencil_bo
 #define PGX_VG_STROKE        0x00U /* draw the outline */
 #define PGX_VG_FILL_EVEN_ODD 0x01U
 #define PGX_VG_FILL_NON_ZERO 0x02U            /* cores without vector unit count up to 7 windings at one place */
-void pgx_vg_set_fill_rule(uint8_t fill_rule); /* default: even-odd */
+void pgx_vg_set_fill_rule(uint8_t fill_rule); /* default: non-zero */
 uint32_t pgx_vg_set_global_matrix(pgx_matrix3x3_t m); /* applied after the matrix of the path */
 void pgx_vg_reset_global_matrix(void);
-/* Default PGX_BL_SRC_OVER | PGX_BLOP_SRC_PREMULT. Works with every mode: where the shape does not cover, the target
-   stays. Of the operations (PGX_BLOP_...) SRC_PREMULT is meant for it. The others act like in the original library:
-   all of them on shapes that are drawn without stencil, only some on paths and text. */
+/* Default PGX_BL_SRC_OVER, for colours that are multiplied by alpha already: for others add PGX_BLOP_SRC_PREMULT. Works
+   with every mode: where the shape does not cover, the target stays. Of the operations (PGX_BLOP_...) SRC_PREMULT is
+   meant for it. The others act like in the original library: all of them on shapes that are drawn without stencil, only
+   some on paths and text. */
 void pgx_vg_set_blend(uint32_t blend);
 
 #define PGX_VG_QUALITY_BETTER  0x00U
@@ -136,7 +137,7 @@ void pgx_vg_set_mask_translation(float x, float y);
    PGX_VG_ERR_BAD_BUFFER. This library does not use the buffer, but asks for it like the original one. */
 void pgx_vg_handle_large_coords(uint8_t enable, uint8_t allow_internal_alloc);
 uint32_t pgx_vg_bind_clip_coords_buffer(void* segs, uint32_t segs_size, void* data, uint32_t data_size);
-/* always fails with PGX_VG_ERR_BAD_BUFFER, like the original one */
+/* segs and data are buffer objects (pgx_buffer_t*) */
 uint32_t pgx_vg_bind_clip_coords_buf(void* segs, uint32_t segs_size_bytes, void* data, uint32_t data_size_bytes)
     PGX_OLD("use pgx_vg_bind_clip_coords_buffer");
 void pgx_vg_unbind_clip_coords_buf(void);
@@ -287,7 +288,7 @@ const pgx_buffer_t* pgx_vg_get_stencil(void);
 #define PGX_VG_TSVG_DISABLE_CAPS    0x00000001U
 #define PGX_VG_TSVG_DISABLE_JOINS   0x00000002U
 #define PGX_VG_TSVG_DISABLE_DASHING 0x00000003U /* and with them caps and joins */
-/* One setting for each thread; pgx_init() and pgx_vg_init() set it back to NONE. */
+/* Calls add up, NONE changes nothing. One setting for each thread; pgx_init() and pgx_vg_init() set it back. */
 void pgx_vg_tsvg_disable_feature(uint32_t feature);
 void pgx_vg_draw_tsvg(const void* buffer); /* the buffer is trusted: offsets in it are not checked against its size */
 /* The same with a style of its own for each shape and the user's one afterwards. pgx_vg_draw_tsvg(), like the original
@@ -345,11 +346,12 @@ typedef struct pgx_vg_font_s { /* all lengths in font units, y points up */
     const float ascender, descender;
     const pgx_vg_kern_pair_t* kern_pairs;
     uint32_t flags;
-    const uint32_t units_per_em; /* since version 2 */
+    const uint32_t units_per_em; /* since version 2; 0 = 2048 */
 } pgx_vg_font_t;
 
 void pgx_vg_bind_font(pgx_vg_font_t* font);
-/* points at 96 dpi: 72 = 96 pixels per em. Without it, one unit is one pixel */
+/* Points at 96 dpi: 72 = 96 pixels per em. Without it, one unit is one pixel. Goes by the font that is bound then, so
+   it is needed again for a font with another units_per_em. */
 void pgx_vg_set_font_size(float size);
 void pgx_vg_print(PGX_VG_PAINT_HANDLE paint, const char* str, float x, float y, float w, float h, uint32_t align,
                   pgx_matrix3x3_t m);

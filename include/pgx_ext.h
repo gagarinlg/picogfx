@@ -28,6 +28,11 @@ typedef struct pgx_capabilities_s {
 
 pgx_capabilities_t pgx_get_capabilities(void); /* valid after pgx_init() */
 
+/* Which setting of PGX_GPU fits the GPU that is there? It does not matter for which one the library was compiled. Call
+   it after pgx_init(), also if that has failed because of the wrong setting. */
+int pgx_detect_gpu(void);         /* PGX_GPU_KNOWN | features, or PGX_GPU_AUTO if no GPU was found */
+const char* pgx_gpu_option(void); /* the same as an option for the compiler, e.g. "-DPGX_GPU=PGX_GPU_H7RS" */
+
 #define PGX_USE_SOURCE 1
 #define PGX_USE_TARGET 2
 int pgx_format_supported(pgx_tex_format_t format, int use); /* use: PGX_USE_... ; 1 if all of them work on this GPU */
@@ -159,8 +164,8 @@ typedef enum pgx_check_e {
 } pgx_check_t;
 
 /* Read a list as the GPU would and look for contents that hang or upset it. Called and continued lists are followed
-   with pgx_phys2virt(), which must work for their addresses. stats and position (index of the problematic word, in the
-   list where it was found) may be 0. */
+   with pgx_phys2virt(); outside of all pools the addresses have to be the same for the CPU and the GPU. stats and
+   position (index of the problematic word, in the list where it was found) may be 0. */
 pgx_check_t pgx_cl_check(pgx_cmdlist_t* cl, pgx_cl_stats_t* stats, int* position);
 
 #ifdef __cplusplus

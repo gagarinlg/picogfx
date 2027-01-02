@@ -3,7 +3,7 @@
 | | |
 |---|---|
 | Document type | Unofficial reference manual, written from measurements |
-| Revision | 2.13, 1 January 2027 |
+| Revision | 2.14, 2 January 2027 |
 | Reference device | STM32H7S7 on an STM32H7S78-DK board |
 | Second device | STM32U5G9 on an STM32U5G9J-DK2 board, core variant with vector unit, section 11 |
 | Core identification | IDREG `0x86362000`, CONFIG `0xf4010104`, CONFIGH `0x00000023` |
@@ -641,7 +641,7 @@ w =  MM20 x + MM21 y + MM22
 | [27] | colour gradient: r0 starts with the interpolated colour instead of DRAW_COLOR (section 7.4) |
 | [28] | triangles and quads are not drawn; rectangles are drawn normally. The library sets it for culling by orientation (L) |
 | [29] | rectangles are not drawn; triangles and quads are drawn normally. The Cortex-M33 r01 library uses command 0x30000002 for shapes set up through 0x138/0x13c (L); on the STM32H7S7 this draws nothing |
-| [31:30] | order of the pixels (tiling), no change of the picture; `nema_enable_tiling` sets bit 30, `nema_enable_tiling_2x2` both (L). TouchGFX switches this on before texture-mapped triangles and quads, so it probably speeds up rotated textures (S, purpose ?) |
+| [31:30] | order of the pixels (tiling), no change of the picture; `nema_enable_tiling` sets bit 30, `nema_enable_tiling_2x2` both (L). TouchGFX switches this on before texture-mapped triangles and quads, so it probably speeds up rotated textures (S, purpose ?). The library also sets both bits in every draw command as long as the target has a compressed format (TSC), and then draws all vector shapes except rectangles and plain lines through the stencil (S) |
 
 Other bits: not described; write 0.
 
@@ -946,7 +946,9 @@ A PVG library build for the Cortex-M85 exists. No matching device is known.
 | CONFIG 20 | Together with bit 18 and depth enabled: draw commands get bit 30 | 0 | 0 |
 | CONFIG 31 | not used by the library; name AXIM (H) | 1 | 0 |
 | CONFIGH 8 | Radial gradient | 0 | 1 |
-| CONFIGH 9 | `0x368` and `0x374` are initialised with 0 | 0 | 1 |
+| CONFIGH 9 | Vector unit; `0x368` and `0x374` are initialised with 0 | 0 | 1 |
+| CONFIG 17 | Compressed formats (TSC); name from the header (H) | 0 | 0 |
+| none | Length of the program memory, 16 or 32 words. No register was found that tells it | 16 | 32 |
 | CONFIGH 6, 7 | not used by the library | 0 | 1 |
 
 - The whole registers read CONFIG `0x74010104` and CONFIGH `0x000003e3` on the STM32U5G9, IDREG is the same on both devices (M5).
@@ -1332,13 +1334,22 @@ The library contains 24 image filters (`nema_blit_*`) that were found in none of
 - **Nearly flat fills.** Fills are painted in the box around the path, 1.5 pixels larger along the axes of the path. If the matrix makes nearly a line of the shape, or a row of it is not longer than 0.001, that box contains hardly any pixel centres and the shape is missing in part or as a whole (S).
 - **Even-odd fills that begin with a CLOSE**, build without vector unit: a triangle goes to a corner that the drawing before has left in the GPU (S).
 - **Text:** a UTF-8 sequence that is cut off at the end of a string makes the library read beyond that end. Kerning in vector fonts is 0.5 pixels too narrow for each pair (S).
+- **Matrix of zeros**, build without vector unit: circles, ellipses and rounded rectangles of the vector graphics never return (S). `nema_set_matrix` with a last element of 0 writes NaN into the matrix of the caller (S).
+- **Circular lists.** A block of commands given to `nema_cl_add_multiple_cmds` that is larger than a sector is written over the next sectors, and one larger than the list beyond its end: 400 commands into a ring of 2048 bytes write 316 words behind it (S). Binding a circular list a second time loses the commands that follow (S).
+- **Lists that are full.** The last command that would fit exactly is refused. A line that was refused is drawn together with the next line or shape (S).
+- **Lists that jump or branch to themselves** never end (S).
+- **Gradients of changing quality.** A gradient that was created at a low quality and is set again at a higher one is written beyond its table (S).
+- **Clip buffers.** After one shape for which the buffer for large coordinates was too small, all later ones are refused until the next initialisation (S).
+- **Dash patterns and filled arcs**, PVG build: as long as a dash pattern is set, arcs in filled paths have gaps (S).
+- **Failed allocations.** `nema_vg_path_create` and `nema_vg_grad_create` write to address 0, and so does a list that got no memory. `nema_vg_generate_raster_font` does not return if a later allocation fails (S).
+- **Gradient paints without a gradient** crash; a conical paint uses matrices that were never set (S).
 - **Failed initialisation.** If the ID check fails, the library treats all capability bits as 0 (L).
 
 ### B.3 Resident words
 `nema_init` loads NOPs to 0x18..0x1e and `80000009_08000002` (out = r0) to 0x1f. With 16 words of IMEM these are the locations 8..15 (L). `nema_vg_init` of the PVG build loads five more words to 0x13..0x17.
 
 ### B.4 Vector fonts and TSVG
-**Fonts.** Vector font version 2 is accepted, version 1 is accepted with a "deprecated" error, others are rejected (L).
+**Fonts.** Vector font version 2 is accepted, version 1 is accepted with a "deprecated" error, others are rejected (L). Both use the units per em of the font, and 2048 if that is 0 (S).
 
 **TSVG** is a FlatBuffer with the file identifier `TSVG` at byte offset 4 (S, confirmed by running with synthetic files). Numbers are FlatBuffers field indices; field names are chosen here.
 
@@ -1356,7 +1367,19 @@ The library contains 24 image filters (`nema_blit_*`) that were found in none of
 Per shape the fill is drawn first, then the stroke. A file without the identifier is refused with error `0x8000`. Text needs a bound vector font.
 
 ### B.5 Parts of the library that were not executed
-Almost all functions were run in an emulator with many arguments. 87 % of the instructions of the Cortex-M33 PVG build and 88 % of those of the Cortex-M7 build were executed. The rest was searched for constants that did not occur before (S). It consists of error paths, text and memory functions, easing functions, combinations of path segments and programs for cores without a blend unit. All registers that it uses are listed in this manual: breakpoints (`0x080`, `0x08c`), debug registers (`0x2f0` to `0x2f8`), identification (`0x1ec`, `0x1f4`), initialisation (`0x0e8`, `0x0fc`). The only format that occurs nowhere else is the depth format `0x1d` (16 bits), which the two measured devices do not support. No further unknown bit was found.
+The functions were run in an emulator with many arguments. 41,779 of 44,263 instructions (94.4 %) of the Cortex-M33 PVG build and 44,654 of 46,973 (95.1 %) of the Cortex-M7 build were executed. Instructions under a condition count only if the condition was met. The rest was read and searched for constants that did not occur before (S). It consists of:
+
+| Code | Why it was not executed |
+|---|---|
+| `clipped_path_free`, `color_lerp`, `get_paint_type`, `get_stroke_width`, `lerp`, `reenable_global_matrix`; `enable_scaling` in the Cortex-M7 build, `set_vertex_matrix` in the Cortex-M33 build | Nothing calls these functions, and no header declares them |
+| `nema_set_blend`, `nema_enable_depth`, `nema_bind_depth_buffer`, start-up | Branches for GPUs without a blend unit, with a depth buffer or with another identification |
+| `nema_vg_print`, second half of the line wrapping | Its condition contradicts one that was checked before |
+| `nema_vg_generate_raster_font` | Fonts with more than 16 MB of bitmaps, and a loop for a width that is never left over |
+| Paths, strokes, circles, ellipses, rounded rectangles | Ends after a list got full or an allocation failed at just this place; parts for compressed targets that are checked earlier; signs that values cannot have |
+| `nema_cl_...`, `nema_rb_...` | Lists that vanish while they are in use, errors of the mutex functions, and waiting for other programs. The end of the ring within a single short entry was not tried |
+| `nema_vg_draw_tsvg` and its helpers | Versions of files that are refused before |
+
+All registers that it uses are listed in this manual: breakpoints (`0x080`, `0x08c`), debug registers (`0x2f0` to `0x2f8`), identification (`0x1ec`, `0x1f4`), initialisation (`0x0e8`, `0x0fc`). The only format that occurs nowhere else is the depth format `0x1d` (16 bits), which the two measured devices do not support. No further unknown bit was found.
 
 ---
 
@@ -1392,6 +1415,7 @@ The scripts expect STM32CubeIDE 1.14 in `C:/ST` and a board connected through it
 ## Appendix D. Revision history
 | Revision | Date | Changes |
 |---|---|---|
+| 2.14 | 2 January 2027 | Defects of full and circular lists, failed allocations and clip buffers (B.2). Units of vector fonts (B.4). Code that no test reaches, with the reasons (B.5) |
 | 2.13 | 1 January 2027 | Float vertices are cut off, not rounded (11.3). Nearly flat fills, dashes in gaps, fills that begin with CLOSE, conical gradients and the clip rectangle (B.2) |
 | 2.12 | 1 January 2027 | Defects with unusual gradients, dashes, text and conical gradients (B.2). Share of the library that was executed corrected (B.5) |
 | 2.11 | 1 January 2027 | Radial mode belongs to the texture that is read; the statement on strokes under a mask after a radial gradient was wrong and is gone (11.3, B.2). Writing A8 on the STM32H7S7 confirmed (M). Groups of counters (4.7). Defects of raster fonts, dashes and the contrast filter (B.2) |

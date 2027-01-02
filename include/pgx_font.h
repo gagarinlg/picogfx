@@ -72,7 +72,7 @@ int pgx_string_get_bbox(const char* str, int* w, int* h, int max_w, uint32_t wra
    Replaces blend mode, texture 1 and texture colour. An alpha below 255 in fg_col makes the text translucent. */
 void pgx_print(const char* str, int x, int y, int w, int h, uint32_t fg_col, uint32_t align);
 /* The same, beginning at pos_x, pos_y (relative to x, y), which afterwards hold the end of the text. A first line that
-   does not fit behind pos_x begins below it. */
+   does not fit behind pos_x begins below it. NULL for a position is 0. */
 void pgx_print_to_position(const char* str, int* pos_x, int* pos_y, int x, int y, int w, int h, uint32_t fg_col,
                            uint32_t align);
 /* Single line, given by the numbers of the glyphs in font->indexed_glyphs */

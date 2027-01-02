@@ -159,7 +159,7 @@ int32_t pgx_sys_init(void) {
     (void)RCC_RSTR;
 #endif
 
-    if (pgx_malloc_init(heap, (uintptr_t)heap, PGX_HEAP_SIZE, 1))
+    if (pgx_malloc_init_pool_aligned(0, heap, (uintptr_t)heap, PGX_HEAP_SIZE, 1, 32)) /* lines of the cache */
         return -1;
 
     ring.bo = pgx_buffer_create(4096);
